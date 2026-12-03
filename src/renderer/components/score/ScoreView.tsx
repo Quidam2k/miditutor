@@ -906,6 +906,8 @@ export function ScoreView() {
   }, []);
   // #5382: the whole range hit its clean-lap target. The loop stops until he restarts.
   const [reached, setReached] = useState<string | null>(null);
+  // #7230: the piece went back to bar 1 by itself; the finish line (its wrong count) stays until his first note.
+  const [endWrap, setEndWrap] = useState<{ wrong: number } | null>(null);
   const [grewTip, setGrewTip] = useState('');
   const grewTipTimerRef = useRef<number | undefined>(undefined);
   useEffect(() => () => window.clearTimeout(grewTipTimerRef.current), []);
@@ -1682,6 +1684,7 @@ export function ScoreView() {
     setLooking(false);
     setFeedback({ kind: 'idle' });
     setReached(null);
+    setEndWrap(null);
     // #5657c: Restart while blocking goes back to the first hand position.
     const b = blockRef.current;
     if (b) setBlock(startBlocking(b.positions, useMidiStore.getState().held, b.need));
@@ -1706,6 +1709,46 @@ export function ScoreView() {
     restart();
     emitRep('start');
   }, [restart]);
+
+  // #7230 (Todd msg 70888): playing through with no loop, once he lifts every finger off the last notes,
+  // wait one beat at his pace and go back to bar 1, as if he pressed Go again. A key down during that
+  // beat cancels it; letting go again starts the beat over. The sustain pedal does not matter. Silent:
+  // no sound and no event. Modes that do their own thing at the end keep it (a reached banner, Keep going,
+  // Play it for me, Block, Lesson plan, the no-hints run, Fresh tune, any loop range).
+  const wrapAtEnd = useSettingsStore((s) => s.wrapAtEnd);
+  useEffect(() => {
+    if (!wrapAtEnd || feedback.kind !== 'complete' || reached || watching || keeping || block || lesson || bare || freshRef.current) return;
+    const f = followerRef.current;
+    if (!f || f.range) return;
+    const pace = f.paceBpm;
+    const beatMs = pace ? Math.min(1500, Math.max(400, 60000 / pace)) : 600;
+    let timer = 0;
+    const arm = (held: ReadonlySet<number>) => {
+      window.clearTimeout(timer);
+      if (held.size > 0) return;
+      timer = window.setTimeout(() => {
+        const wrong = wrongCountRef.current;
+        restart();
+        emitRep('start');
+        setEndWrap({ wrong });
+      }, beatMs);
+    };
+    arm(useMidiStore.getState().held);
+    const unsubscribe = useMidiStore.subscribe((state, prev) => {
+      if (state.held !== prev.held) arm(state.held);
+    });
+    return () => {
+      window.clearTimeout(timer);
+      unsubscribe();
+    };
+  }, [wrapAtEnd, feedback.kind, reached, watching, keeping, block, lesson, bare, restart]);
+  // His first note after the wrap takes the finish line away.
+  useEffect(() => {
+    if (!endWrap) return;
+    return useMidiStore.subscribe((state, prev) => {
+      if (state.lastNoteOn && state.lastNoteOn !== prev.lastNoteOn) setEndWrap(null);
+    });
+  }, [endWrap]);
 
   const buildFollower = useCallback((osmd: OpenSheetMusicDisplay) => {
     const { steps, notes, ringing, ties, chords, restBefore, rests } = extractSteps(osmd, handRef.current, holdsOf(drawnXml));
@@ -1777,6 +1820,7 @@ export function ScoreView() {
   useEffect(() => {
     setWatching(false);
     setWatchNotes([]);
+    setEndWrap(null); // #7230
     return () => {
       // Invalidate an audio start still waiting for the browser, too.
       watchRunRef.current++;
@@ -5459,6 +5503,11 @@ export function ScoreView() {
                 {feedback.remaining.length < feedback.expected.length &&
                   ` (${namesOf(feedback.expected.filter((m) => !feedback.remaining.includes(m)))} held)`}
                 {feedback.hint && ` · ${feedback.hint}`}
+              </span>
+            )}
+            {feedback.kind === 'idle' && endWrap && (
+              <span className="text-green-400" data-testid="end-wrapped">
+                ✓ Piece complete{endWrap.wrong === 0 ? ' — no wrong notes!' : ` — ${endWrap.wrong} wrong`} · back to the start
               </span>
             )}
             {feedback.kind === 'complete' && (

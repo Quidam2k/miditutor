@@ -112,6 +112,8 @@ interface SettingsState {
   celebrateChime: boolean;
   celebrateWave: boolean;
   celebrateFinale: boolean;
+  /** #7230: no loop, the piece played to its end, fingers lifted: back to bar 1 after a beat. */
+  wrapAtEnd: boolean;
   /** #5566: a very faint tick the moment a lap stops being clean. */
   missSound: boolean;
   /** #6047: how loud the miss sound is, 0-200 (100 = its full level, above it is limited headroom, #5799). */
@@ -174,7 +176,7 @@ interface SettingsState {
   markHomeworkPracticed: (id: string) => void;
 }
 
-export type PrefKey = 'grazeMs' | 'minVelocity' | 'keepAwake' | 'trainingWheels' | 'hintsOffNew' | 'keyFirst' | 'eyesUp' | 'eyesUpMs' | 'readAhead' | 'keepClick' | 'keepStepUp' | 'climbOn' | 'climbReaction' | 'rolandClick' | 'adviceOn' | 'celebrateChime' | 'celebrateWave' | 'celebrateFinale' | 'missSound' | 'missVolume' | 'missKind' | 'miniStaff' | 'scoreWheelFingers' | 'keyWheelFingers' | 'everyBarNumbers' | 'stripFitInk' | 'blockTipSeen' | 'climbTipSeen' | 'wristReminder' | 'spotClean';
+export type PrefKey = 'grazeMs' | 'minVelocity' | 'keepAwake' | 'trainingWheels' | 'hintsOffNew' | 'keyFirst' | 'eyesUp' | 'eyesUpMs' | 'readAhead' | 'keepClick' | 'keepStepUp' | 'climbOn' | 'climbReaction' | 'rolandClick' | 'adviceOn' | 'celebrateChime' | 'celebrateWave' | 'celebrateFinale' | 'wrapAtEnd' | 'missSound' | 'missVolume' | 'missKind' | 'miniStaff' | 'scoreWheelFingers' | 'keyWheelFingers' | 'everyBarNumbers' | 'stripFitInk' | 'blockTipSeen' | 'climbTipSeen' | 'wristReminder' | 'spotClean'; // #7230: + wrapAtEnd
 
 /** Today's date on this machine's clock (Pacific on Pinocchio), so the goal resets at local midnight. */
 export function localDay(now = new Date()): string {
@@ -241,6 +243,7 @@ export const useSettingsStore = create<SettingsState>()(
       celebrateChime: true,
       celebrateWave: false,
       celebrateFinale: true,
+      wrapAtEnd: true, // #7230
       missSound: true,
       missVolume: 100,
       missKind: 'click',
