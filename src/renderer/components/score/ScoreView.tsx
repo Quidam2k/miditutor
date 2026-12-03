@@ -15,6 +15,7 @@ import { beatMs, clampBpm, closeLap, countInBeats, countInClicks, keepNote, lapB
 import { climbLabel, climbLap, climbPercent, parseTempo, startClimb, type Climb } from '../../engine/TempoClimb';
 import { rolandOffNow, rolandSend, setRolandSink } from '../../engine/RolandMetronome';
 import { markedTempo, playedTempo } from '../../engine/Tempo';
+import { glideMs, glideProgress, letGo } from '../../engine/glide';
 import { slowBars, speedVsMisses } from '../../engine/SpeedMisses';
 import {
   ADVICE_PAUSE_MS, ADVICE_STALE_MS, actionLabel, gapOpen, mayOffer, pauseCard, reshapeCard, speedCard, spotBackCard,
@@ -1515,15 +1516,19 @@ export function ScoreView() {
   );
 
   // Strip (#5153): slide the music so the cursor sits in the middle of the panel.
-  const centerCursor = useCallback((behavior: ScrollBehavior) => {
+  const stripLeftFor = useCallback((): number | null => {
     const panel = panelRef.current;
     const el = osmdRef.current?.cursor.cursorElement;
-    if (!stripRef.current || !panel || !el) return;
+    if (!stripRef.current || !panel || !el) return null;
     const c = el.getBoundingClientRect();
     const p = panel.getBoundingClientRect();
-    const left = panel.scrollLeft + (c.left + c.width / 2) - (p.left + panel.clientLeft + panel.clientWidth * STRIP_ANCHOR);
-    panel.scrollTo({ left: Math.max(0, left), behavior }); // at the start the clef, key and 'Piano' stay on screen
+    // At the start the clef, key and 'Piano' stay on screen.
+    return Math.max(0, panel.scrollLeft + (c.left + c.width / 2) - (p.left + panel.clientLeft + panel.clientWidth * STRIP_ANCHOR));
   }, []);
+  const centerCursor = useCallback((behavior: ScrollBehavior) => {
+    const left = stripLeftFor();
+    if (left !== null) panelRef.current?.scrollTo({ left, behavior });
+  }, [stripLeftFor]);
 
   // #6369: bring the cursor into sight by scrolling only the box that holds the score, and only when
   // it is out of sight (or under the sticky toolbar). scrollIntoView moved every scroller up the tree,
@@ -1584,8 +1589,23 @@ export function ScoreView() {
     return page ? Math.floor((page - 1) / 2) : null;
   }, []);
 
+  // #7229: a glide in flight: its frame, its end-early subscription, and whether the Strip scrolls with it.
+  const glideRef = useRef<{ cancel: () => void; unsubscribe: () => void } | null>(null);
+  /** Stop a glide. snap: put the column on the step it was gliding to, at once (he let go or played on). */
+  const endGlide = useCallback((snap: boolean) => {
+    const g = glideRef.current;
+    if (!g) return;
+    glideRef.current = null;
+    g.cancel();
+    g.unsubscribe();
+    const el = osmdRef.current?.cursor.cursorElement;
+    if (el) el.style.transform = '';
+    if (snap) centerCursor('auto');
+  }, [centerCursor]);
+
   // Move the visible cursor to step index i (relative moves; OSMD has no seek).
-  const moveCursorTo = useCallback((i: number) => {
+  const moveCursorTo = useCallback((i: number, center = true) => {
+    endGlide(false);
     const osmd = osmdRef.current;
     if (!osmd) return;
     while (cursorIndexRef.current < i && !osmd.cursor.iterator.EndReached) {
@@ -1597,8 +1617,67 @@ export function ScoreView() {
       cursorIndexRef.current--;
     }
     setCursorStep(cursorIndexRef.current);
-    centerCursor('smooth');
-  }, [centerCursor]);
+    if (center) centerCursor('smooth');
+  }, [centerCursor, endGlide]);
+
+  // #7229 (Todd msg 70870): after he strikes a note held for more than a beat, the column crosses the
+  // held beats at his recent pace and reaches the next note as it falls due, instead of jumping there.
+  // Judging is unchanged: the follower is already on the next step, and the key hints show it. The glide
+  // ends at once when he lets go of the keys he struck, or strikes any key; any other move ends it too.
+  // Not across a line break (Pages/Scroll), nor in Read ahead or Block, nor with the setting off.
+  const glideCursorTo = useCallback((from: number, to: number) => {
+    const f = followerRef.current;
+    const el = osmdRef.current?.cursor.cursorElement;
+    const prefs = useSettingsStore.getState();
+    const ms = f && f.steps[from] && f.steps[to] ? glideMs(f.steps[to].beat - f.steps[from].beat, f.paceBpm) : null;
+    if (!f || !el || ms === null || !prefs.glideHeld || prefs.readAhead || blockRef.current || cursorIndexRef.current !== from) {
+      moveCursorTo(to);
+      return;
+    }
+    const before = el.getBoundingClientRect();
+    moveCursorTo(to, false);
+    const after = el.getBoundingClientRect();
+    if (Math.abs(after.top - before.top) > 2 || after.left <= before.left) {
+      centerCursor('smooth');
+      return;
+    }
+    const dx = before.left - after.left;
+    const panel = stripRef.current ? panelRef.current : null;
+    const panelFrom = panel?.scrollLeft ?? 0;
+    const panelTo = stripLeftFor() ?? panelFrom;
+    el.style.transform = `translateX(${dx}px)`;
+    const struck = f.steps[from].notes;
+    const start = performance.now();
+    const unsubscribe = useMidiStore.subscribe((state, prev) => {
+      if (state.held !== prev.held && letGo(struck, state.held)) endGlide(true);
+    });
+    // Each step on the next frame, or after 20 ms if no frame comes (a hidden or covered window draws none).
+    const next = (fn: () => void) => {
+      let raf = 0;
+      let timer = 0;
+      const run = () => {
+        cancelAnimationFrame(raf);
+        window.clearTimeout(timer);
+        fn();
+      };
+      raf = requestAnimationFrame(run);
+      timer = window.setTimeout(run, 20);
+      return () => {
+        cancelAnimationFrame(raf);
+        window.clearTimeout(timer);
+      };
+    };
+    const frame = () => {
+      const g = glideRef.current;
+      if (!g || !el.isConnected) return endGlide(false);
+      const t = glideProgress(performance.now() - start, ms);
+      el.style.transform = t >= 1 ? '' : `translateX(${dx * (1 - t)}px)`;
+      if (panel) panel.scrollLeft = panelFrom + (panelTo - panelFrom) * t;
+      if (t >= 1) endGlide(false);
+      else g.cancel = next(frame);
+    };
+    glideRef.current = { cancel: next(frame), unsubscribe };
+  }, [moveCursorTo, centerCursor, stripLeftFor, endGlide]);
 
   // Light the chord symbol once the keys struck under it (plus any still sounding)
   // hold all its notes: broken chords and arpeggios count. Passing chord=null
@@ -1821,6 +1900,7 @@ export function ScoreView() {
     setWatching(false);
     setWatchNotes([]);
     setEndWrap(null); // #7230
+    endGlide(false); // #7229
     return () => {
       // Invalidate an audio start still waiting for the browser, too.
       watchRunRef.current++;
@@ -3296,6 +3376,7 @@ export function ScoreView() {
       if (!ev || ev === prev.lastNoteOn) return;
       const f = followerRef.current;
       if (!f || status !== 'ready') return;
+      endGlide(true); // #7229: he played on, so the column goes where it was heading
       // #5657c: while blocking, the hand-position judge below takes every key.
       if (blockRef.current) return;
       // Key first: the signature's accidentals come before the piece.
@@ -3459,7 +3540,7 @@ export function ScoreView() {
         case 'partial':
           break;
         case 'advance':
-          moveCursorTo(result.to);
+          glideCursorTo(result.from, result.to); // #7229
           paintHeldTies(result.from, result.to);
           setFeedback({ kind: 'idle' });
           break;
@@ -3555,7 +3636,7 @@ export function ScoreView() {
       }
       syncUi();
     });
-  }, [following, watching, keeping, status, moveCursorTo, syncUi, placePlayed, paintHeldTies, noteName, trackChord, reportExpression, chunkLap, flashWrong, noteCredit, spoilLap, bumpBare]);
+  }, [following, watching, keeping, status, moveCursorTo, glideCursorTo, endGlide, syncUi, placePlayed, paintHeldTies, noteName, trackChord, reportExpression, chunkLap, flashWrong, noteCredit, spoilLap, bumpBare]);
 
   // Key first: every press goes to the gate until the signature's accidentals are all played.
   const gateOn = !!keyGateNow;

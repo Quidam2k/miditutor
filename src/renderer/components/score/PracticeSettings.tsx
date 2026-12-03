@@ -136,6 +136,12 @@ export function PracticeSettings({ btn }: { btn: string }) {
             label="Tutor advice"
             title="The tutor suggests things from your own playing, such as a slower tempo when you miss more at speed. At most one suggestion every 5 minutes, only when you pause, and 'Not today' quiets that one until tomorrow"
           />
+          {/* #7229 */}
+          <Check
+            k="glideHeld"
+            label="Green column glides through held notes"
+            title="When you play a note that is held for more than a beat, the green column moves across the held beats at your own pace instead of jumping straight to the next note. Letting go, or playing any key, puts it on the next note at once"
+          />
           {/* #7230 */}
           <Check
             k="wrapAtEnd"
