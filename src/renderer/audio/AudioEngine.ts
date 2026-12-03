@@ -1,7 +1,46 @@
 import * as Tone from 'tone';
+import { sampleNote } from './OfflinePiano';
 
 let synth: Tone.PolySynth | null = null;
 let initialized = false;
+
+// #5381: "Play it for me" sounds like a piano: the Salamander Grand samples the take renderer
+// uses (OfflinePiano, CC-BY 3.0), not the triangle synth. Chimes, clicks and misses stay on the synth.
+const PIANO_URLS = import.meta.glob('../assets/salamander/*.mp3', { eager: true, query: '?url', import: 'default' }) as Record<string, string>;
+let piano: Tone.Sampler | null = null;
+let pianoLoading: Promise<void> | null = null;
+
+/** e2e: window.__pianoState says whether the samples loaded. */
+const pianoFlag = (state: 'loaded' | 'failed') => {
+  (window as unknown as { __pianoState?: string }).__pianoState = state;
+};
+
+/** Load the sampled piano (after initAudio). Resolves when it can play; the synth stands in until then. */
+export function initPiano(): Promise<void> {
+  pianoLoading ??= new Promise<void>((resolve) => {
+    const urls: Record<string, string> = {};
+    for (const [path, url] of Object.entries(PIANO_URLS)) {
+      const note = sampleNote(path);
+      if (note !== null) urls[midiToToneNote(note)] = url;
+    }
+    piano = new Tone.Sampler({
+      urls,
+      volume: -6,
+      release: 1,
+      onload: () => {
+        pianoFlag('loaded');
+        resolve();
+      },
+      onerror: (err) => {
+        console.warn('[audio] piano samples failed, using the synth:', err);
+        pianoFlag('failed');
+        piano = null;
+        resolve();
+      },
+    }).toDestination();
+  });
+  return pianoLoading;
+}
 
 /**
  * Must be called from a user gesture (click/keypress) to satisfy browser autoplay policy.
@@ -44,7 +83,7 @@ export function playNote(midiNumber: number, duration = '8n'): void {
 export function playChord(midiNumbers: number[], duration: string | number = '4n'): void {
   if (!synth || !initialized) return;
   const notes = midiNumbers.map(midiToToneNote);
-  synth.triggerAttackRelease(notes, duration);
+  (piano?.loaded ? piano : synth).triggerAttackRelease(notes, duration);
   // #6425: e2e scripts set window.__playLog = [] to read what "Play it for me" sounds.
   (window as unknown as { __playLog?: unknown[] }).__playLog?.push({ notes: midiNumbers, duration });
 }
@@ -52,6 +91,7 @@ export function playChord(midiNumbers: number[], duration: string | number = '4n
 /** #6425: let go of every chord still sounding (a long tie when "Play it for me" stops). */
 export function releaseChords(): void {
   synth?.releaseAll();
+  piano?.releaseAll();
 }
 
 /**

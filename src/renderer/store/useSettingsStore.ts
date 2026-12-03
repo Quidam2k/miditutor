@@ -122,6 +122,8 @@ interface SettingsState {
   missVolume: number;
   /** #5799: which miss sound: click, buzz or knock. */
   missKind: MissKind;
+  /** #5381: "Play it for me" sounds in the app (sampled piano) or on his piano itself over USB MIDI. */
+  playOn: 'app' | 'piano';
   /** #5624: the notes to play now on a scrap of staff just above the keyboard. */
   miniStaff: boolean;
   /** #5630: the wheel over a note on the score changes its finger. Off: only over a key. */
@@ -178,7 +180,7 @@ interface SettingsState {
   markHomeworkPracticed: (id: string) => void;
 }
 
-export type PrefKey = 'grazeMs' | 'minVelocity' | 'keepAwake' | 'trainingWheels' | 'hintsOffNew' | 'keyFirst' | 'eyesUp' | 'eyesUpMs' | 'readAhead' | 'keepClick' | 'keepStepUp' | 'climbOn' | 'climbReaction' | 'rolandClick' | 'adviceOn' | 'celebrateChime' | 'celebrateWave' | 'celebrateFinale' | 'wrapAtEnd' | 'glideHeld' | 'missSound' | 'missVolume' | 'missKind' | 'miniStaff' | 'scoreWheelFingers' | 'keyWheelFingers' | 'everyBarNumbers' | 'stripFitInk' | 'blockTipSeen' | 'climbTipSeen' | 'wristReminder' | 'spotClean'; // #7230: + wrapAtEnd; #7229: + glideHeld
+export type PrefKey = 'grazeMs' | 'minVelocity' | 'keepAwake' | 'trainingWheels' | 'hintsOffNew' | 'keyFirst' | 'eyesUp' | 'eyesUpMs' | 'readAhead' | 'keepClick' | 'keepStepUp' | 'climbOn' | 'climbReaction' | 'rolandClick' | 'adviceOn' | 'celebrateChime' | 'celebrateWave' | 'celebrateFinale' | 'wrapAtEnd' | 'glideHeld' | 'missSound' | 'missVolume' | 'missKind' | 'playOn' | 'miniStaff' | 'scoreWheelFingers' | 'keyWheelFingers' | 'everyBarNumbers' | 'stripFitInk' | 'blockTipSeen' | 'climbTipSeen' | 'wristReminder' | 'spotClean'; // #7230: + wrapAtEnd; #7229: + glideHeld
 
 /** Today's date on this machine's clock (Pacific on Pinocchio), so the goal resets at local midnight. */
 export function localDay(now = new Date()): string {
@@ -250,6 +252,7 @@ export const useSettingsStore = create<SettingsState>()(
       missSound: true,
       missVolume: 100,
       missKind: 'click',
+      playOn: 'app', // #5381: App until he has heard the piano route
       miniStaff: true,
       scoreWheelFingers: false,
       keyWheelFingers: true,

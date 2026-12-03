@@ -8,7 +8,8 @@ import minuetXml from '../../assets/minuet-in-g.musicxml?raw';
 import aMinorXml from '../../assets/a-minor-scale.musicxml?raw';
 // eslint-disable-next-line import/no-unresolved -- Vite ?raw import, not resolvable by eslint-plugin-import
 import expressionXml from '../../assets/expression-test.musicxml?raw';
-import { MISS_KINDS, MISS_KIND_LABEL, MISS_VOLUME_MAX, initAudio, playChime, playChord, playFanfare, playLapChime, playMissSound, playNote, missGateOpen, releaseChords } from '../../audio/AudioEngine';
+import { MISS_KINDS, MISS_KIND_LABEL, MISS_VOLUME_MAX, initAudio, playChime, playChord, playFanfare, playLapChime, playMissSound, playNote, missGateOpen, releaseChords, initPiano } from '../../audio/AudioEngine';
+import { openPiano, stopPiano, type MidiPlayer } from '../../audio/MidiPlayback';
 import { emitRep } from '../../store/useRepStore';
 import { overrunNote, startOverrun, type Overrun } from '../../engine/Overrun';
 import { beatMs, clampBpm, closeLap, countInBeats, countInClicks, keepNote, lapBeats, lapClicks, lapEndMs, lapLabel, oddMeter, startKeep, CLIMB_HOW_TO, stepAt, type Click, type KeepRun } from '../../engine/KeepGoing';
@@ -759,6 +760,8 @@ export function ScoreView() {
   const [errorMsg, setErrorMsg] = useState<string>('');
   const [following, setFollowing] = useState(true);
   const [watching, setWatching] = useState(false);
+  /** #5381: where Play it for me is sounding: the app, his piano, or the app because the piano wasn't found. */
+  const [watchOut, setWatchOut] = useState<'app' | 'piano' | 'missing' | null>(null);
   /** #5652 C: how many note groups Read ahead has blanked right now (for tests and live checks). */
   const [blanked, setBlanked] = useState(0);
   // Keep going (#5652 K): the cursor runs on the beat; his notes are tallied, nothing waits.
@@ -1744,6 +1747,7 @@ export function ScoreView() {
     watchBpmRef.current = null;
     if (bpm !== null) {
       releaseChords();
+      stopPiano(); // #5381
       reportEvent('watch', { on: false, bpm });
     }
     const osmd = osmdRef.current;
@@ -1862,8 +1866,33 @@ export function ScoreView() {
       console.warn('[watch] audio initialization failed:', err);
       return;
     }
+    // #5381: his piano over USB, or the sampled piano in the app (and the app when the piano is missing).
+    const wantPiano = useSettingsStore.getState().playOn === 'piano';
+    let player: MidiPlayer | null = null;
+    if (wantPiano) {
+      const found = await openPiano();
+      player = found.player;
+      if (!player) console.warn('[watch] no piano among MIDI outputs:', found.ports.join(', ') || 'none');
+    }
+    if (!player) await initPiano();
     // Audio may finish opening after he leaves this piece or restarts.
-    if (run !== watchRunRef.current || followerRef.current !== f) return;
+    if (run !== watchRunRef.current || followerRef.current !== f) {
+      player?.stop();
+      return;
+    }
+    setWatchOut(player ? 'piano' : wantPiano ? 'missing' : 'app');
+    const sound = (group: number[], seconds: number) => {
+      if (player) {
+        if (player.chord(group, seconds)) {
+          (window as unknown as { __playLog?: unknown[] }).__playLog?.push({ notes: group, duration: seconds, out: 'piano' });
+          return;
+        }
+        player.stop();
+        player = null;
+        setWatchOut('missing');
+      }
+      playChord(group, seconds);
+    };
     const range = f.range;
     const first = range?.first ?? cursorIndexRef.current;
     const last = range?.last ?? f.steps.length - 1;
@@ -1871,7 +1900,7 @@ export function ScoreView() {
     const bpm = piece.targetBpm ?? 80;
     watchBpmRef.current = bpm;
     setWatching(true);
-    reportEvent('watch', { on: true, bpm });
+    reportEvent('watch', { on: true, bpm, out: player ? 'piano' : wantPiano ? 'piano-missing' : 'app' });
 
     const playStep = (i: number) => {
       if (run !== watchRunRef.current) return;
@@ -1886,7 +1915,7 @@ export function ScoreView() {
       for (const [midi, end] of soundUntil(f.steps, i, last, f.steps[last].beat + 1)) {
         byEnd.set(end, [...(byEnd.get(end) ?? []), midi]);
       }
-      for (const [end, group] of byEnd) playChord(group, (end - step.beat) * 60 / bpm);
+      for (const [end, group] of byEnd) sound(group, (end - step.beat) * 60 / bpm);
       watchTimerRef.current = window.setTimeout(() => {
         if (i < last) playStep(i + 1);
         else if (range) playStep(first);
@@ -1909,6 +1938,7 @@ export function ScoreView() {
       watchBpmRef.current = null;
       if (bpm !== null) {
         releaseChords();
+        stopPiano(); // #5381
         reportEvent('watch', { on: false, bpm });
       }
     };
@@ -4608,6 +4638,11 @@ export function ScoreView() {
           <button title="The app plays the piece for you while you watch. Click again to stop." onClick={toggleWatch} disabled={status !== 'ready' || keeping} className={btn} data-testid="watch">
             {watching ? '■ Stop' : '▶ Play it for me'}
           </button>
+          {watching && watchOut && watchOut !== 'app' && (
+            <span className={`text-xs ${watchOut === 'piano' ? 'text-emerald-300' : 'text-amber-300'}`} data-testid="watch-out">
+              {watchOut === 'piano' ? 'on Piano' : 'Piano not found (app sound)'}
+            </span>
+          )}
       </>
     ),
     keepGoing: (

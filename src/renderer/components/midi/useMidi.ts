@@ -2,6 +2,7 @@ import { useEffect, useCallback, useRef } from 'react';
 import { WebMidi, Input, NoteMessageEvent, ControlChangeMessageEvent } from 'webmidi';
 import { useMidiStore } from '../../store/useMidiStore';
 import { MidiDevice } from '../../types/midi';
+import { isPianoEcho } from '../../audio/MidiPlayback';
 
 const MIDI_EVENTS = ['noteon', 'noteoff', 'controlchange'] as const;
 
@@ -30,6 +31,8 @@ export function useMidi() {
       if (old) for (const event of MIDI_EVENTS) old.removeListener(event);
       attachedRef.current = input;
       input.addListener('noteon', (e: NoteMessageEvent) => {
+        // #5381: while Play it for me plays on his piano, a key it just struck can come back here.
+        if (isPianoEcho(e.note.number, Date.now())) return;
         ingestNote({
           kind: 'noteon',
           note: e.note.number,
@@ -40,6 +43,7 @@ export function useMidi() {
         });
       });
       input.addListener('noteoff', (e: NoteMessageEvent) => {
+        if (isPianoEcho(e.note.number, Date.now())) return;
         ingestNote({
           kind: 'noteoff',
           note: e.note.number,

@@ -4,7 +4,7 @@ import { useState } from 'react';
 import { useSettingsStore, type PrefKey } from '../../store/useSettingsStore';
 import { LessonNotes } from './LessonNotes';
 
-type Toggle = Exclude<PrefKey, 'grazeMs' | 'minVelocity' | 'trainingWheels' | 'eyesUp' | 'eyesUpMs' | 'missVolume' | 'missKind' | 'spotClean' | 'climbReaction'>; // #6047, #5799
+type Toggle = Exclude<PrefKey, 'grazeMs' | 'minVelocity' | 'trainingWheels' | 'eyesUp' | 'eyesUpMs' | 'missVolume' | 'missKind' | 'playOn' | 'spotClean' | 'climbReaction'>; // #6047, #5799
 
 function Check({ k, label, title }: { k: Toggle; label: string; title: string }) {
   const on = useSettingsStore((s) => s[k]);
@@ -94,6 +94,22 @@ export function PracticeSettings({ btn }: { btn: string }) {
           >
             Lesson notes…
           </button>
+          <div className="mt-1 border-t border-gray-700 pt-2 text-xs uppercase tracking-wide text-gray-500">Play it for me</div>
+          <label
+            className="flex items-center justify-between gap-3"
+            title="Where Play it for me sounds. App: a sampled grand piano from the computer. Your piano: the Roland plays the notes itself over the USB cable (if it isn't connected, the app plays instead and says so). Stop lets go of every note and the sustain pedal."
+          >
+            Plays on
+            <select
+              value={s.playOn}
+              onChange={(e) => s.setPrefs({ playOn: e.target.value as typeof s.playOn })}
+              className="rounded bg-gray-800 px-1 text-gray-100"
+              data-testid="playOn"
+            >
+              <option value="app">App</option>
+              <option value="piano">Your piano</option>
+            </select>
+          </label>
           <div className="mt-1 border-t border-gray-700 pt-2 text-xs uppercase tracking-wide text-gray-500">Keep going</div>
           <Check k="keepClick" label="Click on the beat" title="Keep going plays a click on every beat (higher on the first beat of the bar), like a metronome at your back" />
           <Check
