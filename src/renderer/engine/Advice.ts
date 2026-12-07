@@ -5,7 +5,7 @@ import type { SpeedAdvice } from './SpeedMisses';
 // At most one banner every 5 minutes; "Not today" quiets that rule until tomorrow.
 // Banners wait for a pause in his playing (never mid-passage, Karen 13318).
 
-export type AdviceRule = 'speed' | 'spotBack' | 'reshape' | 'worse' | 'pause' | 'velocity';
+export type AdviceRule = 'speed' | 'spotBack' | 'reshape' | 'worse' | 'pause' | 'velocity' | 'hotSpots';
 
 /** Fewest milliseconds between two banners. */
 export const ADVICE_GAP_MS = 5 * 60_000;
@@ -124,5 +124,16 @@ export function speedCard(speed: SpeedAdvice, slow: number[]): AdviceCard {
     ...(slow.length ? { sub: `You slow down most at ${slow.length === 1 ? 'bar' : 'bars'} ${slow.join(', ')}.` } : {}),
     action: { kind: 'slower', bpm: speed.tryBpm },
     data: { ...speed, why: speed.rule, slowBars: slow },
+  };
+}
+
+/** #7425: after a whole pass, where his last few whole passes kept missing (neutral words, Karen 16362). */
+export function hotSpotsCard(passes: number, spots: { span: Span; count: number }[]): AdviceCard {
+  const where = list(spots.map((s) => `${barsWord(s.span)} (${s.count} of ${passes})`));
+  return {
+    rule: 'hotSpots',
+    text: `In your last ${passes} play-throughs, the misses were in ${where}. Loop ${barsWord(spots[0].span)}?`,
+    action: { kind: 'loop', span: spots[0].span },
+    data: { passes, spots: spots.map((s) => ({ ...s.span, count: s.count })) },
   };
 }

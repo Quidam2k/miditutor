@@ -196,6 +196,86 @@ def exercise(page) -> None:
     print("SKIP finger-wheel over a note (covered by e2e_wheel_edit.py in Strip)")
 
 
+# #7425: bars drawn on page N (OSMD's g.vf-measure groups carry the bar number as their id).
+BARS_ON_PAGE_JS = """(n) => { const d = document.getElementById('osmdCanvasPage' + n); if (!d) return [];
+  return [...new Set([...d.querySelectorAll('g.vf-measure')].map((g) => parseInt(g.id, 10)))].sort((a, b) => a - b); }"""
+# A loop band lines up with its bar: it spans the bar's measure box (either staff) on a visible page.
+ALIGNED_JS = """(bar) => { const ms = [...document.querySelectorAll('[id^=osmdCanvasPage]')]
+    .filter((d) => getComputedStyle(d).visibility !== 'hidden')
+    .flatMap((d) => [...d.querySelectorAll('g.vf-measure')].filter((g) => g.id === String(bar)))
+    .map((g) => g.getBoundingClientRect());
+  const bands = [...document.querySelectorAll('[data-testid=loop-band]')].map((b) => b.getBoundingClientRect());
+  const ok = ms.length > 0 && bands.length > 0 && ms.every((m) => bands.some((b) =>
+    b.left <= m.left + 3 && b.right >= m.right - 3 && b.top <= m.bottom && b.bottom >= m.top));
+  return { ok, measures: ms.map((m) => [Math.round(m.left), Math.round(m.top), Math.round(m.right)]),
+    bands: bands.map((b) => [Math.round(b.left), Math.round(b.top), Math.round(b.right), Math.round(b.bottom)]) }; }"""
+
+
+def go_bar(page, bar: int, wait: int = 900) -> None:
+    """Put the cursor on `bar`. Going to the bar it already sits on moves nothing (and turns nothing),
+    so it steps off to the next bar first."""
+    loc = page.get_by_test_id("bar-now")
+    loc.click()
+    loc.fill(str(bar + 1))
+    loc.press("Enter")
+    page.wait_for_timeout(300)
+    loc.click()
+    loc.fill(str(bar))
+    loc.press("Enter")
+    page.wait_for_timeout(wait)
+    blur(page)
+
+
+def one_page(page) -> None:
+    """#7425: one page at a time (default): reaching the right-hand page slides it left (Pages 2-3),
+    so the next page is always in view; overlays stay on their bars after the slide; unticked, the
+    old whole-spread turn is back."""
+    box = page.get_by_test_id("page-turn-one")
+    check(box.count() == 1 and box.is_checked(), "'One page at a time' shown and on by default", str(box.count()))
+    go_bar(page, 1, 1500)
+    expect(page, "bar 1 -> [1,2]", [1, 2])
+    p2 = page.evaluate(BARS_ON_PAGE_JS, 2)
+    check(bool(p2), "page 2 has bars", str(p2))
+    if not p2:
+        return
+    go_bar(page, p2[0], 1500)
+    expect(page, f"cursor onto page 2 (bar {p2[0]}) slides to [2,3]", [2, 3])
+    check(label(page).startswith("Pages 2-3"), "label reads Pages 2-3", label(page))
+    go_bar(page, p2[-1], 1200)
+    expect(page, "last bar of page 2: still [2,3], page 3 in view", [2, 3])
+    # Overlays after a slide: a one-bar loop on the right-hand page and one on the left.
+    for which, n in (("right", 3), ("left", 2)):
+        bars = page.evaluate(BARS_ON_PAGE_JS, n)
+        b = bars[len(bars) // 2] if bars else None
+        if b is None:
+            check(False, f"page {n} has bars", "")
+            continue
+        tc.request("POST", "/loop", {"firstBar": b, "lastBar": b})
+        page.wait_for_timeout(1500)
+        got = page.evaluate(ALIGNED_JS, b)
+        check(got["ok"], f"loop band on bar {b} ({which} page, visible {visible_pages(page)}) lines up with the bar", got)
+    tc.request("DELETE", "/loop")
+    page.wait_for_timeout(1000)
+    before = visible_pages(page)
+    key(page, "PageDown")
+    vp = visible_pages(page)
+    check(bool(before) and vp == [before[0] + 2, before[0] + 3], "PageDown after a slide turns a whole spread",
+          f"{before} -> {vp}")
+    box.uncheck()
+    page.wait_for_timeout(600)
+    go_bar(page, 1, 1500)
+    expect(page, "whole-spread: bar 1 -> [1,2]", [1, 2])
+    go_bar(page, p2[0], 1500)
+    expect(page, "whole-spread: cursor on page 2 keeps [1,2]", [1, 2])
+    p3 = page.evaluate(BARS_ON_PAGE_JS, 3)
+    if p3:
+        go_bar(page, p3[0], 1500)
+        expect(page, "whole-spread: cursor on page 3 -> [3,4]", [3, 4])
+    box.check()
+    page.wait_for_timeout(600)
+    go_bar(page, 1, 1500)
+
+
 HAS_BAR_JS = """(n) => [...document.querySelectorAll('[id^=osmdCanvasPage]')]
   .filter((d) => d.style.visibility !== 'hidden')
   .some((d) => [...d.querySelectorAll('svg text')].some((t) => t.textContent.trim() === String(n)))"""
@@ -272,6 +352,7 @@ def main() -> int:
             page.get_by_role("button", name="Score", exact=True).click()
             page.wait_for_selector("[data-testid=bar-now]")
             exercise(page)
+            one_page(page)
             loop_opens(page)
         page.screenshot(path=str(out / "page-turn.png"))
         tid(page, "layout-strip").click()

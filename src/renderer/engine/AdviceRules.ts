@@ -250,3 +250,35 @@ export function spotBack(
   }
   return best;
 }
+
+/** #7425: a bar range his recent whole passes keep missing in, and in how many of them. */
+export interface HotSpot { span: Span; count: number }
+
+/**
+ * #7425 (Todd, 12/4 lesson): after an all-the-way-through, the bars his last `need` whole passes
+ * kept missing in (2+ of them), as 3-5 bar loops (clusterWindows), most passes first, at most 3.
+ */
+export function hotSpots(runs: Run[], whole: Span, need = 3): { passes: number; spots: HotSpot[] } | null {
+  const passes = runs
+    .map((r, i) => ({ r, i }))
+    .filter(({ r }) => r.first === whole.first && r.last === whole.last)
+    .sort((a, b) => b.r.at - a.r.at || a.i - b.i)
+    .slice(0, need)
+    .map(({ r }) => r);
+  if (passes.length < need) return null;
+  const counts = new Map<number, number>();
+  for (const p of passes) {
+    for (const bar of new Set(p.wrongBars)) {
+      if (bar < whole.first || bar > whole.last) continue;
+      counts.set(bar, (counts.get(bar) ?? 0) + 1);
+    }
+  }
+  const weights = [...counts].filter(([, n]) => n >= 2).map(([bar, weight]) => ({ bar, weight }));
+  if (weights.length === 0) return null;
+  const windows = clusterWindows(weights, whole).slice(0, 3);
+  if (windows.length === 0) return null;
+  const spots = windows
+    .map((span) => ({ span, count: passes.filter((p) => p.wrongBars.some((b) => b >= span.first && b <= span.last)).length }))
+    .sort((a, b) => b.count - a.count || a.span.first - b.span.first);
+  return { passes: need, spots };
+}

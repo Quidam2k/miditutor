@@ -5,6 +5,7 @@ import {
   worseThanBest,
   velocityOutlier,
   spotBack,
+  hotSpots,
   type Run,
   type VelSample,
 } from '../src/renderer/engine/AdviceRules';
@@ -366,5 +367,69 @@ describe('spotBack', () => {
     const b = spot({ first: 1, last: 2 });
     const misses = new Map<number, number>([[1, 3], [10, 3]]);
     expect(spotBack([a, b], misses, '2025-01-15')?.spot).toBe(b);
+  });
+});
+
+describe('hotSpots (#7425)', () => {
+  const whole = { first: 1, last: 60 };
+  const pass = (at: number, wrongBars: number[], first = 1, last = 60): Run =>
+    ({ first, last, wrong: wrongBars.length, wrongBars, at });
+
+  it('needs 3 whole passes', () => {
+    expect(hotSpots([pass(1, [17, 18]), pass(2, [17, 18])], whole)).toBeNull();
+  });
+
+  it('ignores runs that are not the whole piece', () => {
+    const runs = [pass(1, [17]), pass(2, [17]), pass(3, [17], 1, 30), pass(4, [17], 10, 60)];
+    expect(hotSpots(runs, whole)).toBeNull();
+  });
+
+  it('a bar missed in only one pass is not a hot spot', () => {
+    expect(hotSpots([pass(1, [17]), pass(2, [30]), pass(3, [45])], whole)).toBeNull();
+  });
+
+  it('bars 17-19 across three passes make one 3-5 bar loop over them', () => {
+    const r = hotSpots([pass(1, [17, 19]), pass(2, [18, 19]), pass(3, [17, 18])], whole);
+    expect(r).not.toBeNull();
+    if (!r) return;
+    expect(r.passes).toBe(3);
+    expect(r.spots).toHaveLength(1);
+    const s = r.spots[0];
+    expect(s.span.first).toBeLessThanOrEqual(17);
+    expect(s.span.last).toBeGreaterThanOrEqual(19);
+    expect(s.span.last - s.span.first + 1).toBeLessThanOrEqual(5);
+    expect(s.count).toBe(3);
+  });
+
+  it('sorts spots by how many passes missed there', () => {
+    const r = hotSpots([pass(1, [41, 17]), pass(2, [41, 17]), pass(3, [17])], whole);
+    expect(r?.spots.map((s) => s.count)).toEqual([3, 2]);
+    expect(r?.spots[0].span.first).toBeLessThanOrEqual(17);
+    expect(r?.spots[1].span.first).toBeLessThanOrEqual(41);
+    expect(r?.spots[1].span.last).toBeGreaterThanOrEqual(41);
+  });
+
+  it('judges only the 3 most recent whole passes', () => {
+    const runs = [pass(1, [5]), pass(2, [5]), pass(10, [30]), pass(11, [30]), pass(12, [])];
+    const r = hotSpots(runs, whole);
+    expect(r?.spots).toHaveLength(1);
+    expect(r?.spots[0].span.first).toBeGreaterThan(5);
+  });
+
+  it('17-18 and 20 follow the 3-5 bar window rule (two loops, both named)', () => {
+    const r = hotSpots([pass(1, [17, 20]), pass(2, [18, 20]), pass(3, [17, 18])], whole);
+    expect(r?.spots.length).toBe(2);
+    const covered = (bar: number) => r?.spots.some((s) => s.span.first <= bar && s.span.last >= bar);
+    expect([17, 18, 20].every(covered)).toBe(true);
+  });
+
+  it('a bar repeated within one pass counts once', () => {
+    expect(hotSpots([pass(1, [17, 17, 17]), pass(2, []), pass(3, [])], whole)).toBeNull();
+  });
+
+  it('gives at most 3 spots', () => {
+    const bars = [5, 15, 25, 35, 45];
+    const r = hotSpots([pass(1, bars), pass(2, bars), pass(3, bars)], whole);
+    expect(r?.spots.length).toBe(3);
   });
 });

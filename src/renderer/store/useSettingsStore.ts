@@ -72,6 +72,9 @@ interface SettingsState {
   parkedDrills: Record<string, SessionSnapshot>;
   /** #10254: the wheel off a note in Strip moves the other way. */
   reverseWheel: boolean;
+  /** #7425: Two pages turns one page at a time as he plays (1-2, 2-3, 3-4, like his binder), so the
+   *  next line is always in view; 'spread' = the old whole-spread turn (1-2, 3-4). */
+  pageTurn: 'page' | 'spread';
   /** #6369: off (default) = the strip's wheel only looks; on = it moves his place a note per notch. */
   wheelSteps: boolean;
   /** #6105: opt-in, off by default: after a 20 s pause in playing, one on-screen line to check wrists and hand position. */
@@ -142,6 +145,7 @@ interface SettingsState {
   /** Set any of the plain number/boolean preferences above. */
   setPrefs: (prefs: Partial<Pick<SettingsState, PrefKey>>) => void;
   setReverseWheel: (on: boolean) => void;
+  setPageTurn: (turn: 'page' | 'spread') => void;
   setWheelSteps: (on: boolean) => void;
   toggleSimplePiece: (title: string) => void;
   markSightRead: (id: string, title: string) => void;
@@ -223,6 +227,7 @@ export const useSettingsStore = create<SettingsState>()(
       freshSeen: [],
       parkedDrills: {},
       reverseWheel: false,
+      pageTurn: 'page',
       wheelSteps: false,
       wristReminder: false,
       grazeMs: GRAZE_MS,
@@ -262,6 +267,7 @@ export const useSettingsStore = create<SettingsState>()(
       climbTipSeen: false,
       setPrefs: (prefs) => set(prefs),
       setReverseWheel: (on) => set({ reverseWheel: on }),
+      setPageTurn: (turn) => set({ pageTurn: turn }),
       setWheelSteps: (on) => set({ wheelSteps: on }),
 
       toggleSimplePiece: (title) =>

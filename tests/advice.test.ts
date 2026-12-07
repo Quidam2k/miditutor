@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
-  ADVICE_GAP_MS, actionLabel, mayOffer, pauseCard, quietToday, reshapeCard, spotBackCard, velocityCard, worseCard,
+  ADVICE_GAP_MS, actionLabel, hotSpotsCard, mayOffer, pauseCard, quietToday, reshapeCard, spotBackCard, velocityCard, worseCard,
 } from '../src/renderer/engine/Advice';
 
 describe('Advice gate (#6530 E)', () => {
@@ -46,5 +46,15 @@ describe('Advice cards (#6530 E)', () => {
     expect(velocityCard('E4', 6, 0.62, 3, 'R').action).toBeUndefined();
     expect(spotBackCard({ first: 9, last: 11 }, 3, 4).text).toBe('Bars 9-11 came off your list 3 days ago; the misses are back (4 today).');
     expect(spotBackCard({ first: 9, last: 11 }, 1, 4).text).toContain('yesterday');
+  });
+});
+
+describe('hotSpotsCard (#7425)', () => {
+  it('names each spot with its pass count, neutral words, and loops the first', () => {
+    const c = hotSpotsCard(3, [{ span: { first: 16, last: 19 }, count: 3 }, { span: { first: 41, last: 43 }, count: 2 }]);
+    expect(c.rule).toBe('hotSpots');
+    expect(c.text).toBe('In your last 3 play-throughs, the misses were in bars 16-19 (3 of 3) and bars 41-43 (2 of 3). Loop bars 16-19?');
+    expect(c.action).toEqual({ kind: 'loop', span: { first: 16, last: 19 } });
+    expect(actionLabel(c.action!)).toBe('Loop bars 16-19');
   });
 });

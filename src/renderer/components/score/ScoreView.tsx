@@ -19,11 +19,11 @@ import { markedTempo, playedTempo } from '../../engine/Tempo';
 import { glideMs, glideProgress, letGo } from '../../engine/glide';
 import { slowBars, speedVsMisses } from '../../engine/SpeedMisses';
 import {
-  ADVICE_PAUSE_MS, ADVICE_STALE_MS, actionLabel, gapOpen, mayOffer, pauseCard, reshapeCard, speedCard, spotBackCard,
+  ADVICE_PAUSE_MS, ADVICE_STALE_MS, actionLabel, gapOpen, hotSpotsCard, mayOffer, pauseCard, reshapeCard, speedCard, spotBackCard,
   velocityCard, worseCard, type AdviceCard, type AdviceRule,
 } from '../../engine/Advice';
 import { buildPlan, LESSON_MIN_LAPS, lessonLabel, lessonLapDone, nextLabel, skipStep, type LessonState } from '../../engine/LessonPlan';
-import { loopReshape, pauseBefore, spotBack, velocityOutlier, worseThanBest, type Run, type VelSample } from '../../engine/AdviceRules';
+import { hotSpots, loopReshape, pauseBefore, spotBack, velocityOutlier, worseThanBest, type Run, type VelSample } from '../../engine/AdviceRules';
 import { PianoKeyboard88, keyCenterPct } from '../homework/PianoKeyboard88';
 import { MiniStaff, MiniStaffPart, miniStaffPlacements, miniDuration, MINI_STAFF_BAND_PX } from './MiniStaff';
 import { PracticeReport } from './PracticeReport';
@@ -824,6 +824,7 @@ export function ScoreView() {
   const setShowKeyboard = useSettingsStore((s) => s.setShowKeyboard);
   const trainingWheels = useSettingsStore((s) => s.trainingWheels);
   const reverseWheel = useSettingsStore((s) => s.reverseWheel);
+  const pageTurn = useSettingsStore((s) => s.pageTurn);
   const wheelSteps = useSettingsStore((s) => s.wheelSteps);
   const setWheelSteps = useSettingsStore((s) => s.setWheelSteps);
   // #6369: the strip's wheel slid the music away from his place; the next note brings it back.
@@ -1554,17 +1555,42 @@ export function ScoreView() {
   // #6373: Pages shows one spread (two pages) at a time. The other pages keep their place in the
   // grid, only hidden, so every overlay drawn over them stays where it was; a turn scrolls the
   // spread's row up under the toolbar. OSMD's own follow is off here: the spread follows instead.
+  // #7425: spreadRef is the spread's LEFT page (0-based). With pageTurn 'page' (default) a spread can
+  // start on any page (2-3 as well as 1-2), so the next line is always in view, like his binder; with
+  // 'spread' it starts on odd pages only (1-2, 3-4), the old whole-spread turn.
   const spreadRef = useRef(0);
+  const spreadParityRef = useRef(0);
   const [spreadView, setSpreadView] = useState<{ at: number; pages: number; top: number; height: number } | null>(null);
+  const pageDivs = useCallback(() => {
+    const container = containerRef.current;
+    return container ? [...container.children].filter((el): el is HTMLElement => /^osmdCanvasPage\d+$/.test(el.id)) : [];
+  }, []);
+  /** The left page a spread wanting `want` on its left actually starts on (clamped, odd-only for 'spread'). */
+  const spreadStart = useCallback((want: number, count: number) => {
+    if (useSettingsStore.getState().pageTurn === 'spread') return Math.max(0, Math.min(Math.ceil(count / 2) - 1, Math.floor(want / 2))) * 2;
+    return Math.max(0, Math.min(count - 2, want));
+  }, []);
   const showSpread = useCallback((want: number, scroll: boolean) => {
     const container = containerRef.current;
     if (!container) return;
-    const pages = [...container.children].filter((el): el is HTMLElement => /^osmdCanvasPage\d+$/.test(el.id));
+    const pages = pageDivs();
     if (pages.length === 0) return;
-    const at = Math.max(0, Math.min(Math.ceil(pages.length / 2) - 1, want));
+    const at = spreadStart(want, pages.length);
     spreadRef.current = at;
-    pages.forEach((p, k) => { p.style.visibility = Math.floor(k / 2) === at ? '' : 'hidden'; });
-    const first = pages[at * 2];
+    // Each page takes slot k + parity in the two-column grid, so the spread's two pages share a row.
+    // Pages are only hidden, never taken out, so overlays keep their place; when the parity flips the
+    // pages move, and the overlays are measured again (layoutTick).
+    const parity = at % 2;
+    pages.forEach((p, k) => {
+      p.style.visibility = k === at || k === at + 1 ? '' : 'hidden';
+      p.style.gridRow = String(Math.floor((k + parity) / 2) + 1);
+      p.style.gridColumn = String(((k + parity) % 2) + 1);
+    });
+    if (parity !== spreadParityRef.current) {
+      spreadParityRef.current = parity;
+      setLayoutTick((t) => t + 1);
+    }
+    const first = pages[at];
     setSpreadView({ at, pages: pages.length, top: first.offsetTop, height: first.offsetHeight });
     if (!scroll) return;
     const box = scrollBoxOf(container);
@@ -1576,20 +1602,21 @@ export function ScoreView() {
     // Room above the pages for the "Pages 3-4 of 7" bar.
     box.scrollTop += first.getBoundingClientRect().top - SPREAD_BAR_PX - top;
   }, []);
-  const turnSpread = useCallback((way: number) => showSpread(spreadRef.current + way, true), [showSpread]);
-  // The spread the cursor is on: OSMD moves its cursor into that page's div.
+  // A manual turn (Page Up/Down, wheel, buttons, edges) moves a whole spread either way.
+  const turnSpread = useCallback((way: number) => showSpread(spreadRef.current + 2 * way, true), [showSpread]);
+  // The page (0-based) the cursor is on: OSMD moves its cursor into that page's div.
   const cursorSpread = useCallback(() => {
     const id = osmdRef.current?.cursor.cursorElement?.parentElement?.id ?? '';
     const page = Number(/^osmdCanvasPage(\d+)$/.exec(id)?.[1] ?? 0);
-    return page ? Math.floor((page - 1) / 2) : null;
+    return page ? page - 1 : null;
   }, []);
-  // #6585: the spread a bar is drawn on (null before the pages exist).
+  // #6585: the page (0-based) a bar is drawn on (null before the pages exist).
   const spreadOfBar = useCallback((bar: number) => {
     const osmd = osmdRef.current;
     const container = containerRef.current;
     if (!osmd || !container || bar < 1) return null;
     const page = Number(/^osmdCanvasPage(\d+)$/.exec(pageSvgOf(osmd, container, bar - 1)?.parentElement?.id ?? '')?.[1] ?? 0);
-    return page ? Math.floor((page - 1) / 2) : null;
+    return page ? page - 1 : null;
   }, []);
 
   // #7229: a glide in flight: its frame, its end-early subscription, and whether the Strip scrolls with it.
@@ -2309,6 +2336,7 @@ export function ScoreView() {
     const title = pieceLabelRef.current;
     const loop = loopKeyOf();
     const steps = followerRef.current?.steps ?? [];
+    const wholePiece = !followerRef.current?.range; // #7425: no loop set
     // This loop's data as it stands now (the next lap adds to it while the roll-up loads).
     const d = adviceData();
     const laps = d.laps.map((l) => [...l]);
@@ -2367,9 +2395,18 @@ export function ScoreView() {
         const r = worseThanBest(live, others);
         return r ? worseCard(r.now, r.best, r.windows) : null;
       };
+      // #7425: an all-the-way-through (the whole piece, no loop): where his last 3 whole passes kept missing.
+      const hot = () => {
+        const whole = steps.length ? { first: steps[0].measure, last: steps[steps.length - 1].measure } : null;
+        if (!p || !whole || !wholePiece || bars.first !== whole.first || bars.last !== whole.last || !ok('hotSpots')) return null;
+        const runs: Run[] = p.runs.filter((x) => x.kind === 'pass')
+          .map((x) => ({ first: x.firstBar, last: x.lastBar, wrong: x.wrong, wrongBars: x.wrongBars ?? [], at: x.at }));
+        const r = hotSpots(runs, whole);
+        return r ? hotSpotsCard(r.passes, r.spots) : null;
+      };
       return kind === 'lap'
         ? speed() ?? back() ?? reshape() ?? pause() ?? quieter()
-        : speed() ?? worse() ?? back() ?? pause() ?? quieter();
+        : hot() ?? speed() ?? worse() ?? back() ?? pause() ?? quieter();
     };
     const offer = (roll: Rollup | null) => {
       if (pieceNameRef.current !== name || pendingAdviceRef.current) return;
@@ -3113,10 +3150,10 @@ export function ScoreView() {
     }
     // #6851: bring the spread to the top, clear of the toolbar (no loop: the spread he is on). The rows
     // above it are still settling on open, so once more a moment later, for the same spread.
-    const open = at ?? spreadRef.current;
+    const open = spreadStart(at ?? spreadRef.current, pageDivs().length);
     showSpread(open, true);
     window.setTimeout(() => { if (pagesOpenedRef.current && spreadRef.current === open) showSpread(open, true); }, 350);
-  }, [scoreLayout, status, drawn, loopBars, cursorStep, spreadOfBar, showSpread]); // drawn: each redraw (layout change) re-checks
+  }, [scoreLayout, status, drawn, loopBars, cursorStep, spreadOfBar, showSpread, spreadStart, pageDivs]); // drawn: each redraw (layout change) re-checks
   // #6851: the page height is the room above the keyboard strip, so a strip that comes or goes
   // (Keyboard box, mini staff) needs the pages laid out again.
   const miniStaffOn = useSettingsStore((s) => s.miniStaff);
@@ -3134,9 +3171,15 @@ export function ScoreView() {
     if (scoreLayout !== 'pages' || status !== 'ready') return;
     if (holdSpreadAtStepRef.current === cursorStep) return; // opened on his loop (#6585)
     holdSpreadAtStepRef.current = null;
-    const at = cursorSpread();
-    if (at !== null && at !== spreadRef.current) showSpread(at, true);
-  }, [cursorStep, scoreLayout, status, showSpread, cursorSpread]);
+    const page = cursorSpread();
+    if (page === null) return;
+    const at = spreadRef.current;
+    // On the spread's left page: stay. One page at a time (#7425): reaching the right page slides it
+    // to the left, so the page after it comes into view. Whole spread: the right page is in view too.
+    if (page === at || (page === at + 1 && useSettingsStore.getState().pageTurn === 'spread')) return;
+    const want = spreadStart(page, pageDivs().length);
+    if (want !== at) showSpread(want, true);
+  }, [cursorStep, scoreLayout, status, showSpread, cursorSpread, spreadStart, pageDivs]);
 
   // Keep the latest hand for loading without reloading OSMD on a hand switch.
   useEffect(() => {
@@ -3202,6 +3245,7 @@ export function ScoreView() {
     let disposed = false;
     setStatus('loading');
     spreadRef.current = 0;
+    spreadParityRef.current = 0;
     pagesOpenedRef.current = false; // #6851: a new piece opens its spread at the top too
     setSpreadView(null);
 
@@ -4572,6 +4616,16 @@ export function ScoreView() {
             </button>
           ))}
         </div>
+        {scoreLayout === 'pages' && (
+          <label className="ml-2 flex items-center gap-1.5 text-sm text-gray-300" title="On: as you reach the right-hand page it slides left, so the next page is always in view (pages 1-2, 2-3, 3-4, like your binder). Off: turns a whole spread (1-2, then 3-4).">
+            <input type="checkbox" data-testid="page-turn-one" checked={pageTurn === 'page'}
+              onChange={(e) => {
+                useSettingsStore.getState().setPageTurn(e.target.checked ? 'page' : 'spread');
+                showSpread(spreadRef.current, false);
+              }} />
+            One page at a time
+          </label>
+        )}
       </>
     ),
     follow: (
@@ -5762,8 +5816,8 @@ export function ScoreView() {
             } : undefined}
           />
           {scoreLayout === 'pages' && spreadView && !showPhoto && (() => {
-            const last = Math.ceil(spreadView.pages / 2) - 1;
-            const lo = spreadView.at * 2 + 1;
+            const last = spreadStart(spreadView.pages, spreadView.pages); // the last spread's left page
+            const lo = spreadView.at + 1;
             const hi = Math.min(spreadView.pages, lo + 1);
             const edge = 'absolute z-10 flex w-7 items-center justify-center text-2xl text-gray-300 hover:bg-sky-100/60 hover:text-sky-700 disabled:invisible';
             const turn = (way: number) => (e: React.MouseEvent) => {
@@ -5784,9 +5838,9 @@ export function ScoreView() {
                   {loopBars && (() => {
                     // #6585: a loop that runs past this spread is not silently cut off.
                     const end = spreadOfBar(loopBars.last);
-                    return end !== null && end > spreadView.at ? (
+                    return end !== null && end > spreadView.at + 1 ? (
                       <span className="text-sky-700" data-testid="page-loop-note">
-                        · loop bars {loopBars.first}–{loopBars.last} goes on to page {end * 2 + 1}
+                        · loop bars {loopBars.first}–{loopBars.last} goes on to page {end + 1}
                       </span>
                     ) : null;
                   })()}
