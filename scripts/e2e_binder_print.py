@@ -32,6 +32,29 @@ def check(cond, label, detail=""):
         FAILS.append(label)
 
 
+def line_numbers(html: str, what: str) -> None:
+    """#7426: a bar number on the first AND last bar of each line (Sorcerer: 4+5+4 = 13 lines), the end
+    one in the start one's font; Lento and Giocoso in one style (bold, upright). Bar numbers are SVG text
+    above 5 (fingers are 1-5); a number on every bar would be ~60 of them."""
+    nums = {int(n) for n in re.findall(r">\s*(\d{1,3})\s*</text>", html) if int(n) > 5}
+    ends = re.findall(r'<text[^>]*data-line-end-number="(\d+)"[^>]*>', html)
+    check(len(set(ends)) == 13, f"{what}: a number on the last bar of each of the 13 lines", f"ends={sorted(set(ends), key=int)}")
+    check(20 <= len(nums) <= 32, f"{what}: bar numbers at line starts and ends only", f"distinct={len(nums)}")
+    def font(tag: str):
+        return tuple((re.search(attr + r'="([^"]*)"', tag) or [None, None])[1] for attr in ("font-family", "font-size"))
+    end_tag = (re.search(r'<text[^>]*data-line-end-number="\d+"[^>]*>', html) or [""])[0]
+    start_tag = (re.search(r'<text(?![^>]*data-line-end-number)[^>]*>\s*11\s*</text>', html) or [""])[0]
+    check(bool(end_tag) and bool(start_tag) and font(end_tag) == font(start_tag),
+          f"{what}: end numbers in the start numbers' font", f"{font(end_tag)} vs {font(start_tag)}")
+    def look(word: str) -> str:
+        tag = (re.search(r"<text[^>]*>\s*" + word + r"\s*</text>", html) or [""])[0].lower()
+        italic = 'font-style="italic"' in tag and "font-style: normal" not in tag
+        bold = 'font-weight="bold"' in tag or "font-weight: bold" in tag
+        return ("bold " if bold else "") + ("italic" if italic else "upright")
+    check(look("Lento") == look("Giocoso") == "bold upright", f"{what}: Lento and Giocoso in one style",
+          f"Lento={look('Lento')} Giocoso={look('Giocoso')}")
+
+
 def seed(pieces: Path) -> None:
     if not str(LIBRARY) or not (LIBRARY / f"{VERIFIED}.musicxml").exists():
         sys.exit("set MIDITUTOR_REVIEW_LIBRARY to the desk review library")
@@ -128,10 +151,7 @@ def run(pieces: Path) -> None:
     low = html.lower()
     left = [c for c in HINT_COLOURS if c in low]
     check(not left, "no hint colour left in the print", ",".join(left))
-    # #6107: bar numbers only at the start of each line (Sorcerer: 4+5+4 = 13 lines). Bar numbers are SVG
-    # text above 5 (fingers are 1-5); a number on every bar would be ~60 of them.
-    nums = [int(n) for n in re.findall(r">\s*(\d{1,3})\s*</text>", html) if int(n) > 5]
-    check(0 < len(set(nums)) <= 16, "bar numbers only at line starts (about 13 lines)", f"distinct={len(set(nums))}")
+    line_numbers(html, "binder")
     # Fingerings carry their own ink + font, apart from the bar numbers.
     check("rgb(30, 58, 138)" in html and "arial" in html.lower(), "fingerings are navy sans-serif")
     # Paper page breaks: page 2 must open on bar 23 and page 3 on bar 51.
@@ -154,8 +174,7 @@ def run(pieces: Path) -> None:
     check(tpages == 3, "teacher PDF has 3 pages (one side each)", f"pages={tpages}")
     torder = re.findall(r'class="side(?: back)?" data-page="(\d+)"', thtml)
     check(torder == ["1", "2", "3"] and 'class="side back"' not in thtml, "teacher pages run 1,2,3, no back sides", ",".join(torder))
-    tnums = [int(n) for n in re.findall(r">\s*(\d{1,3})\s*</text>", thtml) if int(n) > 5]
-    check(0 < len(set(tnums)) <= 16, "teacher PDF: bar numbers only at line starts (about 13 lines)", f"distinct={len(set(tnums))}")
+    line_numbers(thtml, "teacher PDF")
     check(not [c for c in HINT_COLOURS if c in thtml.lower()], "teacher PDF: no hint colour")
     check("padding:0.5in" in thtml and "text-align:center" in thtml, "teacher PDF: even 0.5in margins, folio centred")
     tfirsts = []

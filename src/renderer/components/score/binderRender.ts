@@ -44,6 +44,84 @@ function inkFingerings(osmd: OpenSheetMusicDisplay) {
   }
 }
 
+/**
+ * #7426 (JP, 12/4 lesson): a character word like "Giocoso" or "dolce" prints in the same bold upright
+ * type as a tempo word like "Lento", so they read as the same kind of marking. OSMD sets tempo words
+ * bold and mood/other words italic; marks that change over time (rit., accel., cresc.) stay italic.
+ */
+const GRADUAL = /^(rit|ritard|riten|rall|accel|stringendo|allarg|smorz|morendo|cresc|decresc|dim|poco a poco|a tempo)/i;
+function oneWordStyle(root: HTMLElement) {
+  // OSMD draws mood and other words italic, tempo words bold upright, dynamics (p, mf) bold italic.
+  for (const text of root.querySelectorAll('svg text')) {
+    const word = (text.textContent ?? '').trim();
+    if (text.getAttribute('font-style') !== 'italic' || text.getAttribute('font-weight') === 'bold') continue;
+    if (!/^[A-Za-zÀ-ÿ][A-Za-zÀ-ÿ .'-]{2,}$/.test(word) || GRADUAL.test(word)) continue;
+    text.setAttribute('font-style', 'normal');
+    text.setAttribute('font-weight', 'bold');
+  }
+}
+
+/**
+ * #7426 (JP, 12/4 lesson): a bar number on the LAST bar of each line too, not only the first (#6107).
+ * OSMD can only number every bar or each line's first, so the end number is a copy of the line's start
+ * number (same font, size and ink), right-aligned to the line's last barline and set above whatever is
+ * drawn over that bar, so it never sits on a barline or a time signature.
+ */
+function numberLineEnds(osmd: OpenSheetMusicDisplay) {
+  const unit = 10 * (osmd.zoom || 1); // OSMD units to SVG px
+  // OSMD's label node is its <text>, or a group holding it.
+  const textOf = (drawn: unknown) =>
+    drawn instanceof SVGTextElement ? drawn : drawn instanceof SVGElement ? drawn.querySelector('text') : null;
+  for (const page of osmd.GraphicSheet?.MusicPages ?? []) {
+    // A start number OSMD drew on this page: the look (font, size, ink) and the units-to-px offset.
+    // The first line has none (OSMD never numbers bar 1), so it borrows another line's.
+    let model: { node: SVGTextElement; dx: number; dy: number; lift: number } | null = null;
+    for (const system of page.MusicSystems ?? []) {
+      const start = system.MeasureNumberLabels?.[0];
+      const node = textOf(start?.SVGNode);
+      const line = system.StaffLines?.[0];
+      if (!start || !node || !line) continue;
+      const at = start.PositionAndShape.AbsolutePosition;
+      const dx = parseFloat(node.getAttribute('x') ?? '') - at.x * unit;
+      const dy = parseFloat(node.getAttribute('y') ?? '') - at.y * unit;
+      if (!Number.isFinite(dx) || !Number.isFinite(dy)) continue;
+      // The start number's bottom sits this far above the staff (or its ink); the end one matches.
+      model = { node, dx, dy, lift: Math.max(0.3, line.PositionAndShape.AbsolutePosition.y - at.y) };
+      break;
+    }
+    if (!model) continue;
+    const { dx, dy } = model;
+    for (const system of page.MusicSystems ?? []) {
+      const line = system.StaffLines?.[0];
+      if (!line) continue;
+      const startText = system.MeasureNumberLabels?.[0]?.Label.text;
+      const measures = line.Measures.filter((m) => m.MeasureNumber > 0 && m.parentSourceMeasure);
+      const last = measures[measures.length - 1];
+      if (!last || measures.length < 2) continue; // a one-bar line already has its number
+      const text = String(last.parentSourceMeasure.getPrintedMeasureNumber());
+      if (text === startText) continue;
+      const node = textOf(system.MeasureNumberLabels?.[0]?.SVGNode) ?? model.node;
+      const box = last.PositionAndShape;
+      const left = box.RelativePosition.x;
+      const right = left + box.BorderRight;
+      // Only the ink right under the number counts (its own width at the barline): an 8va bracket or a
+      // slur that ends earlier in the bar must not push it up into the line above or the credits.
+      const width = text.length * 1.1 + 0.4; // OSMD units, at the bar-number size
+      const sky = Math.min(0, line.SkyBottomLineCalculator.getSkyLineMinInRange(Math.max(left, right - width), right));
+      const lineTop = line.PositionAndShape.AbsolutePosition.y;
+      const endX = line.PositionAndShape.AbsolutePosition.x + right;
+      const y = Math.min(lineTop + sky - 0.3, lineTop - model.lift);
+      const copy = node.cloneNode(true) as SVGTextElement;
+      copy.textContent = text;
+      copy.setAttribute('text-anchor', 'end');
+      copy.setAttribute('x', String(endX * unit + dx - 1));
+      copy.setAttribute('y', String(y * unit + dy));
+      copy.setAttribute('data-line-end-number', text);
+      node.parentNode?.insertBefore(copy, node.nextSibling);
+    }
+  }
+}
+
 /** Navy, not one of the app's hint colours (those are blanked in print). */
 const FINGER_INK = '#1e3a8a';
 
@@ -171,6 +249,8 @@ export async function renderBinderHtml(opts: {
         }
       }
       inkFingerings(osmd);
+      oneWordStyle(div);
+      numberLineEnds(osmd);
       svgs.push(...Array.from(div.querySelectorAll('svg')).map((svg) => svg.cloneNode(true) as SVGSVGElement));
     }
     const pages = svgs.length;
