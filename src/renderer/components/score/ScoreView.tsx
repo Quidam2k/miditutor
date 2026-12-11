@@ -2269,6 +2269,9 @@ export function ScoreView() {
     spotTipTimerRef.current = window.setTimeout(() => setSpotTip(''), 3000);
   };
   const spanText = (sp: { first: number; last: number }) => (sp.first === sp.last ? `bar ${sp.first}` : `bars ${sp.first}–${sp.last}`);
+  // #7805: one spot that grew is "grew bars a–b into c–d", not "joined 1 spots" (seen live 12/11).
+  const joinedText = (m: { from: { first: number; last: number }[]; to: { first: number; last: number } }) =>
+    m.from.length === 1 ? `grew ${spanText(m.from[0])} into ${spanText(m.to)}` : `joined ${m.from.length} spots into ${spanText(m.to)}`;
   const putSpot = (span: { first: number; last: number }) => {
     const st = useSettingsStore.getState();
     const title = pieceLabelRef.current;
@@ -2354,7 +2357,7 @@ export function ScoreView() {
           ats: g.merged.map((m) => m.at),
           text: g.merged.map((m) => {
             const sp = into(m);
-            return `joined ${m.from.length} spots into ${spanText(m.to)}${sp ? ` (alone ${Math.min(sp.alone, need)}/${need}, in context ${Math.min(sp.inContext, need)}/${need} carried over)` : ''}`;
+            return `${joinedText(m)}${sp ? ` (alone ${Math.min(sp.alone, need)}/${need}, in context ${Math.min(sp.inContext, need)}/${need} carried over)` : ''}`;
           }).join(' · '),
         });
         reportEvent('spot', { regrouped: g.merged.map((m) => ({ from: m.from.map(({ first, last }) => ({ first, last })), to: m.to })) });
@@ -2383,7 +2386,7 @@ export function ScoreView() {
       if (merged.length) st.logMerges(title, merged);
       // #7805: joins only happen as a piece opens; they go in the join note (with its undo), not the 3 s tip.
       if (merged.length) {
-        const text = merged.map((m) => `joined ${m.from.length} spots into ${spanText(m.to)}`).join(' · ');
+        const text = merged.map(joinedText).join(' · ');
         setJoinNote((prev) => ({ ats: [...(prev?.ats ?? []), ...merged.map((m) => m.at)], text: prev ? `${prev.text} · ${text}` : text }));
       }
       if (added.length) showSpotTip(`Added: ${added.map(spanText).join(', ')}`);
