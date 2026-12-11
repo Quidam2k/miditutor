@@ -5,7 +5,7 @@ import { GRAZE_MS } from '../engine/ScoreFollower';
 import { starsOf, toggleSpan } from '../engine/OutwardChunk';
 import type { AdviceQuiet, AdviceRule } from '../engine/Advice';
 import { quietToday } from '../engine/Advice';
-import { removeSpot, SPOT_KEEP_DAYS, undoMerge, type Dismissed, type Spot, type SpotMerge } from '../engine/TroubleSpots';
+import { removeSpot, SPOT_KEEP_DAYS, undoMerge, type Dismissed, type Spot, type SpotMerge, type Unjoined } from '../engine/TroubleSpots';
 import { persist } from 'zustand/middleware';
 import { Clef } from '../types/music';
 import { ExerciseType } from '../types/exercise';
@@ -48,6 +48,10 @@ interface SettingsState {
   spotDismissed: Record<string, Dismissed[]>;
   // #6530: auto spots the window rule merged, newest last (last 10 per piece), so a merge can be undone.
   spotMerges: Record<string, SpotMerge[]>;
+  /** #7805: teacher bar ranges he took off the Loops list, per piece, as "<lesson date>:<first>-<last>". */
+  jpHidden: Record<string, string[]>;
+  /** #7805: joins he undid, per piece (last 10, a week), so the next open doesn't join them again. */
+  spotUnjoined: Record<string, Unjoined[]>;
   /** #6460: clean loops alone AND clean passes in context it takes to clear a spot (Todd: 5). */
   spotClean: number;
   /** #5259: the piece list shows only favorites (and the piece on screen). */
@@ -174,6 +178,7 @@ interface SettingsState {
   setSpots: (title: string, spots: Spot[]) => void;
   logMerges: (title: string, merges: SpotMerge[]) => void;
   undoLastMerge: (title: string) => SpotMerge | null;
+  hideJp: (title: string, key: string) => void;
   dismissSpot: (title: string, span: { first: number; last: number }, keep?: boolean) => void;
   setKeepBpm: (title: string, bpm: number) => void;
   setClimbTarget: (title: string, bpm: number) => void;
@@ -214,6 +219,8 @@ export const useSettingsStore = create<SettingsState>()(
       troubleSpots: {},
       spotDismissed: {},
       spotMerges: {},
+      jpHidden: {},
+      spotUnjoined: {},
       spotClean: 5,
       favoritesOnly: false,
       trainerClef: 'treble',
@@ -316,6 +323,8 @@ export const useSettingsStore = create<SettingsState>()(
       setSpots: (title, spots) => set((s) => ({ troubleSpots: { ...s.troubleSpots, [title]: spots } })),
       logMerges: (title, merges) =>
         set((s) => ({ spotMerges: { ...s.spotMerges, [title]: [...own<SpotMerge>(s.spotMerges, title), ...merges].slice(-10) } })),
+      hideJp: (title, key) =>
+        set((s) => ({ jpHidden: { ...s.jpHidden, [title]: [...own<string>(s.jpHidden, title).filter((k) => k !== key), key].slice(-20) } })),
       undoLastMerge: (title) => {
         const list = own<SpotMerge>(get().spotMerges, title);
         const last = list[list.length - 1];
@@ -323,6 +332,11 @@ export const useSettingsStore = create<SettingsState>()(
         set((s) => ({
           troubleSpots: { ...s.troubleSpots, [title]: undoMerge(own(s.troubleSpots, title), last) },
           spotMerges: { ...s.spotMerges, [title]: list.slice(0, -1) },
+          spotUnjoined: {
+            ...s.spotUnjoined,
+            [title]: [...own<Unjoined>(s.spotUnjoined, title).filter((u) => Date.now() - u.at < SPOT_KEEP_DAYS * 86_400_000),
+              { ...last.to, at: Date.now() }].slice(-10),
+          },
         }));
         return last;
       },

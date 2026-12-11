@@ -41,7 +41,8 @@ import { BinderPreview, type BinderPreviewData } from './BinderPreview';
 import { fingersLowToHigh, nextFinger, passLoopEdge, prevPlayable, stepForWheel, stepOfBar, wheelNotch } from './noteEdit';
 import { chunkLabel, grewLabel, lapDone, loopEnd, parseTargets, rangeEdited, reachedLabel, startChunk, type ChunkState } from '../../engine/BackwardChunk';
 import { outerFor, outwardGrewLabel, outwardLabel, outwardLapDone, outwardRangeEdited, starsInOrder, starsOf, startOutward } from '../../engine/OutwardChunk';
-import { addSpot, AUTO_MAX_PER_CHECK, AUTO_OPEN_CAP, autoSpots, countPass, MAX_SPOT_BARS, prune, spotAround, spotLabel, type Spot } from '../../engine/TroubleSpots';
+import { addSpot, AUTO_MAX_PER_CHECK, AUTO_OPEN_CAP, autoSpots, clearedThisWeek, countPass, MAX_SPOT_BARS, prune, regroupSpots, spotAround, spotForLoop, spotLabel, type Spot } from '../../engine/TroubleSpots';
+import { parseBars } from '../../engine/Homework';
 import { localDay, own } from '../../store/useSettingsStore';
 import type { Rollup } from '../../../shared/practiceRollup';
 import { KeyGate, gateAsk, gateShown, keyGate, keyGateInput } from '../../engine/KeyFirst';
@@ -876,6 +877,8 @@ export function ScoreView() {
   const [pickStart, setPickStart] = useState<number | null>(null);
   const [loopBars, setLoopBars] = useState<{ first: number; last: number } | null>(null);
   const loopOn = loopArmed || !!loopBars;
+  // #7805 meter: a new loop starts its clean-lap count at 0.
+  useEffect(() => { loopCleanRef.current = 0; setLoopClean(0); }, [loopBars?.first, loopBars?.last]);
   // #6369: the range a spin over the range boxes is showing, shaded before it lands.
   const [previewBars, setPreviewBars] = useState<{ first: number; last: number } | null>(null);
   const [lap, setLap] = useState(1);
@@ -937,10 +940,26 @@ export function ScoreView() {
   const keepLapsSinceAdviceRef = useRef(0);
   const checkAdviceRef = useRef<(bars: { first: number; last: number }, kind: 'lap' | 'pass' | 'keep') => void>(() => {});
   const spotPassRef = useRef<() => void>(() => {});
-  const checkSpotsRef = useRef<(range: { first: number; last: number }) => void>(() => {});
+  const checkSpotsRef = useRef<(range: { first: number; last: number }, opening?: boolean) => void>(() => {});
   const [spotTip, setSpotTip] = useState('');
   const spotTipTimerRef = useRef<number | undefined>(undefined);
   useEffect(() => () => window.clearTimeout(spotTipTimerRef.current), []);
+  // #7805 item 5 (Todd msg 75690): the spot-cleared moment, bigger and longer than the 3 s tip, with the week's tally.
+  const [cheer, setCheer] = useState<{ head: string; more: string; week: number } | null>(null);
+  const cheerTimerRef = useRef<number | undefined>(undefined);
+  useEffect(() => () => window.clearTimeout(cheerTimerRef.current), []);
+  const showCheer = (head: string, more = '', week = 0) => {
+    setCheer({ head, more, week });
+    window.clearTimeout(cheerTimerRef.current);
+    cheerTimerRef.current = window.setTimeout(() => setCheer(null), 12000);
+  };
+  // #7805 (Karen): when a piece opens and his spots join into sections, say so until he closes it.
+  const [joinNote, setJoinNote] = useState<{ text: string; ats: number[] } | null>(null);
+  // #7805 meter: clean laps of the loop he is on since he picked it (for a loop that isn't one of his spots).
+  const [loopClean, setLoopClean] = useState(0);
+  const loopCleanRef = useRef(0);
+  // #7805: the newest lesson's notes for this piece; JP's bars are read from them (parseBars) at render.
+  const [jpNotes, setJpNotes] = useState<{ date: string; notes: string[] } | null>(null);
   // #5945: opened at each loop wrap; notes played on past the loop's end are overruns.
   const overrunRef = useRef<Overrun | null>(null);
   // #5799: every wrong key thuds (keys within MISS_FLOOR_MS of the last thud share it).
@@ -1282,11 +1301,14 @@ export function ScoreView() {
   useEffect(() => {
     let live = true;
     setHomeworkBpm(null);
+    setJpNotes(null);
+    setJoinNote(null);
     const file = piece.id.startsWith('file:') ? piece.id.slice(5) : null;
     if (!file) return;
     void window.tutorBridge?.getHomework?.().then((hw) => {
       const item = hw?.items.find((i) => i.kind === 'piece' && (i.file === file || i.files?.includes(file)));
       if (live && item) setHomeworkBpm(parseTempo([item.label, ...(item.notes ?? [])].join(' ')));
+      if (live && item && hw) setJpNotes({ date: hw.date, notes: item.notes ?? [] });
     }).catch(() => {});
     return () => { live = false; };
   }, [piece.id]);
@@ -2273,30 +2295,72 @@ export function ScoreView() {
     const st = useSettingsStore.getState();
     const title = pieceLabelRef.current;
     const before = own(st.troubleSpots, title);
+    const need = st.spotClean;
+    // #7805 meter: a clean lap of a loop that isn't one of his spots counts toward "done" for this loop.
+    const loopSpot = r ? spotForLoop(before, lapBars) : null;
+    // Every clean lap counts, so if his spot comes off mid-loop the meter carries on from the real number.
+    if (r && wrongBars.size === 0) {
+      loopCleanRef.current++;
+      setLoopClean(loopCleanRef.current);
+      if (!loopSpot && loopCleanRef.current === need) {
+        showCheer(`${need} clean laps of ${spanText(lapBars)}: done!`, 'Move on, or try it inside a longer loop.');
+        void playChime();
+      }
+    }
     if (before.length) {
-      const { spots, ticked } = countPass(before, lapBars, wrongBars, st.spotClean, localDay());
+      const { spots, ticked } = countPass(before, lapBars, wrongBars, need, localDay());
       st.setSpots(title, spots);
       reportEvent('spot', {
         pass: lapBars, wrongBars: [...wrongBars],
         ...(ticked.length ? { ticked: ticked.map((t) => ({ first: t.first, last: t.last })) } : {}),
       });
+      // #7805 item 5: what this pass moved (a whole play-through), and what it cleared, said big.
+      const moved = r ? [] : spots.filter((sp, i) => !sp.ticked && sp.inContext > before[i].inContext && before[i].inContext < need);
+      const aloneDone = loopSpot && !ticked.length && loopSpot.alone < need
+        && (spots.find((sp) => sp.first === loopSpot.first && sp.last === loopSpot.last)?.alone ?? 0) >= need;
+      const movedText = moved.length
+        ? `In context: ${moved.map((sp) => `${spanText(sp)} ${Math.min(sp.inContext, need)}/${need}`).join(', ')}` : '';
       if (ticked.length) {
         for (const t of ticked) st.dismissSpot(title, t, true);
         const names = ticked.map((t) => spanText(t)).join(', ');
-        showSpotTip(`${names.charAt(0).toUpperCase()}${names.slice(1)} off your list!`);
+        showCheer(`✓ Cleaned up: ${names}. Off your list!`, movedText, clearedThisWeek(useSettingsStore.getState().troubleSpots, localDay()));
         void playChime();
+      } else if (aloneDone) {
+        showCheer(`${need} clean laps alone on ${spanText(loopSpot)}!`, 'Now play through it in a longer loop or the whole piece to clear it.');
+        void playChime();
+      } else if (moved.length) {
+        showCheer('Nice pass.', movedText);
       }
     }
     // A whole-piece pass checks the whole piece every time (#6513); a loop, every 5 laps of it.
     if (!r || ++lapsSinceSpotCheckRef.current >= 5) checkSpotsRef.current(lapBars);
   };
   // Bars in this range his log says he keeps missing or hesitating on (last 7 days) join the list.
-  checkSpotsRef.current = (range) => {
+  checkSpotsRef.current = (range, opening = false) => {
     lapsSinceSpotCheckRef.current = 0;
     const call = (window as unknown as { tutorBridge?: { practiceRollup?: (days: number) => Promise<Rollup | null> } }).tutorBridge?.practiceRollup;
     const whole = wholePiece();
-    if (!call || !whole) return;
     const title = pieceLabelRef.current;
+    // #7805: a piece just opened: his auto spots that sit close together join into longer sections.
+    if (opening) {
+      const st = useSettingsStore.getState();
+      const g = regroupSpots(prune(own(st.troubleSpots, title), localDay()), st.spotClean, Date.now(), own(st.spotUnjoined, title));
+      if (g.merged.length) {
+        st.setSpots(title, g.spots);
+        st.logMerges(title, g.merged);
+        const need = st.spotClean;
+        const into = (m: (typeof g.merged)[number]) => g.spots.find((sp) => sp.first === m.to.first && sp.last === m.to.last);
+        setJoinNote({
+          ats: g.merged.map((m) => m.at),
+          text: g.merged.map((m) => {
+            const sp = into(m);
+            return `joined ${m.from.length} spots into ${spanText(m.to)}${sp ? ` (alone ${Math.min(sp.alone, need)}/${need}, in context ${Math.min(sp.inContext, need)}/${need} carried over)` : ''}`;
+          }).join(' · '),
+        });
+        reportEvent('spot', { regrouped: g.merged.map((m) => ({ from: m.from.map(({ first, last }) => ({ first, last })), to: m.to })) });
+      }
+    }
+    if (!call || !whole) return;
     const name = pieceName;
     void call(7).then((roll) => {
       if (pieceLabelRef.current !== title) return;
@@ -2310,16 +2374,19 @@ export function ScoreView() {
       const { spots, added, merged } = autoSpots(
         current, own(st.spotDismissed, title), bars, range, whole, Date.now(), localDay(), recent,
         isWhole ? Math.min(AUTO_MAX_PER_CHECK, AUTO_OPEN_CAP - open) : AUTO_MAX_PER_CHECK,
+        opening,
+        own(st.spotUnjoined, title),
       );
       if (!added.length && !merged.length) return;
       st.setSpots(title, spots);
       // #6530: overlapping spots he hadn't started on became one 3-5 bar loop; logged so he can undo it.
       if (merged.length) st.logMerges(title, merged);
-      const said = [
-        ...(added.length ? [`Added: ${added.map(spanText).join(', ')}`] : []),
-        ...merged.map((m) => `Joined ${m.from.length} spots into ${spanText(m.to)}`),
-      ];
-      showSpotTip(said.join(' · '));
+      // #7805: joins only happen as a piece opens; they go in the join note (with its undo), not the 3 s tip.
+      if (merged.length) {
+        const text = merged.map((m) => `joined ${m.from.length} spots into ${spanText(m.to)}`).join(' · ');
+        setJoinNote((prev) => ({ ats: [...(prev?.ats ?? []), ...merged.map((m) => m.at)], text: prev ? `${prev.text} · ${text}` : text }));
+      }
+      if (added.length) showSpotTip(`Added: ${added.map(spanText).join(', ')}`);
       reportEvent('spot', {
         added, auto: true,
         ...(merged.length ? { merged: merged.map((m) => ({ from: m.from.map(({ first, last }) => ({ first, last })), to: m.to })) } : {}),
@@ -3349,7 +3416,7 @@ export function ScoreView() {
         }
         // #6513: a piece just opened (not a fingering reload): bars anywhere in it he keeps missing join his spots.
         if ((resume === null || restored) && !relayout && steps.length) {
-          checkSpotsRef.current({ first: steps[0].measure, last: steps[steps.length - 1].measure });
+          checkSpotsRef.current({ first: steps[0].measure, last: steps[steps.length - 1].measure }, true);
         }
         drawnPieceRef.current = piece.id;
         setStatus('ready');
@@ -4520,6 +4587,7 @@ export function ScoreView() {
   })();
   const overallStarred = !!overall && starred.some((sp) => sp.first === overall.first && sp.last === overall.last);
   // #6513: stars and spots as one list by bar; a range that is both shows once. Ticked spots go last.
+  const jpHidden = useSettingsStore((s) => s.jpHidden);
   const loopRows = (() => {
     const rows = new Map<string, { first: number; last: number; star: boolean; spot?: (typeof spotList)[number] }>();
     for (const sp of starred) rows.set(`${sp.first}-${sp.last}`, { first: sp.first, last: sp.last, star: true });
@@ -4531,7 +4599,17 @@ export function ScoreView() {
     const done = (r: { star: boolean; spot?: { ticked?: unknown } }) => Number(!!r.spot?.ticked && !r.star);
     return [...rows.values()].sort((x, y) => done(x) - done(y) || x.first - y.first || x.last - y.last);
   })();
-  const loopCount = loopRows.filter((r) => r.star || (r.spot && !r.spot.ticked)).length;
+  // #7805: the bars JP named for this piece in the newest lesson, minus ones he took off the list.
+  const jpHiddenHere = own(jpHidden, piece.label);
+  const jp = jpNotes && lastBar ? parseBars(jpNotes.notes, lastBar) : null;
+  const jpRows = jp && jpNotes ? jp.bars.filter((b) => !jpHiddenHere.includes(`${jpNotes.date}:${b.first}-${b.last}`)) : [];
+  const jpPlaces = jp?.places ?? [];
+  const loopCount = loopRows.filter((r) => r.star || (r.spot && !r.spot.ticked)).length + jpRows.length;
+  // #7805 meter (Todd: "so I stop at the right time"): on one of his spots, its own alone / in-context
+  // counts; on any other loop, clean laps since he picked it.
+  const meterSpot = loopBars ? spotForLoop(spotList, loopBars) : null;
+  const meterDots = (n: number) => '●'.repeat(Math.min(n, spotClean)) + '○'.repeat(Math.max(0, spotClean - n));
+  const meterRule = `A spot clears at ${spotClean} clean laps alone + ${spotClean} clean passes in context (inside a longer loop or the whole piece). Change the number in Practice settings.`;
   const keyLabels = fingersOf(stepNotesRef.current[cursorStep]);
   for (const n of stepNotesRef.current[cursorStep] ?? []) if (staffOf(n) === 1) leftKeys.add(toMidi(n));
   for (const n of blockPos?.fingers ?? []) if (n.hand === 'L') leftKeys.add(n.midi);
@@ -5088,6 +5166,164 @@ export function ScoreView() {
     if (id) setTimeout(() => corral.use(id), 0);
   };
 
+  // #7805: one Loops menu, on the toolbar whether or not he is looping; picking a row starts that loop.
+  const loopsMenu = (
+    <>
+    {/* #6513: one list of his loops: starred ranges and trouble spots together, by bar. */}
+    <Popover label={`Loops ${loopCount}`} testId="loops" btn={`${btn} px-1.5 py-0.5`} wide>
+      {/* #6582: the lesson plan, where he looks for loop tools (its only home since #6655); starting it
+          keeps his selected loop (Stop puts it back exactly). */}
+      {loopBars && (
+        <button
+          onClick={lesson ? () => stopLesson('button') : startLesson}
+          disabled={watching || keeping || !!block || !!chunk || (!lesson && !lessonReady)}
+          className={`${btn} ${lesson ? 'bg-yellow-500 text-gray-950 hover:bg-yellow-400' : ''}`}
+          title={lesson ? 'Stop the lesson plan: back to your own loop'
+            : lessonReady ? 'Loops the rough spots of your last laps one by one until clean, then the whole loop'
+              : `Play the loop ${LESSON_MIN_LAPS} times first`}
+          data-testid="lesson-plan-menu"
+        >
+          {lesson ? 'Stop lesson plan' : lessonReady ? 'Lesson plan: work the rough spots of this loop' : `Lesson plan (play the loop ${LESSON_MIN_LAPS} times first)`}
+        </button>
+      )}
+      {lastMerge && (
+        <button
+          data-stay
+          onClick={() => {
+            const undone = useSettingsStore.getState().undoLastMerge(piece.label);
+            if (undone) reportEvent('spot', { unmerged: undone.to, restored: undone.from.length });
+            setJoinNote(null); // #7805: its Undo would now pop a different join
+          }}
+          className={btn}
+          data-testid="spot-unmerge"
+          title="Splits that one joined spot back into the separate spots it replaced. Your selected loop stays as it is."
+        >
+          ↶ Undo join: {spanText(lastMerge.to)} → back to {lastMerge.from.length} separate spot{lastMerge.from.length === 1 ? '' : 's'}
+        </button>
+      )}
+      {overall && overall.last - overall.first < MAX_SPOT_BARS && !spotList.some((sp) => !sp.ticked && sp.first === overall.first && sp.last === overall.last) && (
+        <button title="Add the bars you have selected to your list of trouble spots." onClick={() => putSpot(overall)} disabled={watching || keeping} className={btn} data-testid="spot-add">
+          + Add {spanText(overall)} as a spot
+        </button>
+      )}
+      {loopRows.length === 0 && jpRows.length === 0 && (
+        <span className="text-xs text-gray-400">
+          No loops yet. Star a range with ☆, and bars you keep missing or slowing down on get added here.
+        </span>
+      )}
+      {/* #7805: the bars JP named in the newest lesson; picking one loops it. Places named by line or page
+          have no bar numbers here, so they show greyed with why. */}
+      {jpNotes && (jpRows.length > 0 || jpPlaces.length > 0) && (
+        <span className="text-xs text-sky-300" data-testid="jp-head">From JP's lesson {jpNotes.date}:</span>
+      )}
+      {jpNotes && jpRows.map((b) => {
+        const id = `${b.first}-${b.last}`;
+        return (
+          <span key={`jp-${id}`} className="flex items-center gap-2" data-testid={`jp-${id}`}>
+            <span className="w-4 text-center text-[10px] font-bold text-sky-300" aria-hidden>JP</span>
+            <button
+              onClick={() => {
+                editRange({ first: b.first, last: b.last });
+                reportEvent('jp-pick', { firstBar: b.first, lastBar: b.last, lesson: jpNotes.date });
+              }}
+              disabled={watching || keeping}
+              className={`${btn} flex-1 text-left font-mono`}
+              data-testid={`jp-loop-${id}`}
+              title={watching || keeping ? 'Stop playback or Keep going first' : `JP, ${jpNotes.date}: "${b.text}". Loop these bars (replaces your selected loop).`}
+            >
+              {b.first === b.last ? `Bar ${b.first}` : `Bars ${b.first}–${b.last}`}
+            </button>
+            <button
+              data-stay
+              onClick={() => {
+                useSettingsStore.getState().hideJp(piece.label, `${jpNotes.date}:${id}`);
+                reportEvent('jp-hide', { firstBar: b.first, lastBar: b.last, lesson: jpNotes.date });
+              }}
+              className="px-1 text-gray-400 hover:text-red-300"
+              title="Take JP's bars off this list (until his next lesson names them again)"
+              aria-label={`Hide JP's bars ${b.first}–${b.last}`}
+              data-testid={`jp-x-${id}`}
+            >
+              ✕
+            </button>
+          </span>
+        );
+      })}
+      {jpPlaces.map((t) => (
+        <span
+          key={`jp-place-${t}`}
+          className="text-xs leading-snug text-gray-500"
+          data-testid="jp-place"
+          title="JP named this place by line or page, and the score has no bar numbers for it here. Select its bars with the boxes and star them to keep it on this list."
+        >
+          JP: "{t}" (by line or page, so no bars to loop; star its bars yourself)
+        </span>
+      ))}
+      {openSpots > 0 && (
+        <span className="text-xs leading-snug text-gray-400" data-testid="loops-legend">
+          <b className="text-gray-300">Alone</b>: you looped just that spot (the loop sits inside it) with no wrong notes.{' '}
+          <b className="text-gray-300">In context</b>: you played through it in a longer loop or the whole piece, with no wrong notes inside the spot (misses elsewhere don't count against it).
+          A spot comes off the list when both reach {spotClean}; change that number in Practice settings. Picking a row replaces your selected loop, or starts looping it.
+        </span>
+      )}
+      {loopRows.map(({ first, last, star, spot }) => {
+        const id = `${first}-${last}`;
+        const done = !!spot?.ticked && !star;
+        return (
+          <span key={id} className="flex items-center gap-2" data-testid={spot ? `spot-${id}` : undefined}>
+            <span className={`w-4 text-center ${star ? 'text-yellow-300' : 'text-transparent'}`} aria-hidden>★</span>
+            {done ? (
+              <span className="flex-1 font-mono text-gray-500">{spotLabel(spot!, spotClean)}</span>
+            ) : (
+              <button
+                onClick={() => {
+                  editRange({ first, last });
+                  reportEvent(star ? 'star-pick' : 'spot-pick', { firstBar: first, lastBar: last });
+                }}
+                disabled={watching || keeping}
+                className={`${btn} flex-1 text-left font-mono`}
+                data-testid={star ? `starred-${id}` : `spot-loop-${id}`}
+                title={spot && !spot.ticked
+                  ? `Loop these bars (replaces your selected loop). Alone ${Math.min(spot.alone, spotClean)}/${spotClean}: clean laps of just this spot. In context ${Math.min(spot.inContext, spotClean)}/${spotClean}: clean passes through it inside a longer loop or the whole piece.`
+                  : 'Loop these bars (replaces your selected loop)'}
+              >
+                {spot && !spot.ticked ? spotLabel(spot, spotClean) : first === last ? `Bar ${first}` : `Bars ${first}–${last}`}
+              </button>
+            )}
+            {star && (
+              <button
+                data-stay
+                onClick={() => useSettingsStore.getState().toggleStar(pieceLabelRef.current, { first, last })}
+                className="px-1 text-gray-400 hover:text-red-300"
+                title="Remove this star"
+                aria-label={`Remove star ${first}–${last}`}
+                data-testid={`unstar-${id}`}
+              >
+                ☆✕
+              </button>
+            )}
+            {spot && !spot.ticked && (
+              <button
+                data-stay
+                onClick={() => {
+                  useSettingsStore.getState().dismissSpot(pieceLabelRef.current, spot);
+                  reportEvent('spot', { removed: { first, last } });
+                }}
+                className="px-1 text-gray-400 hover:text-red-300"
+                title="Take this spot off the list"
+                aria-label={`Remove spot ${first}–${last}`}
+                data-testid={`spot-x-${id}`}
+              >
+                ✕
+              </button>
+            )}
+          </span>
+        );
+      })}
+    </Popover>
+    </>
+  );
+
   return (
     // Strip (#5153): exactly the screen's height; the music slides sideways, never the page.
     <div className={`flex w-full flex-col gap-3 ${strip ? 'h-full min-h-0' : ''}`}>
@@ -5412,114 +5648,33 @@ export function ScoreView() {
                   {overallStarred ? '★' : '☆'}
                 </button>
               )}
-              {/* #6513: one list of his loops: starred ranges and trouble spots together, by bar. */}
-              <Popover label={`Loops ${loopCount}`} testId="loops" btn={`${btn} px-1.5 py-0.5`} wide>
-                {/* #6582: the lesson plan, where he looks for loop tools (its only home since #6655); starting it
-                    keeps his selected loop (Stop puts it back exactly). */}
-                {loopBars && (
-                  <button
-                    onClick={lesson ? () => stopLesson('button') : startLesson}
-                    disabled={watching || keeping || !!block || !!chunk || (!lesson && !lessonReady)}
-                    className={`${btn} ${lesson ? 'bg-yellow-500 text-gray-950 hover:bg-yellow-400' : ''}`}
-                    title={lesson ? 'Stop the lesson plan: back to your own loop'
-                      : lessonReady ? 'Loops the rough spots of your last laps one by one until clean, then the whole loop'
-                        : `Play the loop ${LESSON_MIN_LAPS} times first`}
-                    data-testid="lesson-plan-menu"
-                  >
-                    {lesson ? 'Stop lesson plan' : lessonReady ? 'Lesson plan: work the rough spots of this loop' : `Lesson plan (play the loop ${LESSON_MIN_LAPS} times first)`}
-                  </button>
-                )}
-                {lastMerge && (
-                  <button
-                    data-stay
-                    onClick={() => {
-                      const undone = useSettingsStore.getState().undoLastMerge(piece.label);
-                      if (undone) reportEvent('spot', { unmerged: undone.to, restored: undone.from.length });
-                    }}
-                    className={btn}
-                    data-testid="spot-unmerge"
-                    title="Splits that one joined spot back into the separate spots it replaced. Your selected loop stays as it is."
-                  >
-                    ↶ Undo join: {spanText(lastMerge.to)} → back to {lastMerge.from.length} separate spot{lastMerge.from.length === 1 ? '' : 's'}
-                  </button>
-                )}
-                {overall && overall.last - overall.first < MAX_SPOT_BARS && !spotList.some((sp) => !sp.ticked && sp.first === overall.first && sp.last === overall.last) && (
-                  <button title="Add the bars you have selected to your list of trouble spots." onClick={() => putSpot(overall)} disabled={watching || keeping} className={btn} data-testid="spot-add">
-                    + Add {spanText(overall)} as a spot
-                  </button>
-                )}
-                {loopRows.length === 0 && (
-                  <span className="text-xs text-gray-400">
-                    No loops yet. Star a range with ☆, and bars you keep missing or slowing down on get added here.
-                  </span>
-                )}
-                {openSpots > 0 && (
-                  <span className="text-xs leading-snug text-gray-400" data-testid="loops-legend">
-                    <b className="text-gray-300">Alone</b>: you looped just that spot (the loop sits inside it) with no wrong notes.{' '}
-                    <b className="text-gray-300">In context</b>: you played through it in a longer loop or the whole piece, with no wrong notes inside the spot (misses elsewhere don't count against it).
-                    A spot comes off the list when both reach {spotClean}. Picking a row replaces your selected loop.
-                  </span>
-                )}
-                {loopRows.map(({ first, last, star, spot }) => {
-                  const id = `${first}-${last}`;
-                  const done = !!spot?.ticked && !star;
-                  return (
-                    <span key={id} className="flex items-center gap-2" data-testid={spot ? `spot-${id}` : undefined}>
-                      <span className={`w-4 text-center ${star ? 'text-yellow-300' : 'text-transparent'}`} aria-hidden>★</span>
-                      {done ? (
-                        <span className="flex-1 font-mono text-gray-500">{spotLabel(spot!, spotClean)}</span>
-                      ) : (
-                        <button
-                          onClick={() => {
-                            editRange({ first, last });
-                            reportEvent(star ? 'star-pick' : 'spot-pick', { firstBar: first, lastBar: last });
-                          }}
-                          disabled={watching || keeping}
-                          className={`${btn} flex-1 text-left font-mono`}
-                          data-testid={star ? `starred-${id}` : `spot-loop-${id}`}
-                          title={spot && !spot.ticked
-                            ? `Loop these bars (replaces your selected loop). Alone ${Math.min(spot.alone, spotClean)}/${spotClean}: clean laps of just this spot. In context ${Math.min(spot.inContext, spotClean)}/${spotClean}: clean passes through it inside a longer loop or the whole piece.`
-                            : 'Loop these bars (replaces your selected loop)'}
-                        >
-                          {spot && !spot.ticked ? spotLabel(spot, spotClean) : first === last ? `Bar ${first}` : `Bars ${first}–${last}`}
-                        </button>
-                      )}
-                      {star && (
-                        <button
-                          data-stay
-                          onClick={() => useSettingsStore.getState().toggleStar(pieceLabelRef.current, { first, last })}
-                          className="px-1 text-gray-400 hover:text-red-300"
-                          title="Remove this star"
-                          aria-label={`Remove star ${first}–${last}`}
-                          data-testid={`unstar-${id}`}
-                        >
-                          ☆✕
-                        </button>
-                      )}
-                      {spot && !spot.ticked && (
-                        <button
-                          data-stay
-                          onClick={() => {
-                            useSettingsStore.getState().dismissSpot(pieceLabelRef.current, spot);
-                            reportEvent('spot', { removed: { first, last } });
-                          }}
-                          className="px-1 text-gray-400 hover:text-red-300"
-                          title="Take this spot off the list"
-                          aria-label={`Remove spot ${first}–${last}`}
-                          data-testid={`spot-x-${id}`}
-                        >
-                          ✕
-                        </button>
-                      )}
-                    </span>
-                  );
-                })}
-              </Popover>
+              {loopsMenu}
               {loopBars && (
                 <>
                   {chunk && <span data-testid="loop-now">· now looping {loopBars.first}–{loopBars.last}</span>}
                   <span>· Lap <span className="font-mono" data-testid="loop-lap">{lap}</span></span>
                   {lapBpm && <span className="text-yellow-200/80">(last lap ♩ = {lapBpm})</span>}
+                  {/* #7805: how close this loop is to done, so he stops at the right time. */}
+                  {!lesson && !chunk && !block && (
+                    meterSpot ? (
+                      <span className="flex items-center gap-1 text-emerald-300" data-testid="loop-meter" data-kind="spot" title={meterRule}>
+                        · {meterSpot.alone < spotClean ? (
+                          <>Clean <span className="font-mono tracking-tight">{meterDots(meterSpot.alone)}</span> {Math.min(meterSpot.alone, spotClean)}/{spotClean}</>
+                        ) : (
+                          <>Alone ✓ · in context <span className="font-mono tracking-tight">{meterDots(meterSpot.inContext)}</span> {Math.min(meterSpot.inContext, spotClean)}/{spotClean}: play it in a longer loop or the whole piece</>
+                        )}
+                      </span>
+                    ) : (
+                      <span
+                        className="flex items-center gap-1 text-emerald-300"
+                        data-testid="loop-meter"
+                        data-kind="loop"
+                        title={`Clean laps of this loop since you picked it: ${spotClean} = done, so move on or try it inside a longer loop. ${meterRule}`}
+                      >
+                        · Clean <span className="font-mono tracking-tight">{meterDots(loopClean)}</span> {Math.min(loopClean, spotClean)}/{spotClean}{loopClean >= spotClean ? ' ✓ done' : ''}
+                      </span>
+                    )
+                  )}
                   {/* #6655: the tools that only work on a loop live with the loop, so they come and go with it
                       and never move the toolbar. */}
                   <span className="ml-2 flex flex-wrap items-center gap-2" data-testid="loop-tools" data-ctl="loopBars">
@@ -5578,6 +5733,10 @@ export function ScoreView() {
                 </>
               )}
             </span>
+          )}
+          {/* #7805: the Loops menu stays on the toolbar when he isn't looping; a pick starts that loop. */}
+          {!(overall || loopOn) && (loopRows.length > 0 || jpRows.length > 0 || jpPlaces.length > 0) && (
+            <span className="flex items-center gap-1 text-yellow-300" data-testid="loops-idle">{loopsMenu}</span>
           )}
           {lesson && (
             <span className="flex items-center gap-2 font-semibold text-yellow-300" data-testid="lesson-status">
@@ -5755,6 +5914,50 @@ export function ScoreView() {
         <p className="text-sm font-medium text-emerald-300" data-testid="spot-tip">
           {spotTip}
         </p>
+      )}
+      {/* #7805 item 5: a spot cleared (or a pass that moved one) is said big, with the week's tally. */}
+      {cheer && (
+        <div className="flex flex-wrap items-baseline gap-x-3 rounded-lg border border-emerald-500/60 bg-emerald-900/40 px-4 py-2" data-testid="spot-cheer">
+          <span className="text-lg font-semibold text-emerald-200">{cheer.head}</span>
+          {cheer.more && <span className="text-sm text-emerald-300">{cheer.more}</span>}
+          {cheer.week > 0 && (
+            <span className="text-sm text-emerald-300" data-testid="spot-week">
+              {cheer.week} spot{cheer.week === 1 ? '' : 's'} cleared this week
+            </span>
+          )}
+          <button title="Close this note." onClick={() => setCheer(null)} className="ml-auto rounded px-2 text-emerald-200 hover:bg-emerald-800/40" aria-label="Close">
+            ×
+          </button>
+        </div>
+      )}
+      {/* #7805 (Karen): his spots look different after a join, so it is said where he looks, with undo. */}
+      {joinNote && (
+        <div className="flex flex-wrap items-center gap-x-3 rounded-lg border border-sky-500/50 bg-sky-900/30 px-4 py-2 text-sm text-sky-200" data-testid="join-note">
+          <span>Your trouble spots are now longer sections: {joinNote.text}.</span>
+          <button
+            onClick={() => {
+              const st = useSettingsStore.getState();
+              // Only the joins this note announced, newest first; an older join from another day stays.
+              let undone = 0;
+              for (;;) {
+                const log = own(useSettingsStore.getState().spotMerges, piece.label);
+                const last = log[log.length - 1];
+                if (!last || !joinNote.ats.includes(last.at) || !st.undoLastMerge(piece.label)) break;
+                undone++;
+              }
+              reportEvent('spot', { unregrouped: undone });
+              setJoinNote(null);
+            }}
+            className="rounded px-2 py-0.5 text-sky-100 hover:bg-sky-800/50"
+            title="Put back the separate spots, with their own counts"
+            data-testid="join-undo"
+          >
+            ↶ Undo
+          </button>
+          <button title="Close this note." onClick={() => setJoinNote(null)} className="ml-auto rounded px-2 text-sky-200 hover:bg-sky-800/40" aria-label="Close" data-testid="join-close">
+            ×
+          </button>
+        </div>
       )}
       {grewTip && !reached && (
         <p className="text-sm font-medium text-yellow-200" data-testid="grew-tip">

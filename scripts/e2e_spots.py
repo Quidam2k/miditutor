@@ -98,10 +98,18 @@ def main() -> int:
         s = screen()
         check(s["loop"]["firstBar"] == 3 and s["loop"]["lastBar"] == 5, "Loop on the spot loops 3-5", s.get("loop"))
 
-        for _ in range(6):
+        meter = page.get_by_test_id("loop-meter")
+        check(meter.get_attribute("data-kind") == "spot" and "0/5" in meter.inner_text(), "#7805 meter on the spot: 0/5", meter.all_inner_texts())
+        check("Practice settings" in (meter.get_attribute("title") or ""), "#7805 meter tooltip says the rule and where to change it")
+        for i in range(6):
             lap()
+            if i == 1:
+                check("2/5" in page.get_by_test_id("loop-meter").inner_text(), "#7805 meter fills: 2/5", page.get_by_test_id("loop-meter").all_inner_texts())
+            if i == 4:
+                check("clean laps alone" in " ".join(page.get_by_test_id("spot-cheer").all_inner_texts()), "#7805 says alone is done, what next")
         sp = spot(3, 5)
         check(sp and sp["alone"] >= 5 and sp["ticked"] is None, "5 clean alone laps: still on the list", sp)
+        check("Alone ✓" in page.get_by_test_id("loop-meter").inner_text(), "#7805 meter: alone done, now in context", page.get_by_test_id("loop-meter").all_inner_texts())
 
         loop(2, 6)
         for i in range(5):
@@ -111,7 +119,8 @@ def main() -> int:
                 check(sp and sp["inContext"] == i + 1 and sp["ticked"] is None, f"in-context pass {i + 1} counts, miss in bar 6", sp)
         check(sp and sp["ticked"] is not None, "5 in context: ticked off", sp)
         time.sleep(0.3)
-        check("off your list" in " ".join(page.get_by_test_id("spot-tip").all_inner_texts()), "says it is off the list")
+        check("Off your list" in " ".join(page.get_by_test_id("spot-cheer").all_inner_texts()), "says it is off the list, big (#7805)")
+        check("cleared this week" in " ".join(page.get_by_test_id("spot-week").all_inner_texts()), "with the week's tally (#7805)")
         loop(2, 6)
         time.sleep(1.0)
         sp = spot(3, 5)

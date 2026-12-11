@@ -222,3 +222,34 @@ export function backwardsHint(item: HomeworkItem): string | null {
   const text = [item.label, ...(item.notes ?? [])].join(' ');
   return /backward/i.test(text) ? 'Score tab: Loop bars on your section, then Build backwards' : null;
 }
+
+/** #7805: bars the teacher names in a piece's notes ("m 64 to the end", "Mm 7-8"). */
+export interface JpBars { first: number; last: number; text: string }
+
+// A bar word, THEN the number: "around 12-16 measures" is advice about size, not a place.
+// Not a metronome mark ("MM 88", "M.M. = 60": capital MM) and not "I'm 3 days in".
+const BAR_RANGE = /(?<![\w'’.])(?:mm?\.?|measures?|bars?)\s*(\d+)(?:\s*(?:-|–|—|to|through|thru)\s*(\d+|(?:the\s+)?end\b))?/gi;
+// Places named by line or page, which have no bar numbers to loop (shown greyed, saying why).
+const PLACE = /\b(?:last|first|top|bottom|next)\s+(?:few\s+)?(?:line|lines|bars|measures)\b|\b(?:pg|page)\.?\s*\d|\bline\s*\d/i;
+
+export function parseBars(notes: string[], lastBar: number): { bars: JpBars[]; places: string[] } {
+  const bars: JpBars[] = [];
+  const places: string[] = [];
+  for (const raw of notes) {
+    const text = raw.trim();
+    let found = false;
+    for (const m of text.matchAll(BAR_RANGE)) {
+      found = true;
+      if (/^MM\b/.test(m[0])) continue; // capital MM = a metronome mark
+      const a = Number(m[1]);
+      if (a > lastBar) continue; // "m 80 to the end" in a 72-bar piece is another piece's bar
+      const b = m[2] === undefined ? a : /end/i.test(m[2]) ? lastBar : Number(m[2]);
+      const first = Math.max(1, Math.min(a, b));
+      const last = Math.min(lastBar, Math.max(a, b));
+      if (first > lastBar || first > last) continue;
+      if (!bars.some((x) => x.first === first && x.last === last)) bars.push({ first, last, text });
+    }
+    if (!found && PLACE.test(text) && !places.includes(text)) places.push(text);
+  }
+  return { bars, places };
+}

@@ -20,8 +20,13 @@ export const SPOT_KEEP_DAYS = 7;
 export const AUTO_MIN = 3;
 export const AUTO_MAX_PER_CHECK = 3;
 // #6513: a whole-piece check only tops his open list up to this many, so 20 bad bars don't bury him.
-export const AUTO_OPEN_CAP = 6;
+// #7805: 3, so his list is a few longer sections rather than a column of 3-bar spots.
+export const AUTO_OPEN_CAP = 3;
 export const MAX_SPOT_BARS = 5;
+// #7805 (Todd msg 75684; JP 12/4 "work in larger sections... around 12-16 measures"): nearby loops join
+// into one section of up to SECTION_MAX_BARS when at most SECTION_GAP clean bars lie between them.
+export const SECTION_MAX_BARS = 12;
+export const SECTION_GAP = 4;
 
 const DAY_MS = 86_400_000;
 
@@ -101,6 +106,33 @@ export function clusterWindows(bars: BarWeight[], whole: Span, blocked: Span[] =
   }
 }
 
+/** Nothing of `blocked` lies in the bars between a and b (a before b). */
+function gapClear(a: Span, b: Span, blocked: Span[]): boolean {
+  return !blocked.some(o => o.first <= b.first - 1 && o.last >= a.last + 1);
+}
+
+/** Two spans join when at most SECTION_GAP bars lie between them, the whole fits SECTION_MAX_BARS, and
+ *  nothing blocked sits in the gap. */
+function joins(cur: Span, next: Span, blocked: Span[]): boolean {
+  return next.first - cur.last - 1 <= SECTION_GAP && Math.max(cur.last, next.last) - cur.first + 1 <= SECTION_MAX_BARS
+    && gapClear(cur, next, blocked);
+}
+
+/**
+ * #7805: nearby loops become one longer section (Todd: 2-3 sections, not 8 three-bar spots). Windows from
+ * clusterWindows join left to right while they fit; a lone window stays as it is (a lone rough bar is still
+ * a 3-bar loop).
+ */
+export function sectionWindows(windows: Span[], blocked: Span[] = []): Span[] {
+  const out: Span[] = [];
+  for (const w of [...windows].sort((a, b) => a.first - b.first)) {
+    const cur = out[out.length - 1];
+    if (cur && joins(cur, w, blocked)) cur.last = Math.max(cur.last, w.last);
+    else out.push({ first: w.first, last: w.last });
+  }
+  return out;
+}
+
 export function addSpot(spots: Spot[], span: Span, today: string, auto = false): Spot[] {
   const bounds = { first: Math.min(span.first, span.last), last: Math.max(span.first, span.last) };
   if (spots.some(spot => !spot.ticked && sameSpan(spot, bounds))) return spots;
@@ -118,6 +150,23 @@ export function removeSpot(spots: Spot[], span: Span): Spot[] {
   return spots.filter(spot => !sameSpan(spot, span));
 }
 
+/** A lap inside the spot; for a section (over MAX_SPOT_BARS, #7805) one covering all but 2 of its bars. */
+export function countsAlone(spot: Span, lap: Span): boolean {
+  if (lap.first < spot.first || lap.last > spot.last) return false;
+  const len = spot.last - spot.first + 1;
+  return len <= MAX_SPOT_BARS || lap.last - lap.first + 1 >= len - 2;
+}
+
+/** #7805 meter: the smallest open spot this loop counts toward "alone", if any. */
+export function spotForLoop(spots: Spot[], loop: Span): Spot | null {
+  let best: Spot | null = null;
+  for (const spot of spots) {
+    if (spot.ticked || !countsAlone(spot, loop)) continue;
+    if (!best || spot.last - spot.first < best.last - best.first) best = spot;
+  }
+  return best;
+}
+
 export function countPass(
   spots: Spot[],
   lap: Span,
@@ -131,7 +180,7 @@ export function countPass(
 
     let { alone, inContext } = spot;
     if (lap.first >= spot.first && lap.last <= spot.last) {
-      if (wrongBars.size === 0) alone++;
+      if (countsAlone(spot, lap) && wrongBars.size === 0) alone++;
     } else if (lap.first <= spot.first && lap.last >= spot.last) {
       // Misses outside the spot do not spoil this pass.
       if (![...wrongBars].some(bar => bar >= spot.first && bar <= spot.last)) inContext++;
@@ -159,7 +208,13 @@ export interface SpotMerge {
 }
 
 // An auto spot he hasn't started on (no clean lap of it alone yet): a new window may absorb it.
-const loose = (spot: Spot) => spot.auto === true && !spot.ticked && spot.alone === 0;
+// #7805: a section (over MAX_SPOT_BARS) is never loose, so a small window can't swallow and shrink it.
+const loose = (spot: Spot) => spot.auto === true && !spot.ticked && spot.alone === 0 && spot.last - spot.first + 1 <= MAX_SPOT_BARS;
+
+/** #7805: a join he undid stays undone: spots inside one span he split back are never joined again. */
+export interface Unjoined extends Span { at: number }
+const keptApart = (a: Span, b: Span, unjoined: Unjoined[]) =>
+  unjoined.some(u => u.first <= Math.min(a.first, b.first) && u.last >= Math.max(a.last, b.last));
 
 export function autoSpots(
   spots: Spot[],
@@ -171,6 +226,9 @@ export function autoSpots(
   today: string,
   recentMisses: (bar: number, since: number) => number,
   max = AUTO_MAX_PER_CHECK,
+  // #7805 (Karen): his list only reshapes when a piece opens; a check mid-session goes around his spots.
+  join = true,
+  unjoined: Unjoined[] = [],
 ): { spots: Spot[]; added: Span[]; merged: SpotMerge[] } {
   const dismissedCutoff = now - SPOT_KEEP_DAYS * DAY_MS;
   const tickedCutoff = keepFrom(today);
@@ -178,7 +236,8 @@ export function autoSpots(
   const merged: SpotMerge[] = [];
   const inside = (bar: number, s: Span) => bar >= s.first && bar <= s.last;
   // Spots he is working on (or set himself) stay as they are; windows go around them.
-  const blocked = spots.filter(spot => !spot.ticked && !loose(spot));
+  const undone = (spot: Spot) => unjoined.some(u => spot.first >= u.first && spot.last <= u.last);
+  const blocked = spots.filter(spot => !spot.ticked && (!join || !loose(spot) || undone(spot)));
 
   const rough: BarWeight[] = [];
   for (const { bar, misses, hesitations } of bars) {
@@ -200,7 +259,11 @@ export function autoSpots(
   }
 
   let updated = spots;
-  for (const win of clusterWindows(rough, whole, blocked)) {
+  // Heaviest section first, so the cap keeps the worst of the piece.
+  const weightIn = (w: Span) => rough.reduce((n, r) => n + (inside(r.bar, w) ? r.weight : 0), 0);
+  const sections = sectionWindows(clusterWindows(rough, whole, blocked), blocked)
+    .sort((a, b) => weightIn(b) - weightIn(a) || a.first - b.first);
+  for (const win of sections) {
     const absorbed = updated.filter(spot => loose(spot) && spot.first <= win.last && spot.last >= win.first);
     if (absorbed.length) {
       // One loose spot that already holds every rough bar of this window stays put (no churn).
@@ -209,7 +272,8 @@ export function autoSpots(
       const kept = updated.filter(spot => !absorbed.includes(spot));
       const into: Spot = {
         ...win, alone: 0, auto: true,
-        inContext: Math.max(...absorbed.map(spot => spot.inContext)),
+        // #7805 (Jarvis): passes that cleared every part of it, so the least of theirs.
+        inContext: Math.min(...absorbed.map(spot => spot.inContext)),
         added: absorbed.map(spot => spot.added).sort()[0],
       };
       updated = [...kept.filter(spot => !sameSpan(spot, win)), into];
@@ -223,6 +287,50 @@ export function autoSpots(
     added.push(win);
   }
   return { spots: updated, added, merged };
+}
+
+/**
+ * #7805: when a piece opens, his open auto spots that sit close together join into sections (same rule as
+ * sectionWindows; a spot he added himself in a gap keeps them apart). In context keeps the least of the
+ * members' counts; alone keeps what they had left between them, so a section never takes more laps
+ * to clear than its spots would have (Karen). Each join is logged for undo.
+ */
+export function regroupSpots(spots: Spot[], need: number, now: number, unjoined: Unjoined[] = []): { spots: Spot[]; merged: SpotMerge[] } {
+  const open = spots.filter(spot => spot.auto === true && !spot.ticked).sort((a, b) => a.first - b.first);
+  const blocked = spots.filter(spot => !spot.ticked && spot.auto !== true);
+  const groups: Spot[][] = [];
+  for (const spot of open) {
+    const g = groups[groups.length - 1];
+    const span = g && { first: g[0].first, last: Math.max(...g.map(m => m.last)) };
+    if (span && spot.first > span.last && joins(span, spot, blocked) && !keptApart(span, spot, unjoined)) g.push(spot);
+    else groups.push([spot]);
+  }
+  const merged: SpotMerge[] = [];
+  let updated = spots;
+  for (const g of groups) {
+    if (g.length < 2) continue;
+    const to = { first: g[0].first, last: Math.max(...g.map(m => m.last)) };
+    const left = g.reduce((n, m) => n + (need - Math.min(m.alone, need)), 0);
+    const into: Spot = {
+      ...to, auto: true,
+      alone: need - Math.min(need, left),
+      inContext: Math.min(...g.map(m => m.inContext)),
+      added: g.map(m => m.added).sort()[0],
+    };
+    updated = [...updated.filter(spot => !g.includes(spot) && !(spot.ticked && sameSpan(spot, to))), into];
+    merged.push({ at: now, from: g, to });
+  }
+  return { spots: updated, merged };
+}
+
+/** #7805: spots cleared in the last 7 days, all pieces. */
+export function clearedThisWeek(all: Record<string, Spot[]>, today: string): number {
+  const cutoff = keepFrom(today);
+  let n = 0;
+  for (const list of Object.values(all)) {
+    for (const spot of list ?? []) if (spot.ticked && localDay(spot.ticked).getTime() >= cutoff) n++;
+  }
+  return n;
 }
 
 /** Undo a merge: its window comes off and the spots it replaced come back. */

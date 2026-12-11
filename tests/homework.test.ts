@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import {
+  parseBars,
   keyPitchClass,
   scaleOffsets,
   arpeggioOffsets,
@@ -188,5 +189,38 @@ describe('backwardsHint (#10133)', () => {
   it('nothing for other pieces or other kinds', () => {
     expect(backwardsHint(piece(['hands separately']))).toBeNull();
     expect(backwardsHint({ id: 'task:b', kind: 'task', label: 'play it backwards', source: '' })).toBeNull();
+  });
+});
+
+describe('#7805 parseBars: the bars JP names in a piece', () => {
+  const lines = [
+    'Review m 64 to the end if necessary',
+    'Mm 7-8',
+    'Measures 5-6',
+    'Watch counting in m 5–sounds like it has 4 beats',
+    'Work in larger sections with a metronome (around 12-16 measures)',
+    'Eventually, 88 BPM for the measure',
+    'Isolate and practice the last line by itself',
+    'You need to go through the top line of pg 2, one measure at a time if you need to',
+    'Mm 7-8',
+  ];
+  it('reads ranges, single bars and "to the end", never a size', () => {
+    const r = parseBars(lines, 72);
+    expect(r.bars.map(({ first, last }) => [first, last])).toEqual([[64, 72], [7, 8], [5, 6], [5, 5]]);
+    expect(r.bars[0].text).toBe('Review m 64 to the end if necessary');
+  });
+  it('keeps line and page places, unloopable, and nothing else', () => {
+    expect(parseBars(lines, 72).places).toEqual([
+      'Isolate and practice the last line by itself',
+      'You need to go through the top line of pg 2, one measure at a time if you need to',
+    ]);
+  });
+  it('skips metronome marks, contractions and bars past the end (review 12/11)', () => {
+    expect(parseBars(['MM 88', 'M.M. = 60', "I'm 3 days in", 'm 80 to the end', 'Mm 7-8'], 72).bars
+      .map(({ first, last }) => [first, last])).toEqual([[7, 8]]);
+  });
+  it('clamps to the piece and drops bars past its end', () => {
+    expect(parseBars(['m 70-80', 'bars 90-95', 'mm 9 to 3'], 72).bars.map(({ first, last }) => [first, last]))
+      .toEqual([[70, 72], [3, 9]]);
   });
 });
