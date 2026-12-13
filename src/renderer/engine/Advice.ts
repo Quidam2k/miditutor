@@ -5,7 +5,7 @@ import type { SpeedAdvice } from './SpeedMisses';
 // At most one banner every 5 minutes; "Not today" quiets that rule until tomorrow.
 // Banners wait for a pause in his playing (never mid-passage, Karen 13318).
 
-export type AdviceRule = 'speed' | 'spotBack' | 'reshape' | 'worse' | 'pause' | 'velocity' | 'hotSpots';
+export type AdviceRule = 'speed' | 'spotBack' | 'reshape' | 'worse' | 'pause' | 'velocity' | 'hotSpots' | 'pedalBlur';
 
 /** Fewest milliseconds between two banners. */
 export const ADVICE_GAP_MS = 5 * 60_000;
@@ -135,5 +135,19 @@ export function hotSpotsCard(passes: number, spots: { span: Span; count: number 
     text: `In your last ${passes} play-throughs, the misses were in ${where}. Loop ${barsWord(spots[0].span)}?`,
     action: { kind: 'loop', span: spots[0].span },
     data: { passes, spots: spots.map((s) => ({ ...s.span, count: s.count })) },
+  };
+}
+
+/** #7840: the pedal stayed down through a chord change, laps running (shown only at a pause). */
+export function pedalBlurCard(spots: { bar: number; count: number }[], loopFirst: number): AdviceCard {
+  const bar = spots[0].bar;
+  const span = { first: Math.max(loopFirst, bar - 1), last: bar };
+  const where = spots.length === 1 ? `bar ${bar}` : `bars ${list(spots.map((s) => String(s.bar)))}`;
+  return {
+    rule: 'pedalBlur',
+    text: `The pedal stayed down through the chord change at ${where}, so the old chord blurred into the new one.`,
+    sub: 'Lift it just after you play the new chord, then press it again.',
+    action: { kind: 'loop', span },
+    data: { spots },
   };
 }

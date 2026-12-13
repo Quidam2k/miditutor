@@ -19,7 +19,7 @@ import { markedTempo, playedTempo } from '../../engine/Tempo';
 import { glideMs, glideProgress, letGo } from '../../engine/glide';
 import { slowBars, speedVsMisses } from '../../engine/SpeedMisses';
 import {
-  ADVICE_PAUSE_MS, ADVICE_STALE_MS, actionLabel, gapOpen, hotSpotsCard, mayOffer, pauseCard, reshapeCard, speedCard, spotBackCard,
+  ADVICE_PAUSE_MS, ADVICE_STALE_MS, actionLabel, gapOpen, hotSpotsCard, mayOffer, pauseCard, pedalBlurCard, reshapeCard, speedCard, spotBackCard,
   velocityCard, worseCard, type AdviceCard, type AdviceRule,
 } from '../../engine/Advice';
 import { buildPlan, LESSON_MIN_LAPS, lessonLabel, lessonLapDone, nextLabel, skipStep, type LessonState } from '../../engine/LessonPlan';
@@ -34,6 +34,7 @@ import { useMidiStore } from '../../store/useMidiStore';
 import { ScoreFollower, ScoreStep, heldTies, soundUntil } from '../../engine/ScoreFollower';
 import { ExpressionTracker, describeMark, parseExpression, type ExpressionFinding } from '../../engine/Expression';
 import { PedalCoach } from '../../engine/PedalCoach';
+import { PedalBlur, blurBars, harmonySteps, type PedalBlurHit, type StepHarmony } from '../../engine/PedalBlur';
 import { rememberRef, resolvePieceId } from './lastPiece';
 import { orderChordFingers } from './chordFingers';
 import { renderBinderHtml } from './binderRender';
@@ -682,6 +683,10 @@ export function ScoreView() {
   const stepRestRef = useRef<boolean[]>([]);
   // #9976: notices the pedal lifted before the next note (a gap in the sound).
   const pedalCoachRef = useRef(new PedalCoach());
+  // #7840: pedal held through a chord change; per step, the harmony and whether it changes there.
+  const pedalBlurRef = useRef(new PedalBlur());
+  const harmonyRef = useRef<StepHarmony[]>([]);
+  const blurStepRef = useRef(-1);
   const [pedalTip, setPedalTip] = useState('');
   // #5560: stopped at the loop's edge by the wheel; a notch after a pause goes past it.
   const [edgeTip, setEdgeTip] = useState<{ x: number; y: number } | null>(null);
@@ -932,7 +937,7 @@ export function ScoreView() {
   const pendingAdviceRef = useRef<{ card: AdviceCard; piece: string; loop: string; at: number } | null>(null);
   // #6530 E: what the rules learn from this loop (or whole-piece run): each lap's miss bars,
   // whether he paused before each bar, each credited note's velocity. A new piece or loop starts afresh.
-  const adviceDataRef = useRef({ key: '', laps: [] as number[][], entries: new Map<number, boolean[]>(), vel: [] as VelSample[], velLap: 0, prev: null as { bar: number; beat: number; at: number } | null, perBeat: [] as number[], lapCount: 0 });
+  const adviceDataRef = useRef({ key: '', laps: [] as number[][], entries: new Map<number, boolean[]>(), vel: [] as VelSample[], blur: [] as PedalBlurHit[], velLap: 0, prev: null as { bar: number; beat: number; at: number } | null, perBeat: [] as number[], lapCount: 0 });
   const adviceShownAtRef = useRef<number | null>(null);
   // e2e scripts set window.__adviceNoGap = true to see several banners in one run (e2e_advice_rules.py).
   const lastAdviceAt = () => ((window as unknown as { __adviceNoGap?: boolean }).__adviceNoGap ? null : adviceShownAtRef.current);
@@ -1168,12 +1173,22 @@ export function ScoreView() {
     if (!lapSkippedRef.current) d.laps = [...d.laps.slice(-5), [...lapWrongBarsRef.current]];
     d.velLap++;
     d.lapCount++;
+    blurStepRef.current = -1; // #7840: the next lap judges its changes afresh
     d.prev = null;
+  };
+  // #7840: one pedal blur: logged, and kept with this loop's advice data.
+  const noteBlurRef = useRef<(hit: PedalBlurHit | null) => void>(() => undefined);
+  noteBlurRef.current = (hit) => {
+    if (!hit) return;
+    const blur = adviceData().blur;
+    blur.push(hit);
+    if (blur.length > 500) blur.splice(0, blur.length - 500);
+    reportEvent('pedal-blur', { bar: hit.bar, step: hit.step, heldMs: hit.heldMs, blurred: hit.blurred.map(noteName) });
   };
   const adviceData = () => {
     const key = `${pieceNameRef.current}|${loopKeyOf()}`;
     if (adviceDataRef.current.key !== key) {
-      adviceDataRef.current = { key, laps: [], entries: new Map(), vel: [], velLap: 0, prev: null, perBeat: [], lapCount: 0 };
+      adviceDataRef.current = { key, laps: [], entries: new Map(), vel: [], blur: [], velLap: 0, prev: null, perBeat: [], lapCount: 0 };
     }
     return adviceDataRef.current;
   };
@@ -1886,6 +1901,9 @@ export function ScoreView() {
     const { steps, notes, ringing, ties, chords, restBefore, rests } = extractSteps(osmd, handRef.current, holdsOf(drawnXml));
     stepRestRef.current = restBefore;
     pedalCoachRef.current.reset();
+    pedalBlurRef.current.reset();
+    blurStepRef.current = -1;
+    harmonyRef.current = harmonySteps(steps, chords.map((c) => c?.pcs ?? null));
     stepNotesRef.current = notes;
     stepRestsRef.current = rests;
     ringNotesRef.current = ringing;
@@ -2399,6 +2417,7 @@ export function ScoreView() {
   // #6530 D/E: after a lap or a pass, the first rule with something to say (7-day roll-up + this loop's
   // own laps). A finding waits in pendingAdviceRef for a pause (below), never shown mid-lap (Karen 13318).
   checkAdviceRef.current = (bars, kind) => {
+    noteBlurRef.current(pedalBlurRef.current.flush(Date.now())); // #7840: a blur at the last change counts now
     const st = useSettingsStore.getState();
     if (!st.adviceOn || pendingAdviceRef.current || !gapOpen(Date.now(), lastAdviceAt())) return;
     const call = (window as unknown as { tutorBridge?: { practiceRollup?: (days: number) => Promise<Rollup | null> } }).tutorBridge?.practiceRollup;
@@ -2412,6 +2431,7 @@ export function ScoreView() {
     const laps = d.laps.map((l) => [...l]);
     const entries = new Map([...d.entries].filter(([bar]) => bar > bars.first && bar <= bars.last).map(([bar, l]) => [bar, [...l]]));
     const vel = [...d.vel];
+    const blurHits = d.blur.filter((h) => h.bar >= bars.first && h.bar <= bars.last);
     // #6530 E: the pass just played, as it stands before spotPass clears it (a skipped pass isn't judged).
     const live: Run | null = kind === 'pass' && !lapSkippedRef.current
       ? { first: bars.first, last: bars.last, wrong: lapWrongRef.current, wrongBars: [...lapWrongBarsRef.current], at: Date.now() }
@@ -2456,6 +2476,10 @@ export function ScoreView() {
         const bar = r ? steps[r.step]?.measure : undefined;
         return r && bar !== undefined ? velocityCard(noteName(r.note), bar, r.ratio, r.laps, r.hand) : null;
       };
+      const blur = () => {
+        const r = ok('pedalBlur') ? blurBars(blurHits) : [];
+        return r.length ? pedalBlurCard(r, bars.first) : null;
+      };
       const worse = () => {
         if (!p || !live || !ok('worse')) return null;
         // Earlier runs of the same bars; the one just logged (this pass) is left out.
@@ -2475,8 +2499,8 @@ export function ScoreView() {
         return r ? hotSpotsCard(r.passes, r.spots) : null;
       };
       return kind === 'lap'
-        ? speed() ?? back() ?? reshape() ?? pause() ?? quieter()
-        : hot() ?? speed() ?? worse() ?? back() ?? pause() ?? quieter();
+        ? speed() ?? back() ?? reshape() ?? pause() ?? blur() ?? quieter()
+        : hot() ?? speed() ?? worse() ?? back() ?? pause() ?? blur() ?? quieter();
     };
     const offer = (roll: Rollup | null) => {
       if (pieceNameRef.current !== name || pendingAdviceRef.current) return;
@@ -3459,6 +3483,7 @@ export function ScoreView() {
       useMidiStore.subscribe((state, prev) => {
         if (state.pedal === prev.pedal) return;
         pedalCoachRef.current.pedal(state.pedal, Date.now(), state.held, prev.pedalRinging);
+        noteBlurRef.current(pedalBlurRef.current.pedal(state.pedal, Date.now()));
       }),
     [],
   );
@@ -3570,6 +3595,15 @@ export function ScoreView() {
         step: idx,
         restBefore: stepRestRef.current[idx] ?? false,
       });
+      // #7840: the pedal still down well after the first note of a new harmony. Logged and kept
+      // for the advice banner (after a pause); nothing is shown while he plays.
+      noteBlurRef.current(pedalBlurRef.current.noteOn(ev.timestamp));
+      const harmony = harmonyRef.current[idx];
+      if (harmony?.change && blurStepRef.current !== idx && step) {
+        blurStepRef.current = idx;
+        const pedalOnly = [...pedalRinging].filter((n) => !step.notes.includes(n));
+        noteBlurRef.current(pedalBlurRef.current.change(ev.timestamp, { step: idx, bar: step.measure }, pedal, pedalOnly, harmony.pcs));
+      }
       if (gap) {
         const secs = (gap.gapMs / 1000).toFixed(1);
         const text = `bar ${gap.bar}: pedal came up ${secs} s before ${playedName}; change it after you play the note`;
