@@ -2,6 +2,7 @@ package com.miditutor.launcher;
 
 import android.accessibilityservice.AccessibilityService;
 import android.content.Intent;
+import android.util.Log;
 import android.view.accessibility.AccessibilityEvent;
 
 /**
@@ -16,13 +17,20 @@ import android.view.accessibility.AccessibilityEvent;
 public class HomeRedirect extends AccessibilityService {
     @Override
     public void onAccessibilityEvent(AccessibilityEvent e) {
+        Log.i("HomeRedirect", "event " + e.getEventType() + " pkg=" + e.getPackageName() + " cls=" + e.getClassName());
         if (e.getEventType() != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return;
         if (!"com.amazon.firelauncher".contentEquals(e.getPackageName() == null ? "" : e.getPackageName())) return;
         Intent home = new Intent(this, Home.class);
         home.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT);
         startActivity(home);
+        Log.i("HomeRedirect", "Amazon home came up; switched to ours");
     }
 
     @Override
     public void onInterrupt() { }
+
+    @Override
+    protected void onServiceConnected() {
+        Log.i("HomeRedirect", "connected");
+    }
 }
