@@ -68,6 +68,9 @@ async function inlineAssets(): Promise<number> {
 }
 
 async function main() {
+  // mode 'web' is not 'production', so without this Vite ships React's development build (jsxDEV
+  // with a debug stack per element): every note re-render cost ~10x and froze the tablet (#7132).
+  process.env.NODE_ENV = 'production';
   await build({
     root,
     configFile: path.join(root, 'vite.renderer.config.ts'),
