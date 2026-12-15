@@ -5,6 +5,7 @@
 // after 3 failures in a row it only tries every 5 minutes (away from home on a trip).
 
 import { useMidiStore } from './store/useMidiStore';
+import { WebMidi } from 'webmidi';
 
 const TICK_MS = 10_000;
 const QUIET_RETRY_MS = 5 * 60_000;
@@ -43,9 +44,12 @@ function start(): void {
     try {
       const m = useMidiStore.getState();
       const device = m.error ? `error: ${m.error}` : m.connected ? (m.activeDevice?.name ?? 'connected') : `none (${m.devices.length} seen)`;
-      if (device !== lastDevice) {
-        lastDevice = device;
-        add('device', { device });
+      // Every MIDI input the browser sees, not just the one bound: shows a stuck USB piano (#7132).
+      const inputs = WebMidi.enabled ? WebMidi.inputs.map((i) => `${i.name}:${i.state}/${i.connection}`) : [];
+      const key = `${device}|${inputs.join(',')}`;
+      if (key !== lastDevice) {
+        lastDevice = key;
+        add('device', { device, inputs });
       }
       const all = (window.__TUTOR_WEB_NOTES__ ?? []) as unknown[];
       const total = window.__TUTOR_WEB_NOTE_COUNT__ ?? all.length;
