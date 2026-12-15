@@ -4,6 +4,11 @@ import { sampleNote } from './OfflinePiano';
 let synth: Tone.PolySynth | null = null;
 let initialized = false;
 
+// #7132: the tablet copy (web build) never opens Web Audio. On the Fire tablet's Chrome with the Roland
+// plugged in, `new AudioContext()` blocks the page for good (seen 2026-12-14, even on a bare test page),
+// so the first chime, miss sound or "Play it for me" froze the tutor. The Roland makes the sound there.
+const AUDIO_OFF = import.meta.env.MODE === 'web';
+
 // #5381: "Play it for me" sounds like a piano: the Salamander Grand samples the take renderer
 // uses (OfflinePiano, CC-BY 3.0), not the triangle synth. Chimes, clicks and misses stay on the synth.
 const PIANO_URLS = import.meta.glob('../assets/salamander/*.mp3', { eager: true, query: '?url', import: 'default' }) as Record<string, string>;
@@ -17,6 +22,7 @@ const pianoFlag = (state: 'loaded' | 'failed') => {
 
 /** Load the sampled piano (after initAudio). Resolves when it can play; the synth stands in until then. */
 export function initPiano(): Promise<void> {
+  if (AUDIO_OFF) return Promise.resolve();
   pianoLoading ??= new Promise<void>((resolve) => {
     const urls: Record<string, string> = {};
     for (const [path, url] of Object.entries(PIANO_URLS)) {
@@ -47,6 +53,7 @@ export function initPiano(): Promise<void> {
  */
 export async function initAudio(): Promise<void> {
   if (initialized) return;
+  if (AUDIO_OFF) return; // stays uninitialized: every play* call below is then a no-op
   await Tone.start();
   synth = new Tone.PolySynth(Tone.Synth, {
     oscillator: { type: 'triangle' },
@@ -256,6 +263,7 @@ const missVoices: Partial<Record<MissKind, ReturnType<typeof buildMissVoice>>> =
 
 /** Plays the miss sound at `percent` of full; returns the audio context's state ('running' means it was heard). */
 export async function playMissSound(percent: number = MISS_VOLUME_DEFAULT, kind: MissKind = MISS_KIND_DEFAULT): Promise<string> {
+  if (AUDIO_OFF) return 'off';
   try {
     await initAudio();
     const ctx = Tone.getContext();

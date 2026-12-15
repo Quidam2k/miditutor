@@ -76,6 +76,8 @@ async function main() {
     configFile: path.join(root, 'vite.renderer.config.ts'),
     mode: 'web',
     base: './',
+    // Tone.js opens Web Audio on import, which hangs the tablet's Chrome: build it out (toneOff.ts).
+    resolve: { alias: { tone: path.join(root, 'src', 'renderer', 'audio', 'toneOff.ts') } },
     logLevel: 'warn',
     build: {
       outDir,

@@ -20,8 +20,11 @@ public class Launch extends Activity {
     protected void onCreate(Bundle state) {
         super.onCreate(state);
         Intent open = new Intent(Intent.ACTION_VIEW, Uri.parse(PAGE));
-        open.setPackage("com.android.chrome");
+        // Chrome's intent filters do not match a bare file: link, so name its activity outright.
+        open.setClassName("com.android.chrome", "com.google.android.apps.chrome.Main");
         open.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        // Same app id each time: Chrome reuses this tab instead of opening another one per tap.
+        open.putExtra("com.android.browser.application_id", getPackageName());
         try {
             startActivity(open);
         } catch (ActivityNotFoundException e) {
