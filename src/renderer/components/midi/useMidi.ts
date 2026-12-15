@@ -3,8 +3,13 @@ import { WebMidi, Input, NoteMessageEvent, ControlChangeMessageEvent } from 'web
 import { useMidiStore } from '../../store/useMidiStore';
 import { MidiDevice } from '../../types/midi';
 import { isPianoEcho } from '../../audio/MidiPlayback';
+import { isTabletUsbPiano, closeTabletUsbInputs } from '../../webTablet';
 
 const MIDI_EVENTS = ['noteon', 'noteoff', 'controlchange'] as const;
+
+// On the Fire tablet the piano's USB link hangs Chrome on the first note (#7132), so the
+// tablet copy never listens to it; it hears the piano over Bluetooth. Desk app: every input.
+const usableInputs = () => WebMidi.inputs.filter((i) => !isTabletUsbPiano(i.name));
 
 function toDevice(input: Input): MidiDevice {
   return {
@@ -62,9 +67,11 @@ export function useMidi() {
   );
 
   const connectFirstInput = useCallback(() => {
-    setDevices(WebMidi.inputs.map(toDevice));
-    if (WebMidi.inputs.length > 0 && !useMidiStore.getState().activeDevice) {
-      const firstInput = WebMidi.inputs[0];
+    closeTabletUsbInputs(); // tablet copy only; a no-op on the desk
+    const inputs = usableInputs();
+    setDevices(inputs.map(toDevice));
+    if (inputs.length > 0 && !useMidiStore.getState().activeDevice) {
+      const firstInput = inputs[0];
       setActiveDevice(toDevice(firstInput));
       attachListeners(firstInput);
     }
@@ -80,8 +87,8 @@ export function useMidi() {
 
       WebMidi.addListener('connected', connectFirstInput);
       WebMidi.addListener('disconnected', () => {
-        setDevices(WebMidi.inputs.map(toDevice));
-        if (WebMidi.inputs.length === 0) {
+        setDevices(usableInputs().map(toDevice));
+        if (usableInputs().length === 0) {
           setActiveDevice(null);
           setConnected(false);
         }
