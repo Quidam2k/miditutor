@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="redirect_desc">Opens the Piano Tutor home page instead of Amazon\'s home screen. Reads nothing on screen.</string>
+</resources>
