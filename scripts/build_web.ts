@@ -36,7 +36,12 @@ async function bakePieces(): Promise<{ count: number; bytes: number }> {
   } catch {
     // no notebook yet
   }
-  const data = { builtAt: new Date().toISOString(), pieces, homework, notebook };
+  // The status beacon's address on the home LAN (#7132): kept out of the public repo, read from
+  // MIDITUTOR_BEACON_URL or ~/.config/miditutor/beacon (one line). None = the beacon stays off.
+  const beacon = process.env.MIDITUTOR_BEACON_URL
+    || (await fs.readFile(path.join(os.homedir(), '.config', 'miditutor', 'beacon'), 'utf8').catch(() => '')).trim()
+    || undefined;
+  const data = { builtAt: new Date().toISOString(), pieces, homework, notebook, beacon };
   const js = `window.__TUTOR_WEB__ = ${JSON.stringify(data)};\n`;
   await fs.writeFile(path.join(outDir, 'pieces.js'), js, 'utf8');
   return { count: pieces.length, bytes: js.length };

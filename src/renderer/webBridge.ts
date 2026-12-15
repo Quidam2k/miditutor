@@ -11,12 +11,14 @@ type Baked = {
   pieces?: unknown[];
   homework?: unknown;
   notebook?: unknown[];
+  beacon?: string; // status beacon URL on the home LAN (#7132), baked at build time
 };
 
 declare global {
   interface Window {
     __TUTOR_WEB__?: Baked;
     __TUTOR_WEB_NOTES__?: unknown[];
+    __TUTOR_WEB_NOTE_COUNT__?: number;
   }
 }
 
@@ -67,6 +69,7 @@ function install(): void {
   window.tutorBridge = {
     note: (ev) => {
       notes.push(ev);
+      window.__TUTOR_WEB_NOTE_COUNT__ = (window.__TUTOR_WEB_NOTE_COUNT__ ?? 0) + 1;
       if (notes.length > 20) notes.shift();
     },
     event: quiet,

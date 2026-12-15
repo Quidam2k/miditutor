@@ -91,6 +91,9 @@ import {
 } from '../../../shared/notation';
 import { forOsmd } from '../../engine/osmdXml';
 
+/** The tablet copy (#7132, web build): no Electron, a slow Android CPU. */
+const TABLET = import.meta.env.MODE === 'web';
+
 // Milestone 2: the score follows live MIDI. Each OSMD cursor position becomes a
 // ScoreStep (the notes that must be newly struck there); ScoreFollower decides
 // when to advance. Correct notes turn green, a wrong note flashes the expected
@@ -1004,7 +1007,9 @@ export function ScoreView() {
   const [bands, setBands] = useState<Band[]>([]);
   const [layoutTick, setLayoutTick] = useState(0);
   const loopRequest = useTutorStore((s) => s.loopRequest);
-  const scoreLayout = useSettingsStore((s) => s.scoreLayout);
+  // #7132: the tablet copy has no Two pages view; its slow CPU took tens of seconds to lay one out.
+  const savedLayout = useSettingsStore((s) => s.scoreLayout);
+  const scoreLayout = TABLET && savedLayout === 'pages' ? 'strip' : savedLayout;
   const setScoreLayout = useSettingsStore((s) => s.setScoreLayout);
   const strip = scoreLayout === 'strip';
   const stripRef = useRef(strip);
@@ -3352,6 +3357,9 @@ export function ScoreView() {
       // Break lines where the printed page does (#5056), so the bar number at the start
       // of each line matches the boxed number on his page.
       newSystemFromXML: !strip,
+      // #7132: on the tablet, work out each line's top and bottom edges on the CPU. The WebGL
+      // batch path reads pixels back from the GPU, which stalled the Fire tablet's Chrome.
+      ...(TABLET ? { preferredSkyBottomLineBatchCalculatorBackend: 0 as never } : {}),
       ...(scoreLayout === 'pages' ? { pageFormat: 'A4_P', pageBackgroundColor: '#FFFFFF' } : {}),
       // #5657: he's used to every bar numbered, so Pages and Scroll do that unless he turns it off.
       ...(!strip && everyBarNumbers ? { measureNumberInterval: 1 } : {}),
@@ -4716,7 +4724,7 @@ export function ScoreView() {
             ['strip', 'Strip', 'One long line of music that slides along as you play'],
             ['pages', 'Two pages', 'Two whole pages side by side, like the printed music, with no title block; opens on your loop. P flips here and back.'],
             ['scroll', 'Scroll', 'One long page that scrolls down'],
-          ] as const).map(([value, label, title]) => (
+          ] as const).filter(([value]) => !(TABLET && value === 'pages')).map(([value, label, title]) => (
             <button
               key={value}
               data-testid={`layout-${value}`}
