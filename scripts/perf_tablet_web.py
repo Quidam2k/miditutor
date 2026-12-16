@@ -133,6 +133,7 @@ def main():
         try:
             page = browser.new_page(viewport={"width": 1280, "height": 632})
             page.add_init_script(script=INIT)
+            page.route("**/beacon", lambda route: route.abort())  # never post test runs into the tablet's real log
             cdp = page.context.new_cdp_session(page)
             cdp.send("Emulation.setCPUThrottlingRate", {"rate": args.throttle})
             cats = ["devtools.timeline", "disabled-by-default-devtools.timeline", "disabled-by-default-v8.cpu_profiler", "v8.execute"]
