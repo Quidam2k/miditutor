@@ -8,7 +8,10 @@
 # It lives at /sdcard/MidiTutor/{index.html,pieces.js} and Chrome opens it as
 # file:///sdcard/MidiTutor/index.html: a secure context where Web MIDI sees the Roland,
 # with no server and no network, so it works away from home. Re-run after his pieces
-# change on Solace: pieces.js is baked from ~/MidiTutor Pieces at build time.
+# change: pieces.js is baked at build time from PINOCCHIO's ~/MidiTutor Pieces (#8178: he
+# edits holds and fingering on the Mac, so Solace's copy goes stale), pulled read-only with scp
+# into out/web-pieces. If the Mac can't be reached it falls back to Solace's copy, LOUDLY.
+#   scripts/deploy_tablet.sh --build-only  pull + build, no tablet needed
 #
 # The tablet's adb serial comes from TABLET=<ip:5555>, else ~/.config/miditutor/tablet (one line,
 # kept off the repo: it is public). With the
@@ -27,14 +30,36 @@ for arg in "$@"; do
   case "$arg" in
     --no-build) build=0 ;;
     --push-only) open=0 ;;
+    --build-only) build=2 ;;
     *) echo "unknown option: $arg" >&2; exit 2 ;;
   esac
 done
 
-adb connect "$TABLET" >/dev/null 2>&1 || true
-adb -s "$TABLET" get-state >/dev/null || { echo "tablet $TABLET not reachable over adb" >&2; exit 1; }
+# Pull the Mac's pieces (read-only: scp FROM it, nothing runs there) into a clean folder.
+pull_mac_pieces() {
+  local host stage=out/web-pieces
+  host=$(sed -n 's/.*"pinocchio_host": *"\([^"]*\)".*/\1/p' scripts/local_config.json 2>/dev/null || true)
+  rm -rf "$stage" && mkdir -p "$stage"
+  # A missing *.jsonl/*.json makes scp exit non-zero after copying the rest; the check below decides.
+  [ -n "$host" ] && scp -q -p -o ConnectTimeout=8 -o BatchMode=yes \
+    "$host:MidiTutor\\ Pieces/*.musicxml" "$host:MidiTutor\\ Pieces/*.json" \
+    "$host:MidiTutor\\ Pieces/*.jsonl" "$stage/" || true
+  if ls "$stage"/*.musicxml >/dev/null 2>&1; then
+    echo "pieces: $(ls "$stage"/*.musicxml | wc -l) scores from Pinocchio ($host)"
+    export MIDITUTOR_PIECES_DIR="$(pwd -W 2>/dev/null || pwd)/$stage" # -W: a Windows path for node (MSYS_NO_PATHCONV is on)
+  else
+    echo "!!!!!!!! STALE: could not pull pieces from Pinocchio ($host)." >&2
+    echo "!!!!!!!! The tablet gets SOLACE's ~/MidiTutor Pieces, which may lack his holds and fingering." >&2
+  fi
+}
 
-[ "$build" = 1 ] && npm run build:web
+if [ "$build" != 2 ]; then
+  adb connect "$TABLET" >/dev/null 2>&1 || true
+  adb -s "$TABLET" get-state >/dev/null || { echo "tablet $TABLET not reachable over adb" >&2; exit 1; }
+fi
+
+if [ "$build" != 0 ]; then pull_mac_pieces; npm run build:web; fi
+[ "$build" = 2 ] && exit 0
 [ -s out/web/index.html ] && [ -s out/web/pieces.js ] || { echo "out/web is not built" >&2; exit 1; }
 
 adb -s "$TABLET" shell mkdir -p "$DEST"
