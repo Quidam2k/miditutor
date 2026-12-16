@@ -19,6 +19,7 @@ declare global {
     __TUTOR_WEB__?: Baked;
     __TUTOR_WEB_NOTES__?: unknown[];
     __TUTOR_WEB_NOTE_COUNT__?: number;
+    __TUTOR_WEB_SCREEN__?: { measure?: number; remaining?: string[]; status?: string; wrongCount?: number };
   }
 }
 
@@ -73,7 +74,10 @@ function install(): void {
       if (notes.length > 20) notes.shift();
     },
     event: quiet,
-    screen: quiet,
+    // The latest on-screen state (bar, what the cursor waits for), for the beacon (#8212).
+    screen: (state) => {
+      window.__TUTOR_WEB_SCREEN__ = state as Window['__TUTOR_WEB_SCREEN__'];
+    },
     device: quiet,
     openPiece: pickFile,
     listPieces: () => Promise.resolve((baked.pieces ?? []) as never),

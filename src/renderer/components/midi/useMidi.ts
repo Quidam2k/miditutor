@@ -7,6 +7,17 @@ import { isTabletUsbPiano, closeTabletUsbInputs } from '../../webTablet';
 
 const MIDI_EVENTS = ['noteon', 'noteoff', 'controlchange'] as const;
 
+// #8212: when the key was struck, not when the page got round to it. After a busy moment (a score
+// re-layout froze the Fire tablet for 2 s) the queued notes arrive together, and stamped on arrival
+// they read as grazes of one another, so the cursor fell bars behind him. Web MIDI's own event time
+// says how long each one waited; take that off the wall clock (other code compares with Date.now).
+function struckAt(eventMs: number | undefined): number {
+  const now = Date.now();
+  if (typeof eventMs !== 'number' || !Number.isFinite(eventMs)) return now;
+  const waited = performance.now() - eventMs;
+  return waited > 0 && waited < 10_000 ? Math.round(now - waited) : now;
+}
+
 // On the Fire tablet the piano's USB link hangs Chrome on the first note (#7132), so the
 // tablet copy never listens to it; it hears the piano over Bluetooth. Desk app: every input.
 const usableInputs = () => WebMidi.inputs.filter((i) => !isTabletUsbPiano(i.name));
@@ -44,7 +55,7 @@ export function useMidi() {
           velocity: Math.round((e.note.attack ?? 0.5) * 127),
           channel: e.message?.channel ?? 0,
           source: 'hardware',
-          timestamp: Date.now(),
+          timestamp: struckAt(e.timestamp),
         });
       });
       input.addListener('noteoff', (e: NoteMessageEvent) => {
@@ -55,7 +66,7 @@ export function useMidi() {
           velocity: 0,
           channel: e.message?.channel ?? 0,
           source: 'hardware',
-          timestamp: Date.now(),
+          timestamp: struckAt(e.timestamp),
         });
       });
       // Sustain pedal: notes released while it is down keep ringing (#9480).

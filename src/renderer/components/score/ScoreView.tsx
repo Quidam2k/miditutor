@@ -93,6 +93,7 @@ import { forOsmd } from '../../engine/osmdXml';
 
 /** The tablet copy (#7132, web build): no Electron, a slow Android CPU. */
 const TABLET = import.meta.env.MODE === 'web';
+const TABLET_REFIT_QUIET_MS = 3000; // #8212: the tablet re-fits the Strip only after this long with no notes
 
 // Milestone 2: the score follows live MIDI. Each OSMD cursor position becomes a
 // ScoreStep (the notes that must be newly struck there); ScoreFollower decides
@@ -544,6 +545,29 @@ function inkRect(svg: SVGSVGElement): { top: number; bottom: number } | null {
  */
 const STRIP_ANCHOR = 0.25;
 
+// #8212 tablet: the Strip zoom that last filled this panel for this piece. Opening at it saves the
+// second whole layout fitStrip would ask for (about 2 s of a frozen page on the Fire at boot).
+const STRIP_ZOOM_KEY = 'miditutor.web.stripZoom';
+const stripZoomKey = (pieceId: string, panel: HTMLElement | null) =>
+  `${pieceId}|${panel?.clientHeight ?? 0}|${useSettingsStore.getState().stripFitInk ? 'ink' : 'box'}`;
+function stripZooms(): Record<string, number> {
+  try {
+    return JSON.parse(localStorage.getItem(STRIP_ZOOM_KEY) ?? '{}') as Record<string, number>;
+  } catch {
+    return {};
+  }
+}
+function keepStripZoom(key: string, zoom: number): void {
+  const all = stripZooms();
+  if (all[key] === zoom) return;
+  all[key] = zoom;
+  try {
+    localStorage.setItem(STRIP_ZOOM_KEY, JSON.stringify(all));
+  } catch {
+    // full storage: just lay out twice next time
+  }
+}
+
 // Strip (#5153): zoom so the one long system fills the height between toolbar and keyboard.
 // #6055: fit the music's ink, not the SVG box. With stripFitInk off, the old box fit (zoom 1..1.8).
 // True when the zoom changed enough that the caller should render again.
@@ -674,6 +698,7 @@ function bandsOf(
 
 export function ScoreView() {
   const containerRef = useRef<HTMLDivElement>(null);
+  const tabletWidthRef = useRef(0); // #8212: the width the tablet's score was last laid out at
   const osmdRef = useRef<OpenSheetMusicDisplay | null>(null);
   const followerRef = useRef<ScoreFollower | null>(null);
   const stepNotesRef = useRef<OsmdNote[][]>([]);
@@ -3349,7 +3374,9 @@ export function ScoreView() {
     setSpreadView(null);
 
     const osmd = new OpenSheetMusicDisplay(container, {
-      autoResize: true,
+      // #8212: not on the tablet, where each automatic re-layout froze the page for 2 s while he
+      // played. The resize effect below re-lays out there, once, and only when it must.
+      autoResize: !TABLET,
       autoBeam: true,
       backend: 'svg',
       drawTitle: !strip && scoreLayout !== 'pages', // Two pages: music only, the title is in the piece list (#6585)
@@ -3376,6 +3403,9 @@ export function ScoreView() {
         drawCredits: false,
       } : {}),
     });
+    // #8212: OSMD re-picks the edge backend on every render and takes WebGL from 80 bars up, which
+    // undid the CPU choice above for long pieces (Sorcerer's in Strip). Keep the choice.
+    if (TABLET) osmd.EngravingRules.AlwaysSetPreferredSkyBottomLineBackendAutomatically = false;
     const render = osmd.render.bind(osmd);
     // autoResize calls this.render(), so the instance override covers re-layouts too.
     osmd.render = () => {
@@ -3396,7 +3426,12 @@ export function ScoreView() {
       .load(forOsmd(latestXmlRef.current))
       .then(() => {
         if (disposed) return;
+        const zoomKey = TABLET && strip ? stripZoomKey(piece.id, panelRef.current) : '';
+        const knownZoom = zoomKey ? stripZooms()[zoomKey] : undefined;
+        if (knownZoom) osmd.Zoom = knownZoom;
         osmd.render();
+        if (zoomKey) keepStripZoom(zoomKey, osmd.Zoom);
+        tabletWidthRef.current = container.clientWidth;
         osmd.cursor.show();
         setStaffCount(osmd.Sheet.Staves.length);
         const { steps, exprMarksParsed } = buildFollower(osmd);
@@ -3906,14 +3941,24 @@ export function ScoreView() {
       chordLitRef.current = noChord();
       // OSMD re-lays out after a short debounce; re-shade the loop once it has.
       window.clearTimeout(timer);
-      timer = window.setTimeout(() => setLayoutTick((t) => t + 1), 600);
+      timer = window.setTimeout(() => {
+        // #8212 tablet (no OSMD autoResize): Strip re-fits its height in the observer below, so
+        // only Scroll re-lays out here, and only when the width really changed.
+        const osmd = osmdRef.current;
+        const width = containerRef.current?.clientWidth ?? 0;
+        if (TABLET && !strip && osmd && width && width !== tabletWidthRef.current) {
+          tabletWidthRef.current = width;
+          osmd.render();
+        }
+        setLayoutTick((t) => t + 1);
+      }, 600);
     };
     window.addEventListener('resize', onResize);
     return () => {
       window.removeEventListener('resize', onResize);
       window.clearTimeout(timer);
     };
-  }, []);
+  }, [strip]);
 
   // #6055: flipping "Big notes" re-fits from the default zoom (the render override does the fitting).
   const firstFitRef = useRef(true);
@@ -3939,7 +3984,14 @@ export function ScoreView() {
       if (Math.abs(panel.clientHeight - lastHeight) < 8) return;
       lastHeight = panel.clientHeight;
       window.clearTimeout(timer);
-      timer = window.setTimeout(() => {
+      const refit = () => {
+        // #8212: a re-fit is a whole re-layout (about 1 s on the Fire), so on the tablet it waits
+        // until he stops playing for a moment instead of freezing the page under his hands.
+        const last = useMidiStore.getState().noteLog[0]?.timestamp ?? 0;
+        if (TABLET && Date.now() - last < TABLET_REFIT_QUIET_MS) {
+          timer = window.setTimeout(refit, 500);
+          return;
+        }
         const osmd = osmdRef.current;
         const container = containerRef.current;
         if (!osmd || !container || !fitStrip(osmd, container, panel)) return;
@@ -3947,7 +3999,8 @@ export function ScoreView() {
         setMarks([]);
         chordLitRef.current = noChord();
         setLayoutTick((t) => t + 1);
-      }, 300);
+      };
+      timer = window.setTimeout(refit, 300);
     });
     obs.observe(panel);
     return () => {
