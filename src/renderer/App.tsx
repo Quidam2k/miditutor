@@ -70,6 +70,10 @@ export function App() {
   // Every tab click does something visible: switch, back to the top, and Practice restarts (#5058).
   // #5948: a pause never carries over to another screen.
   useEffect(() => useMidiStore.getState().setPaused(false), [view]);
+  // #8214: the main process says when the tablet tutor is being played; the next 3 s poll re-pauses after a screen change.
+  useEffect(() => window.tutorBridge?.onCommand((cmd) => {
+    if (cmd.type === 'tablet-quiet') useMidiStore.getState().setTabletQuiet(cmd.on);
+  }), []);
   const go = (next: View) => {
     useMidiStore.getState().setPaused(false); // also when it is the same tab: Practice restarts
     if (next === 'practice') setPracticeVisit((n) => n + 1);

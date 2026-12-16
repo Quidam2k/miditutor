@@ -1393,8 +1393,9 @@ export function ScoreView() {
   const paused = useMidiStore((s) => s.pausedAt !== null);
   useEffect(() => {
     if (paused && keepRef.current) {
+      const { pauseBy } = useMidiStore.getState();
       restart();
-      useMidiStore.getState().setPaused(true);
+      useMidiStore.setState({ pausedAt: Date.now(), pauseBy }); // #8214: a tablet pause stays the tablet's
     }
   }, [paused]); // eslint-disable-line react-hooks/exhaustive-deps
 

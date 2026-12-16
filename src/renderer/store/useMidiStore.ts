@@ -31,8 +31,15 @@ interface MidiState {
   pedalRinging: ReadonlySet<number>;
   /** #5948: when Pause was pressed (ms), null when not paused. */
   pausedAt: number | null;
+  /** #8214: who paused: 'you' (the button, or the app) or 'tablet' (the tablet tutor is being played). */
+  pauseBy: 'you' | 'tablet' | null;
+  /** #8214: he pressed Resume during a tablet pause, so the tablet leaves him alone until it goes quiet. */
+  tabletDeclined: boolean;
 
-  setPaused: (on: boolean) => void;
+  /** byHand = his own Resume press (it overrides a tablet pause until the tablet goes quiet). */
+  setPaused: (on: boolean, byHand?: boolean) => void;
+  /** #8214: the tablet tutor is (still) hearing notes, or has gone quiet. Re-sent every 3 s while on. */
+  setTabletQuiet: (on: boolean) => void;
   setConnected: (connected: boolean) => void;
   setDevices: (devices: MidiDevice[]) => void;
   setActiveDevice: (device: MidiDevice | null) => void;
@@ -58,8 +65,20 @@ export const useMidiStore = create<MidiState>((set) => ({
   held: new Set<number>(),
   pedalRinging: new Set<number>(),
   pausedAt: null,
+  pauseBy: null,
+  tabletDeclined: false,
 
-  setPaused: (on) => set((state) => (on ? (state.pausedAt === null ? { pausedAt: Date.now() } : {}) : state.pausedAt === null ? {} : { pausedAt: null })),
+  setPaused: (on, byHand = false) => set((state) => {
+    if (on) return state.pausedAt === null ? { pausedAt: Date.now(), pauseBy: 'you' } : {};
+    if (state.pausedAt === null) return {};
+    return { pausedAt: null, pauseBy: null, tabletDeclined: state.tabletDeclined || (byHand && state.pauseBy === 'tablet') };
+  }),
+  // Never overrides his own Pause; refreshing pausedAt each poll keeps the 10-minute cap from letting go mid-session.
+  setTabletQuiet: (on) => set((state) => {
+    if (!on) return state.pauseBy === 'tablet' ? { pausedAt: null, pauseBy: null, tabletDeclined: false } : { tabletDeclined: false };
+    if (state.tabletDeclined || (state.pausedAt !== null && state.pauseBy !== 'tablet')) return {};
+    return { pausedAt: Date.now(), pauseBy: 'tablet' };
+  }),
   setConnected: (connected) => set({ connected }),
   setDevices: (devices) => set({ devices }),
   setActiveDevice: (device) => set({ activeDevice: device, connected: device !== null }),
@@ -86,7 +105,7 @@ export const useMidiStore = create<MidiState>((set) => ({
         // nothing judges it: no held key, no lastNoteOn. A pause that ran out lets go here too.
         if (state.pausedAt !== null) {
           if (pauseHolds(state.pausedAt, Date.now())) return { noteLog };
-          return { noteLog, pausedAt: null, held: new Set(state.held).add(note), pedalRinging, lastNoteOn: { note, velocity, timestamp: ts } };
+          return { noteLog, pausedAt: null, pauseBy: null, held: new Set(state.held).add(note), pedalRinging, lastNoteOn: { note, velocity, timestamp: ts } };
         }
         held.add(note);
         pedalRinging.delete(note);

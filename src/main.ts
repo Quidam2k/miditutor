@@ -9,6 +9,7 @@ import { Recorder, outputSize } from './main/recorder';
 import { AutoInvite, InviteTimer, isKeyNote, postLive, postPantheon } from './main/invite';
 import { ErrorReporter } from './main/errorReport';
 import { KeepAwake } from './main/keepAwake';
+import { startTabletQuiet } from './main/tabletQuiet';
 import { onSomeDisplay, sessionFiles, WindowState } from './main/sessionFiles';
 import { Review, mirrorConfig, reviewConfig, sshRemote } from './main/review';
 import {
@@ -494,6 +495,12 @@ const startTutorApi = () => {
     handle('review:proposal', (_e, slug: string, proposal: string) => review.proposalView(slug, proposal));
   }
   const send = (cmd: RendererCommand) => mainWindow?.webContents.send('tutor:command', cmd);
+  // #8214: while the tablet tutor hears notes (Solace's beacon), this copy pauses listening.
+  // Hidden test copies stay out of it unless a test names its own beacon file.
+  const beaconFile = process.env.MIDITUTOR_BEACON_FILE;
+  if (beaconFile || !hidden) {
+    startTabletQuiet((on) => send({ type: 'tablet-quiet', on }), beaconFile ? { configPath: beaconFile } : {});
+  }
   apiToken = loadOrCreateToken(app.getPath('userData'));
   void readSetting('auto-invite', process.env.MIDITUTOR_AUTO_INVITE).then((v) => {
     const on = v ? /^(on|1|true|yes)$/i.test(v) : process.platform === 'darwin';

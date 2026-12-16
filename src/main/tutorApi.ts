@@ -39,7 +39,8 @@ export type RendererCommand =
   | { type: 'clear-loop' }
   | { type: 'recording'; status: RecordingStatus }
   | { type: 'render-take'; id: string; events: TakeEvent[]; durationMs: number }
-  | { type: 'invite'; state: InviteState; error?: string };
+  | { type: 'invite'; state: InviteState; error?: string }
+  | { type: 'tablet-quiet'; on: boolean };
 
 type NoteEvent = {
   kind: 'noteon' | 'noteoff';
