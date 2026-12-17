@@ -76,6 +76,45 @@ const REVIEW_KINDS = new Set(['mark', 'confirm_system', 'review_done', 'reject',
 const NEEDS_HOME = "Needs home: Solace does this once you're back and the tablet's review is sent home.";
 const WAITING = "Checked at home: Solace looks at it once the tablet's review is sent home.";
 
+// Chrome 111 on the Fire writes localStorage to disk late (rate-limited): a force-close lost 30 s
+// of writes on 12/17. IndexedDB is on disk when its transaction completes, so the outbox is kept
+// there too and merged back into localStorage (where tablet_review_pull.py reads it) at load.
+function idb<T>(mode: IDBTransactionMode, run: (store: IDBObjectStore) => IDBRequest<T>): Promise<T | undefined> {
+  if (typeof indexedDB === 'undefined') return Promise.resolve(undefined);
+  return new Promise((resolve) => {
+    const open = indexedDB.open('miditutor-web', 1);
+    open.onupgradeneeded = () => open.result.createObjectStore('kv');
+    open.onerror = () => resolve(undefined);
+    open.onsuccess = () => {
+      const tx = open.result.transaction('kv', mode);
+      const req = run(tx.objectStore('kv'));
+      tx.oncomplete = () => resolve(req.result);
+      tx.onerror = tx.onabort = () => resolve(undefined);
+    };
+  });
+}
+
+const keepOutbox = (lines: OutboxLine[]) => idb('readwrite', (s) => s.put(lines, OUTBOX));
+
+/** Union of both copies by id; a line sent in either copy stays sent. */
+export function mergeOutbox(a: OutboxLine[], b: OutboxLine[]): OutboxLine[] {
+  const byId = new Map<string, OutboxLine>();
+  for (const line of [...a, ...b]) {
+    const had = byId.get(line.id);
+    byId.set(line.id, had ? { ...had, sent: had.sent || line.sent || undefined } : line);
+  }
+  return [...byId.values()].sort((x, y) => x.ts - y.ts);
+}
+
+async function restoreOutbox(): Promise<void> {
+  const kept = await idb<OutboxLine[]>('readonly', (s) => s.get(OUTBOX));
+  const merged = mergeOutbox(outbox(), Array.isArray(kept) ? kept : []);
+  if (merged.length) {
+    save(OUTBOX, merged);
+    await keepOutbox(merged);
+  }
+}
+
 const outbox = (): OutboxLine[] => {
   const lines = load(OUTBOX);
   return Array.isArray(lines) ? (lines as OutboxLine[]) : [];
@@ -129,9 +168,10 @@ export function reviewBridge(baked: Baked) {
     return { slug, title: score.title, musicxml: score.musicxml, sha: r.sha, layout: r.layout, events, state, checks };
   };
 
+  const ready = restoreOutbox();
   return {
-    reviewInfo: () => Promise.resolve(Object.keys(review).length ? { library: 'tablet' } : null),
-    reviewList: async () =>
+    reviewInfo: () => ready.then(() => (Object.keys(review).length ? { library: 'tablet' } : null)),
+    reviewList: async () => ready.then(() =>
       Object.keys(review).flatMap((slug) => {
         try {
           const p = pieceOf(slug);
@@ -149,8 +189,8 @@ export function reviewBridge(baked: Baked) {
         } catch {
           return [];
         }
-      }),
-    reviewPiece: async (slug: string) => pieceOf(slug),
+      })),
+    reviewPiece: async (slug: string) => ready.then(() => pieceOf(slug)),
     reviewCrop: async (slug: string, rel: string) => {
       const url = (await cropsFor(slug))[rel];
       if (!url) throw new Error(`no scan picture ${rel}`);
@@ -174,6 +214,7 @@ export function reviewBridge(baked: Baked) {
       const lines = outbox();
       lines.push({ ...event, slug });
       localStorage.setItem(KEY + OUTBOX, JSON.stringify(lines)); // throws if full: he sees it, nothing is lost silently
+      await keepOutbox(lines);
       return pieceOf(slug);
     },
     reviewAccept: () => Promise.reject(new Error(NEEDS_HOME)),

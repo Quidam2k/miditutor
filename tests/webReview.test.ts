@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from 'vitest';
-import { reviewBridge, type Baked } from '../src/renderer/webBridge';
+import { mergeOutbox, reviewBridge, type Baked } from '../src/renderer/webBridge';
 import type { Layout } from '../src/shared/review';
 
 // #8260: scan review on the tablet keeps his actions in a localStorage outbox, in Pinocchio's
@@ -72,5 +72,14 @@ describe('tablet review bridge', () => {
     await expect(b.reviewAccept()).rejects.toThrow(/Needs home/);
     await expect(b.reviewRecheck()).rejects.toThrow(/Needs home/);
     await expect(b.reviewAppend('tune', { kind: 'accept' })).rejects.toThrow(/not an event/);
+  });
+});
+
+describe('outbox kept twice (#8260: a Chrome force-close lost localStorage writes on the Fire)', () => {
+  it('merges the two copies by id, oldest first, and a line sent in either stays sent', () => {
+    const line = (id: string, ts: number, sent?: boolean) => ({ id, ts, kind: 'mark', slug: 'tune', origin: 'pinocchio', ...(sent ? { sent } : {}) }) as never;
+    const merged = mergeOutbox([line('b', 2, true), line('c', 3)], [line('a', 1), line('b', 2)]);
+    expect(merged.map((l: { id: string }) => l.id)).toEqual(['a', 'b', 'c']);
+    expect(merged.map((l: { sent?: boolean }) => !!l.sent)).toEqual([false, true, false]);
   });
 });
