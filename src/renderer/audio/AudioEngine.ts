@@ -1,10 +1,12 @@
 import * as Tone from 'tone';
 import { sampleNote } from './OfflinePiano';
+import { playWebMiss } from './webMiss';
+import { tabletUsbPianoPresent } from '../webTablet';
 
 let synth: Tone.PolySynth | null = null;
 let initialized = false;
 
-// #7132: the tablet copy (web build) never opens Web Audio. On the Fire tablet's Chrome with the Roland
+// #7132: the tablet copy (web build) never opens Web Audio through Tone (the miss sound alone is plain Web Audio, #8256). On the Fire tablet's Chrome with the Roland
 // plugged in, `new AudioContext()` blocks the page for good (seen 2026-12-14, even on a bare test page),
 // so the first chime, miss sound or "Play it for me" froze the tutor. The Roland makes the sound there.
 const AUDIO_OFF = import.meta.env.MODE === 'web';
@@ -263,7 +265,9 @@ const missVoices: Partial<Record<MissKind, ReturnType<typeof buildMissVoice>>> =
 
 /** Plays the miss sound at `percent` of full; returns the audio context's state ('running' means it was heard). */
 export async function playMissSound(percent: number = MISS_VOLUME_DEFAULT, kind: MissKind = MISS_KIND_DEFAULT): Promise<string> {
-  if (AUDIO_OFF) return 'off';
+  // #8256: the tablet has the miss sound only, on plain Web Audio, and never while the piano's USB
+  // cable is in (then `new AudioContext()` hangs its Chrome; over Bluetooth it is safe).
+  if (AUDIO_OFF) return playWebMiss(MISS_SOUNDS[kind], missVolumeDb(percent), tabletUsbPianoPresent);
   try {
     await initAudio();
     const ctx = Tone.getContext();

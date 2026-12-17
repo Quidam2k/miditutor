@@ -46,6 +46,8 @@ public class MidiHold extends Service {
     private static final long STOP_AFTER_NOT_FOUND_MS = 5000;
     private static final long IDLE_CHECK_MS = 60000;
     private static final long IDLE_LIMIT_MS = 30L * 60 * 1000;
+    // #8256: after the piano goes away, how long we keep looking for it to come back.
+    private static final long WATCH_LIMIT_MS = 30L * 60 * 1000;
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private MidiManager midiManager;
@@ -60,6 +62,7 @@ public class MidiHold extends Service {
     private boolean busy;          // scanning or waiting for openBluetoothDevice
     private boolean pendingOpen;   // openTutor() still owed for this start
     private boolean enableTried;
+    private boolean watching;      // #8256: the piano went away; scanning (no timeout) for it to come back
     private BluetoothDevice fallbackDevice;
     private String status = "Starting";
 
@@ -70,8 +73,10 @@ public class MidiHold extends Service {
             if (held != null && addr != null && addr.equals(heldAddress)) {
                 Log.i(TAG, "Device removed: " + addr);
                 closeHeld();
-                setStatus("Piano disconnected");
-                stopSelf();
+                // #8256: switched off (or out of range). Before, the service stopped here and nothing
+                // relinked the piano until Piano Tutor was tapped again: the tutor said "No MIDI device"
+                // even after the piano was back on. Now we watch for it and relink on our own.
+                startWatch();
             }
         }
     };
@@ -134,6 +139,27 @@ public class MidiHold extends Service {
         }
     };
 
+    private final Runnable watchLimitTask = new Runnable() {
+        @Override
+        public void run() {
+            Log.i(TAG, "Watch limit, piano did not come back");
+            watching = false;
+            stopScan();
+            busy = false;
+            setStatus("Piano off");
+            stopSelf();
+        }
+    };
+
+    private void startWatch() {
+        watching = true;
+        busy = false;
+        setStatus("Piano off: will reconnect when it is switched on");
+        mainHandler.removeCallbacks(watchLimitTask);
+        mainHandler.postDelayed(watchLimitTask, WATCH_LIMIT_MS);
+        startScan();
+    }
+
     private final Runnable stopTask = new Runnable() {
         @Override
         public void run() {
@@ -167,6 +193,13 @@ public class MidiHold extends Service {
             }
             Log.i(TAG, "Held device is stale, rescanning");
             closeHeld();
+        }
+        if (watching) {
+            Log.i(TAG, "Tapped while watching: fresh start");
+            watching = false;
+            mainHandler.removeCallbacks(watchLimitTask);
+            stopScan();
+            busy = false;
         }
         if (busy) {
             Log.i(TAG, "Scan already running, tutor will open when it finishes");
@@ -230,8 +263,12 @@ public class MidiHold extends Service {
             Log.i(TAG, "Scan start");
             scanner.startScan(filters, settings, scanCallback);
             scanning = true;
-            setStatus("Looking for the piano");
-            mainHandler.postDelayed(timeoutTask, SCAN_TIMEOUT_MS);
+            if (watching) {
+                Log.i(TAG, "Watching for the piano to come back");
+            } else {
+                setStatus("Looking for the piano");
+                mainHandler.postDelayed(timeoutTask, SCAN_TIMEOUT_MS);
+            }
         } catch (SecurityException e) {
             Log.e(TAG, "startScan denied", e);
             needsPermission();
@@ -278,6 +315,16 @@ public class MidiHold extends Service {
         busy = false;
         mainHandler.removeCallbacks(timeoutTask);
         mainHandler.removeCallbacks(stopTask); // a late success must outlive the not-found stop
+        if (d == null && watching) {
+            Log.w(TAG, "Reopen failed, still watching");
+            mainHandler.postDelayed(retryScanTask, 2000);
+            return;
+        }
+        if (watching) {
+            watching = false;
+            mainHandler.removeCallbacks(watchLimitTask);
+            Log.i(TAG, "Piano back");
+        }
         if (d == null) {
             Log.w(TAG, "Open failed");
             setStatus("Couldn't connect to the piano");

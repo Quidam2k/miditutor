@@ -49,6 +49,8 @@ interface MidiState {
   ingestNote: (args: IngestArgs) => void;
   clearLog: () => void;
   setPedal: (down: boolean) => void;
+  /** #8256: the keyboard went away: no key is still held and the pedal is up (its note-offs never came). */
+  releaseAll: () => void;
   setEnabled: (enabled: boolean) => void;
   setError: (error: string | null) => void;
 }
@@ -118,6 +120,8 @@ export const useMidiStore = create<MidiState>((set) => ({
 
   setPedal: (down) =>
     set((state) => (down === state.pedal ? {} : { pedal: down, pedalRinging: down ? state.pedalRinging : new Set<number>() })),
+
+  releaseAll: () => set({ held: new Set<number>(), pedalRinging: new Set<number>(), pedal: false }),
 
   clearLog: () => set({ noteLog: [] }),
   setEnabled: (enabled) => set({ enabled }),

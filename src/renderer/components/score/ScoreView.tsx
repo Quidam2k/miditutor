@@ -5088,7 +5088,10 @@ export function ScoreView() {
             type="button"
             data-testid="miss-sound-test"
             data-stay
-            className="rounded bg-gray-800 px-2 py-0.5 text-xs text-gray-300 hover:bg-gray-700"
+            // #8256: on the tablet a finger needs a real target (44 px), not a 20 px word.
+            className={`rounded bg-gray-800 text-gray-300 hover:bg-gray-700 ${
+              import.meta.env.MODE === 'web' ? 'min-h-[44px] min-w-[72px] px-4 text-base' : 'px-2 py-0.5 text-xs'
+            }`}
             title="Play the miss sound once, to hear how loud it is"
             onClick={() => void playMissSound(missVolume, missKind)}
           >

@@ -84,7 +84,9 @@ export function App() {
   return (
     // The page itself never scrolls: <main> does, so the header (and its tabs) stay on screen
     // however far down a score he has gone (#5058).
-    <div className="h-screen bg-gray-950 text-white flex flex-col">
+    // #8256: the tablet copy sets --app-h to the visible height (full screen, on-screen keyboard up),
+    // where 100vh was taller than the screen and the page scrolled. Unset on the desk: 100vh as before.
+    <div className="bg-gray-950 text-white flex flex-col" style={{ height: 'var(--app-h, 100vh)' }}>
       {/* Header */}
       <header className="flex items-center justify-between gap-4 px-6 py-3 border-b border-gray-800/50">
         <div className="flex items-center gap-6">

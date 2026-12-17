@@ -12,9 +12,19 @@ export function isTabletUsbPiano(name: string | undefined): boolean {
   return import.meta.env.MODE === 'web' && /Roland Digital Piano/i.test(name ?? '');
 }
 
+/** #8256: the FP-30X over Bluetooth ("FP-30X MIDI"): the tablet listens to it before anything else. */
+export function isTabletPiano(name: string | undefined): boolean {
+  return import.meta.env.MODE === 'web' && /FP-30X|Roland/i.test(name ?? '') && !isTabletUsbPiano(name);
+}
+
 /** WebMidi.js opens every input itself; shut the USB piano's port so its notes never arrive. */
 export function closeTabletUsbInputs(): void {
   for (const i of WebMidi.inputs) if (isTabletUsbPiano(i.name)) void i.close();
+}
+
+/** The piano's USB link is in (or Web MIDI isn't up yet, so it can't be ruled out). Keeps Web Audio off. */
+export function tabletUsbPianoPresent(): boolean {
+  return !WebMidi.enabled || WebMidi.inputs.some((i) => isTabletUsbPiano(i.name)) || WebMidi.outputs.some((o) => isTabletUsbPiano(o.name));
 }
 
 function oneCopy(): void {
@@ -90,7 +100,28 @@ function usbBanner(): void {
   check();
 }
 
+// #8256: the app is exactly as tall as what can be seen. 100vh on the Fire's Chrome is the tall
+// viewport (as if the address bar were hidden), so in full screen the page scrolled a little, and with
+// the on-screen keyboard up it covered the top dropdowns. visualViewport is the part on screen now.
+function fitViewport(): void {
+  const vv = window.visualViewport;
+  const fit = () => {
+    const h = Math.round(vv?.height ?? window.innerHeight);
+    document.documentElement.style.setProperty('--app-h', `${h}px`);
+    if (vv && vv.offsetTop) window.scrollTo(0, 0); // the keyboard can push the page up: put it back
+  };
+  document.documentElement.style.overflow = 'hidden';
+  vv?.addEventListener('resize', fit);
+  window.addEventListener('resize', fit);
+  document.addEventListener('fullscreenchange', () => {
+    fit();
+    setTimeout(fit, 300); // Chrome reports the final size a moment after the switch
+  });
+  fit();
+}
+
 function install(): void {
+  fitViewport();
   oneCopy();
   void keepAwake();
   document.addEventListener('visibilitychange', () => void keepAwake());

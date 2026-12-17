@@ -3,7 +3,7 @@ import { WebMidi, Input, NoteMessageEvent, ControlChangeMessageEvent } from 'web
 import { useMidiStore } from '../../store/useMidiStore';
 import { MidiDevice } from '../../types/midi';
 import { isPianoEcho } from '../../audio/MidiPlayback';
-import { isTabletUsbPiano, closeTabletUsbInputs } from '../../webTablet';
+import { isTabletUsbPiano, isTabletPiano, closeTabletUsbInputs } from '../../webTablet';
 
 const MIDI_EVENTS = ['noteon', 'noteoff', 'controlchange'] as const;
 
@@ -20,7 +20,20 @@ function struckAt(eventMs: number | undefined): number {
 
 // On the Fire tablet the piano's USB link hangs Chrome on the first note (#7132), so the
 // tablet copy never listens to it; it hears the piano over Bluetooth. Desk app: every input.
-const usableInputs = () => WebMidi.inputs.filter((i) => !isTabletUsbPiano(i.name));
+// #8256: the tablet listens to the piano first: any other input it sees comes after it.
+const usableInputs = () =>
+  WebMidi.inputs
+    .filter((i) => !isTabletUsbPiano(i.name) && i.state !== 'disconnected')
+    .sort((a, b) => Number(isTabletPiano(b.name)) - Number(isTabletPiano(a.name)));
+
+/** #8256: notes from a port that says its keyboard is gone. Counted, never judged (window.__MIDI_DROPPED__). */
+function dropped(input: Input): boolean {
+  if (input.state !== 'disconnected') return false;
+  const w = window as unknown as { __MIDI_DROPPED__?: Record<string, number> };
+  const counts = (w.__MIDI_DROPPED__ ??= {});
+  counts[input.name ?? '?'] = (counts[input.name ?? '?'] ?? 0) + 1;
+  return true;
+}
 
 function toDevice(input: Input): MidiDevice {
   return {
@@ -47,6 +60,7 @@ export function useMidi() {
       if (old) for (const event of MIDI_EVENTS) old.removeListener(event);
       attachedRef.current = input;
       input.addListener('noteon', (e: NoteMessageEvent) => {
+        if (dropped(input)) return;
         // #5381: while Play it for me plays on his piano, a key it just struck can come back here.
         if (isPianoEcho(e.note.number, Date.now())) return;
         ingestNote({
@@ -59,6 +73,7 @@ export function useMidi() {
         });
       });
       input.addListener('noteoff', (e: NoteMessageEvent) => {
+        if (dropped(input)) return;
         if (isPianoEcho(e.note.number, Date.now())) return;
         ingestNote({
           kind: 'noteoff',
@@ -81,6 +96,15 @@ export function useMidi() {
     closeTabletUsbInputs(); // tablet copy only; a no-op on the desk
     const inputs = usableInputs();
     setDevices(inputs.map(toDevice));
+    // #8256: the input we hold went away (piano switched off, Bluetooth dropped): let go of it, so
+    // the next one to show up is taken and its notes are the only ones heard.
+    const cur = attachedRef.current;
+    if (cur && cur.state === 'disconnected') {
+      for (const event of MIDI_EVENTS) cur.removeListener(event);
+      attachedRef.current = null;
+      useMidiStore.getState().releaseAll();
+      setActiveDevice(null);
+    }
     if (inputs.length > 0 && !useMidiStore.getState().activeDevice) {
       const firstInput = inputs[0];
       setActiveDevice(toDevice(firstInput));
@@ -97,8 +121,9 @@ export function useMidi() {
       connectFirstInput();
 
       WebMidi.addListener('connected', connectFirstInput);
+      // #8256: the same check as a connect: a held input that went away is let go, and another taken.
       WebMidi.addListener('disconnected', () => {
-        setDevices(usableInputs().map(toDevice));
+        connectFirstInput();
         if (usableInputs().length === 0) {
           setActiveDevice(null);
           setConnected(false);
