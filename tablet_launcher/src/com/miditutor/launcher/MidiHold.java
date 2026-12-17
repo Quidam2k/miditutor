@@ -364,7 +364,9 @@ public class MidiHold extends Service {
         setStatus(msg);
         toast("Turn the piano on");
         openTutor();
-        scheduleStop();
+        // #8256: tapped before the piano was on (a cold start on a trip): keep looking, so switching
+        // it on afterwards links it with no second tap.
+        startWatch();
     }
 
     private void needsPermission() {
