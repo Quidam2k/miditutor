@@ -44,6 +44,15 @@ pull_mac_pieces() {
   [ -n "$host" ] && scp -q -p -o ConnectTimeout=8 -o BatchMode=yes \
     "$host:MidiTutor\\ Pieces/*.musicxml" "$host:MidiTutor\\ Pieces/*.json" \
     "$host:MidiTutor\\ Pieces/*.jsonl" "$stage/" || true
+  # Scan review offline (#8260): layouts, logs, his Mac outbox and the line crops (~45 MB).
+  if [ -n "$host" ] && ls "$stage"/*.musicxml >/dev/null 2>&1; then
+    mkdir -p "$stage/review"
+    scp -q -p -o ConnectTimeout=8 -o BatchMode=yes "$host:MidiTutor\\ Pieces/review/*.layout.json" \
+      "$host:MidiTutor\\ Pieces/review/*.jsonl" "$stage/review/" || true
+    scp -q -r -p -o ConnectTimeout=8 -o BatchMode=yes "$host:MidiTutor\\ Pieces/review-pages" "$stage/" ||
+      echo "!!!!!!!! could not pull the scan crops from Pinocchio: Review on the tablet will lack pictures" >&2
+    echo "review: $(ls "$stage"/review/*.layout.json 2>/dev/null | wc -l) scan layouts from Pinocchio"
+  fi
   if ls "$stage"/*.musicxml >/dev/null 2>&1; then
     echo "pieces: $(ls "$stage"/*.musicxml | wc -l) scores from Pinocchio ($host)"
     export MIDITUTOR_PIECES_DIR="$(pwd -W 2>/dev/null || pwd)/$stage" # -W: a Windows path for node (MSYS_NO_PATHCONV is on)
@@ -66,6 +75,12 @@ adb -s "$TABLET" shell mkdir -p "$DEST"
 # Chrome needs storage access to open a file: page (granted once; harmless to repeat).
 adb -s "$TABLET" shell pm grant com.android.chrome android.permission.READ_EXTERNAL_STORAGE || true
 adb -s "$TABLET" push out/web/index.html out/web/pieces.js "$DEST/"
+# The scan crops for Review (#8260), one file per piece; a fresh folder so a dropped piece goes.
+if [ -d out/web/crops ]; then
+  adb -s "$TABLET" shell rm -rf "$DEST/crops"
+  adb -s "$TABLET" push out/web/crops "$DEST/" >/dev/null
+  echo "pushed $(ls out/web/crops | wc -l) scan crop files"
+fi
 echo "pushed to $TABLET:$DEST"
 
 if [ "$open" = 1 ]; then

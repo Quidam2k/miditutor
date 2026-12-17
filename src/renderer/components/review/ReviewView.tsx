@@ -69,6 +69,8 @@ interface ReviewBridge {
 const getBridge = () => (window as unknown as { tutorBridge?: ReviewBridge }).tutorBridge;
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
+// The tablet copy (#8260) is tapped, not clicked: its line and bar steppers get 44 px targets.
+const TOUCH = import.meta.env.MODE === 'web' ? ' [&_button]:min-h-11 [&_button]:min-w-11' : '';
 const CHECK_POLL_MS = 4000;
 const OSMD_OPTIONS = {
   autoResize: false,
@@ -1009,7 +1011,7 @@ function PieceReview({ slug, onBack }: { slug: string; onBack: () => void }) {
 
       {hasLines && sys && (
         <>
-          <div className="mb-3 flex flex-wrap items-center gap-2">
+          <div className={`mb-3 flex flex-wrap items-center gap-2${TOUCH}`}>
             <button title="Go to the previous line of the score."
               data-testid="review-prev"
               onMouseDown={(e) => e.preventDefault()}
@@ -1058,7 +1060,7 @@ function PieceReview({ slug, onBack }: { slug: string; onBack: () => void }) {
             </div>
           </div>
 
-          <div className="mb-2 flex flex-wrap items-center gap-2" data-testid="review-overlay-bar">
+          <div className={`mb-2 flex flex-wrap items-center gap-2${TOUCH}`} data-testid="review-overlay-bar">
             <button
               data-testid="review-overlay-toggle"
               aria-pressed={overlay}

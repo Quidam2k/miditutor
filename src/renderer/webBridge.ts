@@ -3,15 +3,17 @@
 // His pieces, homework and lesson notes are baked into pieces.js at build time
 // (scripts/build_web.ts), so it works with no network. Practice records live in this
 // browser's localStorage. Everything that writes to his pieces folder (finger saves,
-// mixes, binder print, review, recorder, the tutor invite) is left out: the app already
-// hides or explains those when the bridge has no such call.
+// mixes, binder print, recorder, the tutor invite) is left out: the app already
+// hides or explains those when the bridge has no such call. Scan review works offline (#8260).
+import { foldReview, type Layout, type MarkCheck, type ReviewEvent } from '../shared/review';
 
-type Baked = {
+export type Baked = {
   builtAt?: string;
   pieces?: unknown[];
   homework?: unknown;
   notebook?: unknown[];
   beacon?: string; // status beacon URL on the home LAN (#7132), baked at build time
+  review?: Record<string, { sha: string; layout: Layout; events: ReviewEvent[]; trust: unknown }>; // #8260
 };
 
 declare global {
@@ -60,6 +62,126 @@ function pickFile(): Promise<{ title: string; musicxml: string } | null> {
   });
 }
 
+// ---- Scan review offline (#8260) ----
+// The tablet is a third mirror, like Pinocchio: what he does in Review goes to an outbox here
+// (localStorage), in the same lines Pinocchio's outbox.jsonl holds, and scripts/tablet_review_pull.py
+// carries them to Pinocchio's outbox once he's home; the desk takes them in from there. The
+// vision re-check, Accept and proposal pictures need Solace, so they say so.
+
+type BakedReview = { sha: string; layout: Layout; events: ReviewEvent[]; trust: unknown };
+type OutboxLine = ReviewEvent & { slug: string; sent?: boolean };
+
+const OUTBOX = 'reviewOutbox';
+const REVIEW_KINDS = new Set(['mark', 'confirm_system', 'review_done', 'reject', 'withdraw']);
+const NEEDS_HOME = "Needs home: Solace does this once you're back and the tablet's review is sent home.";
+const WAITING = "Checked at home: Solace looks at it once the tablet's review is sent home.";
+
+const outbox = (): OutboxLine[] => {
+  const lines = load(OUTBOX);
+  return Array.isArray(lines) ? (lines as OutboxLine[]) : [];
+};
+
+/** One piece's crops at a time (crops/<slug>.js, loaded on demand), so the Fire never holds them all. */
+let cropSlug = '';
+let cropLoad: Promise<Record<string, string>> | null = null;
+function cropsFor(slug: string): Promise<Record<string, string>> {
+  if (cropSlug === slug && cropLoad) return cropLoad;
+  const store = ((window as unknown as { __TUTOR_CROPS__?: Record<string, Record<string, string>> }).__TUTOR_CROPS__ ??= {});
+  delete store[cropSlug];
+  cropSlug = slug;
+  cropLoad = new Promise((resolve, reject) => {
+    const tag = document.createElement('script');
+    tag.src = `crops/${slug}.js`;
+    tag.onload = () => {
+      tag.remove();
+      const crops = store[slug];
+      delete store[slug]; // the promise holds them now; the next piece drops it
+      if (crops) resolve(crops);
+      else reject(new Error(`no scan pictures for ${slug}`));
+    };
+    tag.onerror = () => {
+      tag.remove();
+      reject(new Error(`the scan pictures for ${slug} are not on the tablet`));
+    };
+    document.head.appendChild(tag);
+  });
+  cropLoad.catch(() => {
+    if (cropSlug === slug) cropLoad = null; // try again next time
+  });
+  return cropLoad;
+}
+
+export function reviewBridge(baked: Baked) {
+  const review = baked.review ?? {};
+  const pieces = (baked.pieces ?? []) as { file: string; title: string; musicxml: string }[];
+
+  const pieceOf = (slug: string) => {
+    const r = review[slug];
+    const score = pieces.find((p) => p.file === `${slug}.musicxml`);
+    if (!r || !score) throw new Error(`${slug} has no scan on the tablet`);
+    // Baked events plus his own here; an id seen twice (sent home and baked back) counts once.
+    const seen = new Set<string>();
+    const events = [...r.events, ...outbox().filter((e) => e.slug === slug).map(({ slug: _s, sent: _t, ...e }) => e as ReviewEvent)]
+      .filter((e) => !seen.has(e.id) && seen.add(e.id));
+    const state = foldReview(events, r.layout, r.sha);
+    const checks: Record<string, MarkCheck> = {};
+    for (const mark of state.marks) if (mark.status === 'open') checks[mark.id] = { state: 'waiting', reason: WAITING };
+    return { slug, title: score.title, musicxml: score.musicxml, sha: r.sha, layout: r.layout, events, state, checks };
+  };
+
+  return {
+    reviewInfo: () => Promise.resolve(Object.keys(review).length ? { library: 'tablet' } : null),
+    reviewList: async () =>
+      Object.keys(review).flatMap((slug) => {
+        try {
+          const p = pieceOf(slug);
+          return [{
+            slug,
+            file: `${slug}.musicxml`,
+            title: p.title,
+            trust: review[slug].trust ?? null,
+            match: p.layout.match ?? null,
+            systems: p.layout.systems.length,
+            confirmed: Object.keys(p.state.confirmed).length,
+            openMarks: p.state.marks.filter((m) => m.status === 'open').length,
+            verified: p.state.verified,
+          }];
+        } catch {
+          return [];
+        }
+      }),
+    reviewPiece: async (slug: string) => pieceOf(slug),
+    reviewCrop: async (slug: string, rel: string) => {
+      const url = (await cropsFor(slug))[rel];
+      if (!url) throw new Error(`no scan picture ${rel}`);
+      return url;
+    },
+    reviewAppend: async (slug: string, input: Record<string, unknown>) => {
+      if (typeof input.kind !== 'string' || !REVIEW_KINDS.has(input.kind)) throw new Error(`not an event he can add: ${String(input.kind)}`);
+      const piece = pieceOf(slug);
+      const event = { ...input, id: crypto.randomUUID(), origin: 'pinocchio', ts: Date.now() } as ReviewEvent & { sha?: string; system?: number };
+      // The desk's own rules (src/main/review.ts append), so nothing here is refused at home.
+      if (event.kind === 'confirm_system') {
+        if (!piece.layout.systems.some((s) => s.index === event.system && s.measures)) {
+          throw new Error(`line ${event.system} can't be confirmed: the scan and the score don't line up there`);
+        }
+        event.sha = piece.sha;
+      }
+      if (event.kind === 'review_done') {
+        if (piece.layout.score_sha256 !== piece.sha) throw new Error("the scan isn't lined up with this score yet");
+        event.sha = piece.sha;
+      }
+      const lines = outbox();
+      lines.push({ ...event, slug });
+      localStorage.setItem(KEY + OUTBOX, JSON.stringify(lines)); // throws if full: he sees it, nothing is lost silently
+      return pieceOf(slug);
+    },
+    reviewAccept: () => Promise.reject(new Error(NEEDS_HOME)),
+    reviewRecheck: () => Promise.reject(new Error(NEEDS_HOME)),
+    reviewProposal: () => Promise.reject(new Error(NEEDS_HOME)),
+  };
+}
+
 function install(): void {
   if (window.tutorBridge) return; // the desk app's preload is here: leave it alone
   const baked = window.__TUTOR_WEB__ ?? {};
@@ -91,7 +213,10 @@ function install(): void {
     controlUsageLoad: () => Promise.resolve(load('controlUsage')),
     controlUsageSave: (record) => save('controlUsage', record),
     onCommand: () => quiet,
+    ...reviewBridge(baked),
   };
+  // Ask Chrome to keep this page's storage (his practice records, the review outbox) under storage pressure.
+  void navigator.storage?.persist?.().catch(() => undefined);
   console.info(`[web] tablet copy, ${baked.pieces?.length ?? 0} pieces baked ${baked.builtAt ?? '(no pieces.js)'}`);
 }
 

@@ -8,6 +8,7 @@
 // reads. Copy both to the tablet with scripts/deploy_tablet.sh.
 //
 // MIDITUTOR_PIECES_DIR picks the pieces folder (default ~/MidiTutor Pieces).
+import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -27,6 +28,59 @@ async function readJson(file: string): Promise<unknown> {
   }
 }
 
+const readJsonl = async (file: string): Promise<Record<string, unknown>[]> =>
+  (await fs.readFile(file, 'utf8').catch(() => ''))
+    .split('\n')
+    .flatMap((line) => {
+      try {
+        const e = line.trim() ? JSON.parse(line) : null;
+        return e && typeof e === 'object' ? [e] : [];
+      } catch {
+        return [];
+      }
+    });
+
+/**
+ * Scan review on the tablet (#8260): each scanned piece's layout, the score's sha (of the file's
+ * bytes, as the desk hashes it), the events logged so far (Pinocchio's outbox too) and trust. The
+ * scan crops go in crops/<slug>.js, one per piece, as data: URLs: a file: page can't read pixels
+ * of a file: image (the overlay's first-ink fit needs them), and loading one piece at a time
+ * keeps 40+ MB of scans out of the Fire's memory.
+ */
+async function bakeReview(files: Set<string>) {
+  const dir = path.join(piecesDir, 'review');
+  const names = await fs.readdir(dir).catch(() => [] as string[]);
+  const outbox = await readJsonl(path.join(dir, 'outbox.jsonl'));
+  const trust = ((await readJson(path.join(piecesDir, 'trust.json'))) ?? {}) as Record<string, unknown>;
+  const cropsDir = path.join(outDir, 'crops');
+  await fs.mkdir(cropsDir, { recursive: true });
+  const pieces: Record<string, unknown> = {};
+  let cropBytes = 0;
+  for (const name of names.sort()) {
+    const slug = /^([a-z0-9][a-z0-9-]*)\.layout\.json$/.exec(name)?.[1];
+    if (!slug || !files.has(`${slug}.musicxml`)) continue;
+    const layout = (await readJson(path.join(dir, name))) as { systems?: { crop?: string }[] } | null;
+    if (!layout?.systems?.length) continue;
+    const crops: Record<string, string> = {};
+    for (const s of layout.systems) {
+      if (!s.crop || !/^review-pages\/[a-z0-9-]+\/[^/]+\.jpg$/.test(s.crop)) continue;
+      const bytes = await fs.readFile(path.join(piecesDir, s.crop)).catch(() => null);
+      if (bytes) crops[s.crop] = `data:image/jpeg;base64,${bytes.toString('base64')}`;
+    }
+    const js = `(window.__TUTOR_CROPS__ = window.__TUTOR_CROPS__ || {})[${JSON.stringify(slug)}] = ${JSON.stringify(crops)};\n`;
+    await fs.writeFile(path.join(cropsDir, `${slug}.js`), js, 'utf8');
+    cropBytes += js.length;
+    const sha = createHash('sha256').update(await fs.readFile(path.join(piecesDir, `${slug}.musicxml`))).digest('hex');
+    const events = [
+      ...(await readJsonl(path.join(dir, `${slug}.events.jsonl`))),
+      ...outbox.filter((e) => e.slug === slug).map(({ slug: _s, ...e }) => e),
+    ];
+    pieces[slug] = { sha, layout, events, trust: trust[`${slug}.musicxml`] ?? null };
+  }
+  console.log(`review: ${Object.keys(pieces).length} scanned pieces, crops ${(cropBytes / 1e6).toFixed(1)} MB`);
+  return pieces;
+}
+
 async function bakePieces(): Promise<{ count: number; bytes: number }> {
   const pieces = await listPiecesIn(piecesDir);
   const homework = await readJson(path.join(piecesDir, 'homework.json'));
@@ -41,7 +95,8 @@ async function bakePieces(): Promise<{ count: number; bytes: number }> {
   const beacon = process.env.MIDITUTOR_BEACON_URL
     || (await fs.readFile(path.join(os.homedir(), '.config', 'miditutor', 'beacon'), 'utf8').catch(() => '')).trim()
     || undefined;
-  const data = { builtAt: new Date().toISOString(), pieces, homework, notebook, beacon };
+  const review = await bakeReview(new Set(pieces.map((p) => p.file)));
+  const data = { builtAt: new Date().toISOString(), pieces, homework, notebook, beacon, review };
   const js = `window.__TUTOR_WEB__ = ${JSON.stringify(data)};\n`;
   await fs.writeFile(path.join(outDir, 'pieces.js'), js, 'utf8');
   return { count: pieces.length, bytes: js.length };
