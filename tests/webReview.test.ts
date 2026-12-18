@@ -51,6 +51,23 @@ describe('tablet review bridge', () => {
     expect(again.checks[line.id].state).toBe('waiting');
   });
 
+  it('lists a piece baked with no scan, marked "no scan", opens it with no layout, and takes no flags (#8266)', async () => {
+    const b = reviewBridge({
+      pieces: [
+        { file: 'tune.musicxml', title: 'Tune', musicxml: '<score-partwise/>' },
+        { file: 'saint-louis-blues.musicxml', title: 'The Saint Louis Blues', musicxml: '<score-partwise/>' },
+      ],
+      review: baked().review,
+    });
+    const list = await b.reviewList();
+    expect(list.map((p) => p.slug)).toEqual(['tune', 'saint-louis-blues']);
+    expect(list[0]).toMatchObject({ scan: true, systems: 1 });
+    expect(list[1]).toMatchObject({ title: 'The Saint Louis Blues', scan: false, match: null, systems: 0, trust: null });
+    expect((await b.reviewPiece('saint-louis-blues')).layout).toBeNull();
+    await expect(b.reviewAppend('saint-louis-blues', { kind: 'mark', system: 0, measure: 1, staff: null, note: '' })).rejects.toThrow(/no scan/);
+    expect(outbox()).toHaveLength(0);
+  });
+
   it('counts an event once when it was sent home and baked back', async () => {
     await reviewBridge(baked()).reviewAppend('tune', { kind: 'mark', system: 0, measure: 1, staff: null, note: '' });
     const [line] = outbox();

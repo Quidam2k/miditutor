@@ -33,6 +33,8 @@ interface Summary {
   title: string;
   trust: { status?: string; note?: string; source?: string } | null;
   match: 'exact' | 'partial' | 'none' | null;
+  /** false: no scan pages to compare with (#8266) */
+  scan?: boolean;
   systems: number;
   confirmed: number;
   openMarks: number;
@@ -1007,7 +1009,11 @@ function PieceReview({ slug, onBack }: { slug: string; onBack: () => void }) {
         </p>
       )}
       {error && <p className="mb-3 text-sm text-red-400" data-testid="review-error">{error}</p>}
-      {!hasLines && <p className="mb-3 text-gray-300">This scan could not be lined up with the score.</p>}
+      {!hasLines && (
+        <p className="mb-3 text-gray-300" data-testid="review-no-lines">
+          {layout ? 'This scan could not be lined up with the score.' : 'There is no scan of this piece to compare it with.'}
+        </p>
+      )}
 
       {hasLines && sys && (
         <>
@@ -1573,7 +1579,7 @@ function ReviewList({ sort, onSort, onOpen }: { sort: SortMode; onSort: (s: Sort
               )}
               {s.openMarks > 0 && ` · ${s.openMarks} flagged bar${s.openMarks === 1 ? '' : 's'}`}
               {s.match === 'partial' && " · some lines don't line up"}
-              {(s.match === 'none' || s.match === null) && ' · scan not lined up'}
+              {s.scan === false ? ' · no scan to compare' : (s.match === 'none' || s.match === null) && ' · scan not lined up'}
             </div>
           </button>
         ))}

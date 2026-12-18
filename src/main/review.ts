@@ -113,6 +113,8 @@ export interface ReviewPieceSummary {
   title: string;
   trust: { status?: string; note?: string; source?: string } | null;
   match: Layout['match'] | null;
+  /** False for a piece with no scan to compare (typed from photos, or imported from MIDI). */
+  scan: boolean;
   systems: number;
   confirmed: number;
   openMarks: number;
@@ -185,18 +187,15 @@ export class Review {
     return run;
   }
 
-  /** Every score in the library that has scan pages (on Pinocchio: a synced layout). */
+  /** Every score in the library; one with no scan pages (typed from photos, MIDI) is listed too, marked `scan: false` (#8266). */
   async list(): Promise<ReviewPieceSummary[]> {
     const lib = this.cfg.library;
-    const pages = new Set(this.mirror
-      ? (await fs.readdir(this.reviewDir())).filter((n) => n.endsWith('.layout.json')).map((n) => n.slice(0, -'.layout.json'.length))
-      : await fs.readdir(path.join(lib, 'pages')).catch(() => [] as string[]));
     if (this.mirror) await this.serial(() => this.pruneOutbox());
     const trust = await this.readTrust();
     const out: ReviewPieceSummary[] = [];
     for (const name of (await fs.readdir(lib)).sort()) {
       const m = /^([a-z0-9][a-z0-9-]*)\.musicxml$/.exec(name);
-      if (!m || !pages.has(m[1])) continue;
+      if (!m) continue;
       const slug = m[1];
       try {
         const piece = await this.piece(slug);
@@ -206,6 +205,7 @@ export class Review {
           title: piece.title,
           trust: (trust[name] as ReviewPieceSummary['trust']) ?? null,
           match: piece.layout?.match ?? null,
+          scan: piece.layout !== null,
           systems: piece.layout?.systems.length ?? 0,
           confirmed: Object.keys(piece.state.confirmed).length,
           openMarks: piece.state.marks.filter((mk) => mk.status === 'open').length,
@@ -248,6 +248,8 @@ export class Review {
   async ensureLayout(slug: string): Promise<ReviewPiece> {
     let piece = await this.piece(slug);
     if (this.mirror) return piece;
+    // No scan pages (typed from photos, MIDI): nothing to lay out, and the piece still opens.
+    if (!piece.layout && !existsSync(path.join(this.cfg.library, 'pages', slug))) return piece;
     // A layout from before #9764 lacks the suspect bars: the script adds them without redoing the pages.
     if (!(piece.layout?.version === 1 && piece.layout.score_sha256 === piece.sha &&
           piece.layout.systems.every((s) => s.suspects) && await this.cropsExist(piece.layout))) {

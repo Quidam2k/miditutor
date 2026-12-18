@@ -50,6 +50,18 @@ describe('Review', () => {
     expect(piece.trust).toMatchObject({ status: 'issues' });
   });
 
+  it('lists a piece with no scan pages too, marked "no scan", and opens it without running the layout script (#8266)', async () => {
+    await writeFile(path.join(lib, 'typed-by-hand.musicxml'), SCORE.replace('Tiny', 'Typed By Hand'));
+    const list = await review.list();
+    expect(list.map((p) => p.slug)).toEqual(['tiny', 'typed-by-hand']);
+    expect(list[0]).toMatchObject({ scan: true });
+    expect(list[1]).toMatchObject({ title: 'Typed By Hand', scan: false, match: null, systems: 0, verified: false });
+    // python is 'unused': a layout run would throw
+    const piece = await review.ensureLayout('typed-by-hand');
+    expect(piece.layout).toBeNull();
+    expect(piece.title).toBe('Typed By Hand');
+  });
+
   it('confirming every line writes "Verified by you" and a new mark restores the audit badge', async () => {
     await review.append('tiny', { kind: 'confirm_system', system: 1 });
     expect((await trust())['tiny.musicxml'].status).toBe('issues');

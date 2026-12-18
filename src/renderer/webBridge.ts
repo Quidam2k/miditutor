@@ -157,7 +157,12 @@ export function reviewBridge(baked: Baked) {
   const pieceOf = (slug: string) => {
     const r = review[slug];
     const score = pieces.find((p) => p.file === `${slug}.musicxml`);
-    if (!r || !score) throw new Error(`${slug} has no scan on the tablet`);
+    if (!score) throw new Error(`${slug} is not on the tablet`);
+    // Typed from photos or imported from MIDI: nothing baked to compare it with, but it is still listed (#8266).
+    if (!r) {
+      const state = foldReview([], null, '');
+      return { slug, title: score.title, musicxml: score.musicxml, sha: '', layout: null, events: [] as ReviewEvent[], state, checks: {} as Record<string, MarkCheck> };
+    }
     // Baked events plus his own here; an id seen twice (sent home and baked back) counts once.
     const seen = new Set<string>();
     const events = [...r.events, ...outbox().filter((e) => e.slug === slug).map(({ slug: _s, sent: _t, ...e }) => e as ReviewEvent)]
@@ -172,16 +177,17 @@ export function reviewBridge(baked: Baked) {
   return {
     reviewInfo: () => ready.then(() => (Object.keys(review).length ? { library: 'tablet' } : null)),
     reviewList: async () => ready.then(() =>
-      Object.keys(review).flatMap((slug) => {
+      [...new Set([...Object.keys(review), ...pieces.map((p) => p.file.replace(/\.musicxml$/, '')).filter((s) => /^[a-z0-9][a-z0-9-]*$/.test(s))])].flatMap((slug) => {
         try {
           const p = pieceOf(slug);
           return [{
             slug,
             file: `${slug}.musicxml`,
             title: p.title,
-            trust: review[slug].trust ?? null,
-            match: p.layout.match ?? null,
-            systems: p.layout.systems.length,
+            trust: review[slug]?.trust ?? null,
+            match: p.layout?.match ?? null,
+            scan: p.layout !== null,
+            systems: p.layout?.systems.length ?? 0,
             confirmed: Object.keys(p.state.confirmed).length,
             openMarks: p.state.marks.filter((m) => m.status === 'open').length,
             verified: p.state.verified,
@@ -199,6 +205,7 @@ export function reviewBridge(baked: Baked) {
     reviewAppend: async (slug: string, input: Record<string, unknown>) => {
       if (typeof input.kind !== 'string' || !REVIEW_KINDS.has(input.kind)) throw new Error(`not an event he can add: ${String(input.kind)}`);
       const piece = pieceOf(slug);
+      if (!piece.layout) throw new Error('there is no scan of this piece to review');
       const event = { ...input, id: crypto.randomUUID(), origin: 'pinocchio', ts: Date.now() } as ReviewEvent & { sha?: string; system?: number };
       // The desk's own rules (src/main/review.ts append), so nothing here is refused at home.
       if (event.kind === 'confirm_system') {
