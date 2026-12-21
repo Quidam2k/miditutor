@@ -68,7 +68,9 @@ def main() -> int:
         check(vis(page.get_by_label("Follow my playing")), "used Follow stays")
         check(vis(page.get_by_label("Keyboard", exact=True)), "Keyboard (used in session 7) stays")
         check(vis(page.get_by_test_id("hand-zones")), "a corral control used lately (Hand zones) is on the main row")
-        for test_id, what in (("layout-strip", "Layout"), ("loop-bars", "Loop bars"), ("watch", "Play it for me (last used 7 sessions ago)"),
+        # The layout toggle never folds into More (#6585, e820495).
+        check(vis(page.get_by_test_id("layout-strip")), "Layout never folds into More")
+        for test_id, what in (("loop-bars", "Loop bars"), ("watch", "Play it for me (last used 7 sessions ago)"),
                               ("keep-going", "Keep going"), ("simple-mark", "Simple"), ("read-ahead", "Read ahead")):
             check(not vis(page.get_by_test_id(test_id)), f"unused {what} is not on the main row")
         check(not vis(page.get_by_role("button", name="◀ Prev")), "unused Prev is not on the main row")
@@ -143,7 +145,7 @@ def main() -> int:
         page.keyboard.press("Escape")
         page.wait_for_timeout(800)
         saved = json.loads(usage_file.read_text(encoding="utf-8"))
-        check(saved["controls"].get("layout", {}).get("uses") == 1, "Show everything is recorded as a use", saved["controls"].get("layout"))
+        check(saved["controls"].get("simple", {}).get("uses") == 1, "Show everything is recorded as a use", saved["controls"].get("simple"))
         page.screenshot(path=str(OUT / "corral-everything-1920.png"))
     print("FAILS:", FAILS)
     return 1 if FAILS else 0
