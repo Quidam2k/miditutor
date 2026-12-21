@@ -167,7 +167,7 @@ export function alignBar(
     return scanStaves.some((_, k) => k !== own && n.y > window(k).top && n.y < window(k).bottom);
   });
   return wrong
-    ? { measure, ok: true, fits, check: 'notes cross between the staves, so the overlay may put some in the wrong place' }
+    ? { measure, ok: true, fits, check: 'the blue notes near the gap between the two staves may be drawn in the wrong place' }
     : { measure, ok: true, fits };
 }
 

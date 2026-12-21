@@ -32,7 +32,7 @@ describe('alignBar', () => {
   it('#8341: notes that cross between the staves are flagged, not silently misplaced', () => {
     const fit = alignBar(sys(), 0.5, 255, 1, digital({ ...close, notes: [{ staff: 1, y: 120 }, { staff: 2, y: 110 }] }));
     if (!fit.ok) throw new Error(fit.reason);
-    expect(fit.check).toMatch(/cross between the staves/);
+    expect(fit.check).toMatch(/gap between the two staves/);
   });
   it('#8341: notes on their own staves pass the check', () => {
     const fit = alignBar(sys(), 0.5, 255, 1, digital({ notes: [{ staff: 1, y: 50 }, { staff: 2, y: 190 }] }));

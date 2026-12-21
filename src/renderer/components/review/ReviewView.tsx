@@ -1059,8 +1059,12 @@ function PieceReview({ slug, onBack }: { slug: string; onBack: () => void }) {
                     data-testid={`review-line-${s.index}`}
                     onMouseDown={(e) => e.preventDefault()}
                     onClick={() => go(i)}
-                    title={suspects ? `${suspects} suspect bar${suspects > 1 ? 's' : ''}` : undefined}
-                    className={`relative h-6 min-w-6 rounded px-1 text-xs ${tone} ${i === lineIdx ? 'ring-2 ring-white' : ''}`}
+                    aria-current={i === lineIdx ? 'true' : undefined}
+                    title={`Line ${s.index}${i === lineIdx ? ' (you are here)' : ''}${open ? ': you marked a bar here' : ''}${
+                      suspects ? `; the automatic checker thinks ${suspects} bar${suspects > 1 ? 's' : ''} here may be misread` : ''}.`}
+                    className={`relative h-6 min-w-6 rounded px-1 text-xs ${tone} ${
+                      // #8341 (18787 c): the line he is on stands out, not just a thin ring.
+                      i === lineIdx ? 'z-10 scale-125 font-bold ring-2 ring-sky-400 ring-offset-2 ring-offset-gray-950' : ''}`}
                   >
                     {s.index}
                     {suspects > 0 && (
@@ -1072,6 +1076,13 @@ function PieceReview({ slug, onBack }: { slug: string; onBack: () => void }) {
             </div>
           </div>
 
+          {/* #8341 (18787 b): say what the colours mean, on screen (a touch screen never shows hover text). */}
+          <p className="mb-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-gray-400" data-testid="review-line-legend">
+            <span><span className="mr-1 inline-block h-2 w-2 rounded-full bg-amber-400" />yellow dot: the automatic checker thinks a bar on that line may be misread</span>
+            <span><span className="mr-1 inline-block h-2.5 w-2.5 rounded-sm bg-red-700" />red: you marked a bar there</span>
+            <span><span className="mr-1 inline-block h-2.5 w-2.5 rounded-sm bg-green-700" />green: you've looked at it</span>
+            <span><span className="mr-1 inline-block h-2.5 w-2.5 rounded-sm ring-2 ring-sky-400" />blue ring: the line you're on</span>
+          </p>
           <div className={`mb-2 flex flex-wrap items-center gap-2${TOUCH}`} data-testid="review-overlay-bar">
             <button
               data-testid="review-overlay-toggle"
@@ -1154,13 +1165,19 @@ function PieceReview({ slug, onBack }: { slug: string; onBack: () => void }) {
                 onChange={(e) => setWipe(Number(e.target.value) / 100)}
                 className="w-full accent-blue-600"
               />
+              {/* #8341 (18787 a): engraving differences are not note errors. */}
+              <p className="text-xs text-gray-400" data-testid="review-overlay-note">
+                Blue is the score laid over the scan. Its stems and beams may point or join differently from the
+                print; that is only how it is drawn. A note head on a different line or space, or a missing or extra
+                note, is a real difference.
+              </p>
               {doubtful.length > 0 && (
                 <p className="text-sm text-amber-300" data-testid="review-overlay-doubt">
                   {doubtful.map((f) => {
                     const at = layout && sys ? pageLineBar(layout, sys.index, f.measure) : null;
                     return `In ${at ? at.label.replace(/^Page/, 'page') : `bar ${f.measure}`}, ${f.check}.`;
                   }).join(' ')}{' '}
-                  Check those notes against the score below.
+                  Check {doubtful.length > 1 ? 'those bars' : 'that bar'} against the scan by eye.
                 </p>
               )}
               {unaligned.length > 0 && (
