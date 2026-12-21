@@ -606,6 +606,7 @@ def added_tie_flags(score_path):
     """#8342: bars where the tie page read ADDED a tie (review/<slug>.ties-added.json), so a
     misread curve shows in Review instead of silently letting him skip a strike."""
     try:
+        score_path = Path(score_path)
         added = json.loads((score_path.parent / "review" / f"{score_path.stem}.ties-added.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return []
