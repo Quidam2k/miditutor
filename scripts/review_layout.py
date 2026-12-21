@@ -602,11 +602,30 @@ def _build(library, slug, score, score_path, pages, reread):
     return data, jobs
 
 
+def added_tie_flags(score_path):
+    """#8342: bars where the tie page read ADDED a tie (review/<slug>.ties-added.json), so a
+    misread curve shows in Review instead of silently letting him skip a strike."""
+    try:
+        added = json.loads((score_path.parent / "review" / f"{score_path.stem}.ties-added.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    many = " (many ties added to this piece: worth a look)" if added.get("flagged") else ""
+    flags = [{"measure": t["measure"], "staff": t.get("staff"), "check": "tie_added",
+              "detail": f"tie added from the page: {t.get('pitch')} is held, not struck again{many}"}
+             for t in added.get("added", []) if isinstance(t, dict) and isinstance(t.get("measure"), int)]
+    # A printed tie the strict check refused (the bar's rhythm is misread): the tutor may ask for a re-strike.
+    flags += [{"measure": t["measure"], "staff": t.get("staff"), "check": "tie_unplaced",
+               "detail": f"the page ties {t.get('pitch')} here, but this bar's rhythm is misread, so the tutor may ask you to strike it again"}
+              for t in added.get("unplaced", []) if isinstance(t, dict) and isinstance(t.get("measure"), int)]
+    return flags
+
+
 def add_suspects(data, score_path):
     """Each mapped system's lint-flagged bars of the score as it is now: [{measure, staff, check, detail}]."""
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import omr_audit
     flags = [f for f in omr_audit.lint_piece(score_path)["flags"] if not f.get("raw_only")]
+    flags += added_tie_flags(score_path)
     for system in data["systems"]:
         span = system["measures"]
         system["suspects"] = [{k: f[k] for k in ("measure", "staff", "check", "detail")}
