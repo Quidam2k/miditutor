@@ -30,6 +30,12 @@ describe('onFront (#6062)', () => {
   it('never hides the miss sound', () => {
     expect(onFront(at(100), 'missSound', true, false)).toBe(true);
   });
+  it('#8336: never hides the Keyboard checkbox or the hand picker, even long unused or in the corral', () => {
+    for (const id of ['keyboard', 'hand']) {
+      expect(onFront(at(100), id, true, false)).toBe(true);
+      expect(onFront(at(100), id, false, false)).toBe(true);
+    }
+  });
   it('keeps order and counts hidden ON controls', () => {
     const order = ['a', 'b', 'c', 'd'];
     const isOn = (id: string) => id === 'c' || id === 'd';

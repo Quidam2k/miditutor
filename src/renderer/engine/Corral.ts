@@ -15,7 +15,9 @@ export const ON_STAYS_VISIBLE = false;
 export const SESSION_QUIET_MS = 10 * 60 * 1000;
 /** Never folded away: they silence or test something he must be able to see (our rule, not his words). */
 // layout: Strip | Two pages | Scroll must stay findable (#6585).
-export const NEVER_HIDE: ReadonlySet<string> = new Set(['missSound', 'layout']);
+// keyboard + hand: Todd, msg 80198 (#8336): the Keyboard checkbox must never hide, and the
+// Both/Right/Left buttons (one-hand practice) folded away made him think the mode was missing.
+export const NEVER_HIDE: ReadonlySet<string> = new Set(['missSound', 'layout', 'keyboard', 'hand']);
 
 export interface Usage {
   uses: number;
