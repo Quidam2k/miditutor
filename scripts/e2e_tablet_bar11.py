@@ -19,7 +19,9 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-HARNESS = [sys.executable, str(ROOT / "scripts" / "perf_tablet_web.py"), "--hold", "92@4"]
+# #8334: no "--hold 92@4" any more. Todd took the hold marks off bars 2 and 4 of Sorcerer's on the
+# Mac (12/17), so bar 4's second Ab6 is struck again and a held key would leave the run stuck there.
+HARNESS = [sys.executable, str(ROOT / "scripts" / "perf_tablet_web.py")]
 
 
 def main() -> int:
