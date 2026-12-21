@@ -120,9 +120,34 @@ function fitViewport(): void {
   fit();
 }
 
+// #8301: the Piano Tutor icon now brings the open tab forward instead of opening a new one, so a
+// deploy (new index.html + pieces.js) would go unseen. stamp.js names the build on disk; when the tab
+// comes back into view and that is not the build this page loaded, reload.
+type StampWindow = Window & { __TUTOR_WEB__?: { builtAt?: string }; __TUTOR_STAMP__?: string };
+function reloadWhenRedeployed(): void {
+  const w = window as StampWindow;
+  const loaded = w.__TUTOR_WEB__?.builtAt;
+  if (!loaded) return;
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState !== 'visible') return;
+    const s = document.createElement('script');
+    s.src = `stamp.js?${Date.now()}`; // a fresh read of the file, not a cached one
+    s.onload = () => {
+      s.remove();
+      if (w.__TUTOR_STAMP__ && w.__TUTOR_STAMP__ !== loaded) {
+        console.info(`[web] newer tutor on disk (${w.__TUTOR_STAMP__}), reloading`);
+        location.reload();
+      }
+    };
+    s.onerror = () => s.remove(); // an older deploy has no stamp.js: keep going
+    document.head.appendChild(s);
+  });
+}
+
 function install(): void {
   fitViewport();
   oneCopy();
+  reloadWhenRedeployed();
   void keepAwake();
   document.addEventListener('visibilitychange', () => void keepAwake());
   // 'click', not 'pointerdown': Chrome only counts a finger tap as a user gesture on release.

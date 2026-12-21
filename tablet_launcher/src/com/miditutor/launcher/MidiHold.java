@@ -14,6 +14,7 @@ import android.bluetooth.le.ScanSettings;
 import android.content.ActivityNotFoundException;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.media.midi.MidiDevice;
 import android.media.midi.MidiDeviceInfo;
 import android.media.midi.MidiManager;
@@ -48,6 +49,7 @@ public class MidiHold extends Service {
     private static final long IDLE_LIMIT_MS = 30L * 60 * 1000;
     // #8256: after the piano goes away, how long we keep looking for it to come back.
     private static final long WATCH_LIMIT_MS = 30L * 60 * 1000;
+    private static final long REOPEN_TAP_MS = 10000; // #8301: two taps this close together open the page afresh
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private MidiManager midiManager;
@@ -61,6 +63,8 @@ public class MidiHold extends Service {
     private boolean scanning;      // a BLE scan is running
     private boolean busy;          // scanning or waiting for openBluetoothDevice
     private boolean pendingOpen;   // openTutor() still owed for this start
+    private long lastTapAt;        // #8301: elapsedRealtime of the last tap on Piano Tutor
+    private boolean reopenPage;    // #8301: this tap came within REOPEN_TAP_MS of the last one
     private boolean enableTried;
     private boolean watching;      // #8256: the piano went away; scanning (no timeout) for it to come back
     private BluetoothDevice fallbackDevice;
@@ -178,6 +182,9 @@ public class MidiHold extends Service {
     public int onStartCommand(Intent intent, int flags, int startId) {
         startForeground(1, buildNotification());
         pendingOpen = true;
+        long tap = SystemClock.elapsedRealtime(); // #8301: timed at the tap, not after the piano scan
+        reopenPage = lastTapAt > 0 && tap - lastTapAt < REOPEN_TAP_MS;
+        lastTapAt = tap;
         mainHandler.removeCallbacks(stopTask); // a fresh start cancels a pending not-found stop
         if (midiManager == null) {
             setStatus("No MIDI support");
@@ -398,6 +405,25 @@ public class MidiHold extends Service {
     private void openTutor() {
         if (!pendingOpen) return; // once per start
         pendingOpen = false;
+        // #8301: every tap used to hand Chrome the page again, and Chrome made a new tab each time
+        // (a dozen of them by 12/19). Once the tutor tab exists, bring Chrome forward on it instead.
+        // Two taps within REOPEN_TAP_MS open the page afresh: the escape when the tutor tab was closed
+        // or Chrome is showing another tab. A newer deploy reloads itself in the tab (stamp.js).
+        SharedPreferences prefs = getSharedPreferences("tutor", MODE_PRIVATE);
+        if (prefs.getLong("openedAt", 0) > 0 && !reopenPage) {
+            Intent front = getPackageManager().getLaunchIntentForPackage("com.android.chrome");
+            if (front != null) {
+                front.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                try {
+                    startActivity(front);
+                    Log.i(TAG, "Tutor tab already open: brought Chrome forward");
+                    return;
+                } catch (ActivityNotFoundException e) {
+                    Log.w(TAG, "Chrome launch intent failed, opening the page", e);
+                }
+            }
+        }
+        prefs.edit().putLong("openedAt", System.currentTimeMillis()).apply();
         Intent open = new Intent(Intent.ACTION_VIEW, Uri.parse(PAGE));
         open.setClassName("com.android.chrome", "com.google.android.apps.chrome.Main");
         open.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);

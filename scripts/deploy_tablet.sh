@@ -74,17 +74,26 @@ if [ "$build" != 0 ]; then pull_mac_pieces; npm run build:web; fi
 adb -s "$TABLET" shell mkdir -p "$DEST"
 # Chrome needs storage access to open a file: page (granted once; harmless to repeat).
 adb -s "$TABLET" shell pm grant com.android.chrome android.permission.READ_EXTERNAL_STORAGE || true
-adb -s "$TABLET" push out/web/index.html out/web/pieces.js "$DEST/"
+# #8301: under temporary names, then renamed into place, so a tab loading mid-deploy never reads half a file.
+adb -s "$TABLET" push out/web/index.html "$DEST/index.html.new"
+adb -s "$TABLET" push out/web/pieces.js "$DEST/pieces.js.new"
+adb -s "$TABLET" shell "mv '$DEST/pieces.js.new' '$DEST/pieces.js' && mv '$DEST/index.html.new' '$DEST/index.html'"
 # The scan crops for Review (#8260), one file per piece; a fresh folder so a dropped piece goes.
 if [ -d out/web/crops ]; then
   adb -s "$TABLET" shell rm -rf "$DEST/crops"
   adb -s "$TABLET" push out/web/crops "$DEST/" >/dev/null
   echo "pushed $(ls out/web/crops | wc -l) scan crop files"
 fi
+# #8301: stamp.js last, once everything it names is on the tablet: an open tutor tab compares it
+# with the build it loaded each time it comes back into view, and reloads when they differ.
+[ -s out/web/stamp.js ] && adb -s "$TABLET" push out/web/stamp.js "$DEST/" >/dev/null
 echo "pushed to $TABLET:$DEST"
 
 if [ "$open" = 1 ]; then
-  adb -s "$TABLET" shell am start -a android.intent.action.VIEW \
-    -n com.android.chrome/com.google.android.apps.chrome.Main -d "$URL" >/dev/null
-  echo "opened $URL in the tablet's Chrome (an open tab: pull down to reload it)"
+  # #8301: no new tab. Our home screen, then Chrome brought forward: the tutor tab goes out of view
+  # and back, sees the new stamp.js and reloads. Only with no tab yet does it get the page (once).
+  adb -s "$TABLET" shell am start -n com.miditutor.launcher/.Home >/dev/null
+  sleep 1
+  adb -s "$TABLET" shell monkey -p com.android.chrome -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1
+  echo "brought the tablet's Chrome forward: an open tutor tab reloads itself; with none open, tap Piano Tutor"
 fi

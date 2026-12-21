@@ -99,6 +99,8 @@ async function bakePieces(): Promise<{ count: number; bytes: number }> {
   const data = { builtAt: new Date().toISOString(), pieces, homework, notebook, beacon, review };
   const js = `window.__TUTOR_WEB__ = ${JSON.stringify(data)};\n`;
   await fs.writeFile(path.join(outDir, 'pieces.js'), js, 'utf8');
+  // #8301: names this build; an open tutor tab reads it on coming back into view and reloads when it differs.
+  await fs.writeFile(path.join(outDir, 'stamp.js'), `window.__TUTOR_STAMP__ = ${JSON.stringify(data.builtAt)};\n`, 'utf8');
   return { count: pieces.length, bytes: js.length };
 }
 
