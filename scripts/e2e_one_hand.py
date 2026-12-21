@@ -64,6 +64,18 @@ def play_steps(page, n, collect=None):
     return advanced
 
 
+def struck_onsets(path, staff, last):
+    """Per measure (1-based position), the onsets on `staff` that strike at least one new note."""
+    from omr_audit import Score
+    out = {}
+    for i, m in enumerate(Score(path).measures[:last], start=1):
+        onsets = {n["onset"] for n in m["notes"]
+                  if n["staff"] == staff and n["pitch"] is not None and not n["tied_into"]}
+        if onsets:
+            out[i] = len(onsets)
+    return out
+
+
 def fresh(browser, url, piece):
     """A clean profile per block: the app restores the last piece, place and hand on reload."""
     page = browser.new_context(viewport={"width": 1280, "height": 900}).new_page()
@@ -171,6 +183,23 @@ def main():
               f"measure={at.get('measure')} remaining={at.get('remaining')}")
         adv = play_steps(page, 4)
         check(adv >= 3, "rest: Right advances from there", f"adv={adv}")
+
+        # 7. #8342: a tied note is never asked for again with one hand on. Kum Ba Yah's right hand
+        # ties into bars 3, 5, 7...; in bars 1-16 the cursor must stop exactly once per right-hand
+        # onset that strikes something new (from the score file), never on a pure tie continuation.
+        expect = struck_onsets(ROOT / "out/web-pieces/kum-ba-yah.musicxml", staff=1, last=16)
+        page = fresh(browser, url, "file:kum-ba-yah.musicxml")
+        set_hand(page, "right")
+        seen = {}
+        for _ in range(sum(expect.values()) + 4):
+            at = page.evaluate(LATEST) or {}
+            m = at.get("measure", 0)
+            if m > 16 or not at.get("remaining"):
+                break
+            seen[m] = seen.get(m, 0) + 1
+            play_steps(page, 1)
+        check(seen == expect, "ties: Right stops once per new strike in bars 1-16, never on a tie",
+              f"app={seen} score={expect}")
 
         browser.close()
     print("ALL PASS" if FAILS == 0 else f"{FAILS} FAILED")

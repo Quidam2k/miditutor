@@ -5750,7 +5750,7 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
           <Popover label="More" badge={hiddenOn ? `${hiddenOn} on` : undefined} testId="menu-more" btn={btn} onOpenChange={corral.hold}>
             {hidden.map(wrapped)}
             {hidden.length === 0 ? <span className="text-xs text-gray-400">Everything is on the main row.</span> : (
-              <button title="Put every hidden control back on the main row." data-stay onClick={corral.showEverything} data-testid="show-everything" className={btn}>Show everything</button>
+              <button title="Put every hidden control back on the main row and close this menu." onClick={corral.showEverything} data-testid="show-everything" className={btn}>Show everything</button>
             )}
           </Popover>
           <PracticeReport btn={btn} piece={pieceName} onLoopBar={(bar) => applyLoop({ first: bar, last: bar })} onAddSpot={addSpotAt} onBlockBar={(bar) => {

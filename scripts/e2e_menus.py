@@ -135,6 +135,8 @@ def main() -> int:
         page.wait_for_timeout(500)
         check(vis(page.get_by_test_id("layout-strip")) and vis(page.get_by_test_id("simple-mark")), "Show everything: hidden controls are on the main row")
         check(page.get_by_test_id("menu-more-badge").count() == 0, "no count when nothing is hidden")
+        # #8342: the menu closed itself, so its "Everything is on the main row" note never sits over the toolbar.
+        check(panel.count() == 0, "Show everything closes More")
         if not panel.count():
             more.click()
         check("Everything is on the main row" in panel.inner_text(), "More says everything is out")

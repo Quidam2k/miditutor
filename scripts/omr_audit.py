@@ -30,7 +30,7 @@ VERDICT_RULE = {
     "checked_agreement": 0.95,
     "pitch_checks": frozenset({
         "octave_repeat", "leap", "range", "tie_unclosed", "tie_orphan", "numeric_words",
-        "homr_unstable", "engine_octave", "engine_low", "bar_number_drift",
+        "homr_unstable", "engine_octave", "engine_low", "bar_number_drift", "hand_span",  # #8342
     }),
     "rhythm_checks": frozenset({"time_signature", "bar_length overfull", "cross_staff_tuplet", "tuplet_fit"}),  # #8302
 }
@@ -190,6 +190,12 @@ def tuplet_flags(score, flag):
                      f"voice {voice} holds {held} but fills the bar ({expected}) without its triplets")
 
 
+# #8342: a major 10th (16 semitones) is the widest chord one hand is asked to hold, and four or
+# more notes at once fit only within a 9th (14): Love Dance bar 14's G4 B4 G5 B5 is a 10th, but unplayable.
+HAND_SPAN = 16
+FULL_HAND_SPAN = 14
+
+
 def lint_score(score):
     flags, fills = [], voice_fills(score)
 
@@ -224,6 +230,16 @@ def lint_score(score):
                     onsets[record["onset"]].append(value)
             melody.extend((index, (max if staff == 1 else min)(values))
                           for _, values in sorted(onsets.items()))
+            # #8342: one hand can't hold a chord wider than a 10th (Love Dance bar 14: OMR doubled
+            # G4+B4 an octave up). A chord the file marks rolled (<arpeggiate>) is played spread.
+            rolled = {r["onset"] for r in records
+                      if any(_name(e) == "arpeggiate" for e in r["element"].iter())}
+            for onset, values in sorted(onsets.items()):
+                span = max(values) - min(values)
+                if (span > HAND_SPAN or len(set(values)) >= 4 and span > FULL_HAND_SPAN) and onset not in rolled:
+                    flag(index, staff, "hand_span",
+                         f"{note_name(min(values))}-{note_name(max(values))} at once "
+                         f"({len(set(values))} notes, {span} semitones)")
             try:
                 expected = int(measure["beats"]) * 4 / measure["beat_type"]
             except (TypeError, ValueError, ZeroDivisionError):
