@@ -32,7 +32,7 @@ VERDICT_RULE = {
         "octave_repeat", "leap", "range", "tie_unclosed", "tie_orphan", "numeric_words",
         "homr_unstable", "engine_octave", "engine_low", "bar_number_drift",
     }),
-    "rhythm_checks": frozenset({"time_signature", "bar_length overfull"}),
+    "rhythm_checks": frozenset({"time_signature", "bar_length overfull", "cross_staff_tuplet", "tuplet_fit"}),  # #8302
 }
 SEMITONES = dict(zip("CDEFGAB", (0, 2, 4, 5, 7, 9, 11)))
 
@@ -141,6 +141,55 @@ def bar_quarters(measure):
         return None
 
 
+def tuplet_flags(score, flag):
+    """homr's made-up triplets (#8302, Auld Lang Syne bar 2): a bracket that starts on one staff
+    and stops on the other, and a voice that fills its bar exactly once its triplet notes get
+    their written length back. Either one moves a hand's notes off the beat."""
+    divisions = None
+    for index, measure in enumerate(score.measures, 1):
+        expected = bar_quarters(measure)
+        opened = {}
+        voices = defaultdict(lambda: [Fraction(0), Fraction(0), False])  # held, unscaled, has triplet
+        for element in measure["element"]:
+            name = _name(element)
+            if name == "attributes" and _text(element, "divisions") is not None:
+                divisions = _fraction(_text(element, "divisions"))
+            if name != "note" or _child(element, "grace") is not None:
+                continue
+            staff = _text(element, "staff", "1")
+            for tuplet in (e for e in element.iter() if _name(e) == "tuplet"):
+                number = tuplet.get("number", "1")
+                if tuplet.get("type") == "start":
+                    opened[number] = staff
+                elif tuplet.get("type") == "stop":
+                    began = opened.pop(number, staff)
+                    if began != staff:
+                        flag(index, int(staff), "cross_staff_tuplet",
+                             f"triplet bracket starts on staff {began} and stops on staff {staff}")
+            duration = _duration(element, divisions)
+            if _child(element, "chord") is not None or duration is None:
+                continue
+            lane = voices[(staff, _text(element, "voice", "1"))]
+            lane[0] += duration
+            modification = _child(element, "time-modification")
+            if modification is None:
+                lane[1] += duration
+                continue
+            try:
+                lane[1] += duration * _fraction(_text(modification, "actual-notes")) / _fraction(
+                    _text(modification, "normal-notes"))
+                lane[2] = True
+            except (TypeError, ValueError, ZeroDivisionError):
+                lane[1] += duration
+        if not expected:
+            continue
+        tolerance = Fraction(1, 64)
+        for (staff, voice), (held, unscaled, triplet) in sorted(voices.items()):
+            if triplet and abs(held - expected) > tolerance and abs(unscaled - expected) <= tolerance:
+                flag(index, int(staff), "tuplet_fit",
+                     f"voice {voice} holds {held} but fills the bar ({expected}) without its triplets")
+
+
 def lint_score(score):
     flags, fills = [], voice_fills(score)
 
@@ -211,6 +260,7 @@ def lint_score(score):
                     flag(index, staff, "tie_unclosed",
                          note_name(value) + " start without matching stop in next 8 notes")
                 pending[value] += 1
+    tuplet_flags(score, flag)
     # The bar content the piece usually has vs its declared meter: a misread time signature. #9625
     declared = Counter(bar_quarters(m) for m in score.measures)
     usual = Counter(v for f in fills for v in f.values())
