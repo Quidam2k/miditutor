@@ -43,6 +43,11 @@ function start(): void {
     lags.push(Math.round(performance.now() - e.timestamp)); // time the key queued behind other work
     if (e.message?.command !== 9 || !e.data?.[2]) return; // note-ons only
     const sc = window.__TUTOR_WEB_SCREEN__;
+    // #8334: only a Score he is looking at can be stuck (hidden behind Practice it waits on purpose).
+    if (sc?.status !== 'ready') {
+      stuckPresses = 0;
+      return;
+    }
     const key = `${sc?.measure}|${(sc?.remaining ?? []).join(' ')}`;
     stuckPresses = key === stuckKey ? stuckPresses + 1 : 0;
     stuckKey = key;

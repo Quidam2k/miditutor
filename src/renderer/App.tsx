@@ -17,6 +17,8 @@ import { WristReminder } from './components/WristReminder';
 import { useSettingsStore } from './store/useSettingsStore';
 import { useMidiStore } from './store/useMidiStore';
 import { useTutorStore } from './store/useTutorStore';
+import { afterPaint } from './afterPaint';
+import { Spinner } from './components/Spinner';
 
 type View = 'practice' | 'monitor' | 'score' | 'review';
 
@@ -55,8 +57,15 @@ export function App() {
     window.tutorBridge?.reviewInfo?.().then((info) => setReviewOn(info !== null), () => undefined);
   }, []);
   const tabs = reviewOn ? [...TABS, REVIEW_TAB] : TABS;
+  const cancelGoRef = useRef<() => void>(() => undefined);
+  const [pending, setPending] = useState<View | null>(null);
+  const cancelGo = () => {
+    cancelGoRef.current();
+    setPending(null);
+  };
   // A persona pushing a task or piece brings the Score tab forward.
-  useTutorBridge(useCallback(() => setView('score'), []));
+  // #8334: a pushed piece wins over a tab tap still waiting to switch (cancelGo).
+  useTutorBridge(useCallback(() => { cancelGo(); setView('score'); }, []));
   useEffect(() => {
     document.title = `MidiTutor ${__APP_VERSION__}`;
     void readStartupSnapshot();
@@ -64,7 +73,10 @@ export function App() {
   // #5259: a homework line opens its piece there too.
   const pieceRequested = useTutorStore((s) => s.pieceRequest !== null);
   useEffect(() => {
-    if (pieceRequested) setView('score');
+    if (pieceRequested) {
+      cancelGo();
+      setView('score');
+    }
   }, [pieceRequested]);
 
   // Every tab click does something visible: switch, back to the top, and Practice restarts (#5058).
@@ -74,11 +86,22 @@ export function App() {
   useEffect(() => window.tutorBridge?.onCommand((cmd) => {
     if (cmd.type === 'tablet-quiet') useMidiStore.getState().setTabletQuiet(cmd.on);
   }), []);
+  // #8334: the Score stays mounted (hidden) once opened, so coming back to it is instant instead of
+  // laying the whole score out again (2 s at 6x CPU, far longer on the Fire). Hidden, it follows no notes.
+  const [scoreOpened, setScoreOpened] = useState(view === 'score');
+  if (view === 'score' && !scoreOpened) setScoreOpened(true);
+  // #8334: the tapped tab shows it heard him (pressed, spinner) before the new screen is built.
+  useEffect(() => () => cancelGoRef.current(), []);
   const go = (next: View) => {
     useMidiStore.getState().setPaused(false); // also when it is the same tab: Practice restarts
-    if (next === 'practice') setPracticeVisit((n) => n + 1);
-    setView(next);
-    mainRef.current?.scrollTo({ top: 0 });
+    cancelGoRef.current();
+    setPending(next);
+    cancelGoRef.current = afterPaint(() => {
+      if (next === 'practice') setPracticeVisit((n) => n + 1);
+      setView(next);
+      setPending(null);
+      mainRef.current?.scrollTo({ top: 0 });
+    });
   };
 
   return (
@@ -104,13 +127,17 @@ export function App() {
               <button title="Switch to this screen."
                 key={t.id}
                 onClick={() => go(t.id)}
-                className={`rounded-md px-3 py-1 text-sm font-medium transition-colors ${
-                  view === t.id
+                aria-busy={pending === t.id ? true : undefined}
+                className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1 text-sm font-medium transition-colors ${
+                  pending === t.id
+                    ? 'bg-indigo-700 text-white'
+                    : view === t.id && pending === null
                     ? 'bg-gray-800 text-white'
                     : 'text-gray-400 hover:bg-gray-800/60 hover:text-gray-200'
                 }`}
               >
                 {t.label}
+                {pending === t.id && <Spinner />}
               </button>
             ))}
           </nav>
@@ -137,7 +164,12 @@ export function App() {
         >
           {view === 'practice' && <ExerciseView key={practiceVisit} />}
           {view === 'monitor' && <MidiMonitor />}
-          {view === 'score' && <ScoreErrorBoundary key="score"><ScoreView /></ScoreErrorBoundary>}
+          {scoreOpened && (
+            // display: contents keeps the Score laid out as before; none hides it without unmounting.
+            <div style={{ display: view === 'score' ? 'contents' : 'none' }} data-testid="score-keep">
+              <ScoreErrorBoundary key="score"><ScoreView active={view === 'score'} /></ScoreErrorBoundary>
+            </div>
+          )}
           {view === 'review' && <ScoreErrorBoundary key="review"><ReviewView /></ScoreErrorBoundary>}
         </div>
 

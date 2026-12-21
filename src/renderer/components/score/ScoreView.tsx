@@ -31,6 +31,8 @@ import { PracticeSettings } from './PracticeSettings';
 import { WaveOverlay, WAVE_FLARE_MS, waveDelays, type WaveDot } from './WaveOverlay';
 import { hesitationMs, PACE_SAMPLES } from '../../engine/TrainingWheels';
 import { useMidiStore } from '../../store/useMidiStore';
+import { afterPaint } from '../../afterPaint';
+import { Spinner } from '../Spinner';
 import { ScoreFollower, ScoreStep, heldTies, soundUntil } from '../../engine/ScoreFollower';
 import { ExpressionTracker, describeMark, parseExpression, type ExpressionFinding } from '../../engine/Expression';
 import { PedalCoach } from '../../engine/PedalCoach';
@@ -351,7 +353,9 @@ function extractSteps(osmd: OpenSheetMusicDisplay, hand: 'both' | 'right' | 'lef
   let active: { note: OsmdNote; end: number }[] = [];
   const selectedStaff = hand === 'both' || osmd.Sheet.Staves.length < 2 ? null : hand === 'right' ? 0 : 1;
   const cursor = osmd.cursor;
-  cursor.reset();
+  // #8334: walk the iterator only. cursor.next() also redraws the cursor image each step (about
+  // 0.6 s of a 3.8 s piece switch at 6x CPU); the reset after the loop draws it once.
+  cursor.resetIterator();
   for (let guard = 0; guard < 20000 && !cursor.iterator.EndReached; guard++) {
     const all = cursor.NotesUnderCursor() as unknown as OsmdNote[];
     const measure = cursor.iterator.CurrentMeasureIndex + 1;
@@ -393,7 +397,7 @@ function extractSteps(osmd: OpenSheetMusicDisplay, hand: 'both' | 'right' | 'lef
         soundEnd = Math.max(soundEnd, beat + n.Length.RealValue * 4);
       }
     }
-    cursor.next();
+    cursor.iterator.moveToNextVisibleVoiceEntry(false);
   }
   cursor.reset();
   return { steps, notes, ringing, ties, chords, restBefore, rests };
@@ -696,9 +700,30 @@ function bandsOf(
   return bands;
 }
 
-export function ScoreView() {
+// #8334: the Score stays mounted while another tab is shown (App hides it), so coming back is
+// instant. Hidden, it must not follow notes, run its clocks, take keys or re-lay itself out at 0 px.
+// One ScoreView exists, so one flag.
+const scoreActive = { current: true };
+/** useMidiStore.subscribe, but silent while the Score is hidden. */
+type MidiState = ReturnType<typeof useMidiStore.getState>;
+function subscribeMidi(listener: (state: MidiState, prev: MidiState) => void): () => void {
+  return useMidiStore.subscribe((state, prev) => {
+    if (scoreActive.current) listener(state, prev);
+  });
+}
+const NO_KEYS: ReadonlySet<number> = new Set();
+
+export function ScoreView({ active = true }: { active?: boolean } = {}) {
+  scoreActive.current = active;
   const containerRef = useRef<HTMLDivElement>(null);
   const tabletWidthRef = useRef(0); // #8212: the width the tablet's score was last laid out at
+  // #8334: a re-layout skipped while hidden, and a piece load waiting for the Score to be shown.
+  const relayoutOwedRef = useRef(false);
+  // #8334: a piece picked in the list: its "Opening ..." sign paints before the switch itself starts.
+  const [opening, setOpening] = useState<string | null>(null);
+  const cancelOpenRef = useRef<() => void>(() => undefined);
+  useEffect(() => () => cancelOpenRef.current(), []);
+  const pendingLoadRef = useRef<(() => void) | null>(null);
   const osmdRef = useRef<OpenSheetMusicDisplay | null>(null);
   const followerRef = useRef<ScoreFollower | null>(null);
   const stepNotesRef = useRef<OsmdNote[][]>([]);
@@ -853,7 +878,7 @@ export function ScoreView() {
     : clickState === 'quiet' ? 'off'
     : rolandClickOn ? 'Roland' : keepClickOn || climbOn ? 'app' : 'off');
   const [watchNotes, setWatchNotes] = useState<number[]>([]);
-  const held = useMidiStore((s) => s.held);
+  const held = useMidiStore((s) => (active ? s.held : NO_KEYS));
   const showKeyboard = useSettingsStore((s) => s.showKeyboard);
   const setShowKeyboard = useSettingsStore((s) => s.setShowKeyboard);
   const trainingWheels = useSettingsStore((s) => s.trainingWheels);
@@ -1415,6 +1440,10 @@ export function ScoreView() {
   // Tell the tutor API what is on screen, so personas can ask "where is he?".
   const pieceLabels = pieces.map((p) => p.label).join('\n');
   useEffect(() => {
+    if (!active) { // #8334: another tab is up; the tablet beacon counts no stuck presses then
+      reportScreen({ piece: pieceName, status: 'hidden' });
+      return;
+    }
     reportScreen({
       piece: pieceName,
       pieces: pieceLabels.split('\n'),
@@ -1481,7 +1510,7 @@ export function ScoreView() {
       lesson: lesson ? { main: lesson.main, steps: lesson.steps, at: lesson.at, clean: lesson.clean, need: lesson.steps[lesson.at].need } : null,
       lessonReady,
     });
-  }, [advice, lesson, lessonReady, pieceName, pieceLabels, status, hand, measure, keep, keepLast, remaining, wrongCount, feedback, pace, marks, noteName, loopBars, lap, lapBpm, loopOn, exprMarks, exprFindings, chunk, reached, block, zones, chords, readAhead, blanked, pieceSpots, pieceStars, scoreLayout, markedBpm, climb, climbTarget, clickReadout]);
+  }, [active, advice, lesson, lessonReady, pieceName, pieceLabels, status, hand, measure, keep, keepLast, remaining, wrongCount, feedback, pace, marks, noteName, loopBars, lap, lapBpm, loopOn, exprMarks, exprFindings, chunk, reached, block, zones, chords, readAhead, blanked, pieceSpots, pieceStars, scoreLayout, markedBpm, climb, climbTarget, clickReadout]);
 
   // Where a played note goes: x from the written notehead(s) at that step, y
   // from the staff's top line plus the diatonic offset of the played pitch,
@@ -1706,14 +1735,16 @@ export function ScoreView() {
     endGlide(false);
     const osmd = osmdRef.current;
     if (!osmd) return;
+    const from = cursorIndexRef.current;
     while (cursorIndexRef.current < i && !osmd.cursor.iterator.EndReached) {
-      osmd.cursor.next();
+      osmd.cursor.iterator.moveToNextVisibleVoiceEntry(false); // #8334: one redraw below, not one per step
       cursorIndexRef.current++;
     }
     while (cursorIndexRef.current > i && cursorIndexRef.current > 0) {
-      osmd.cursor.previous();
+      osmd.cursor.iterator.moveToPreviousVisibleVoiceEntry(false);
       cursorIndexRef.current--;
     }
+    if (cursorIndexRef.current !== from) osmd.cursor.update();
     setCursorStep(cursorIndexRef.current);
     if (center) centerCursor('smooth');
   }, [centerCursor, endGlide]);
@@ -1746,7 +1777,7 @@ export function ScoreView() {
     el.style.transform = `translateX(${dx}px)`;
     const struck = f.steps[from].notes;
     const start = performance.now();
-    const unsubscribe = useMidiStore.subscribe((state, prev) => {
+    const unsubscribe = subscribeMidi((state, prev) => {
       if (state.held !== prev.held && letGo(struck, state.held)) endGlide(true);
     });
     // Each step on the next frame, or after 20 ms if no frame comes (a hidden or covered window draws none).
@@ -1905,6 +1936,7 @@ export function ScoreView() {
       window.clearTimeout(timer);
       if (held.size > 0) return;
       timer = window.setTimeout(() => {
+        if (!scoreActive.current) return; // #8334: never wraps behind another tab
         const wrong = wrongCountRef.current;
         restart();
         emitRep('start');
@@ -1912,7 +1944,7 @@ export function ScoreView() {
       }, beatMs);
     };
     arm(useMidiStore.getState().held);
-    const unsubscribe = useMidiStore.subscribe((state, prev) => {
+    const unsubscribe = subscribeMidi((state, prev) => {
       if (state.held !== prev.held) arm(state.held);
     });
     return () => {
@@ -1923,7 +1955,7 @@ export function ScoreView() {
   // His first note after the wrap takes the finish line away.
   useEffect(() => {
     if (!endWrap) return;
-    return useMidiStore.subscribe((state, prev) => {
+    return subscribeMidi((state, prev) => {
       if (state.lastNoteOn && state.lastNoteOn !== prev.lastNoteOn) setEndWrap(null);
     });
   }, [endWrap]);
@@ -2075,7 +2107,7 @@ export function ScoreView() {
       }
       const p = pendingAdviceRef.current;
       // Not over Keep going, Play it for me, Block, Key first or Pause.
-      if (!p || keepRef.current || keepStartingRef.current || watchBpmRef.current !== null || blockRef.current ||
+      if (!p || !scoreActive.current || keepRef.current || keepStartingRef.current || watchBpmRef.current !== null || blockRef.current ||
         keyGateRef.current || useMidiStore.getState().pausedAt !== null || now - lastAt < ADVICE_PAUSE_MS) return;
       pendingAdviceRef.current = null;
       const st = useSettingsStore.getState();
@@ -3207,7 +3239,7 @@ export function ScoreView() {
     return true;
   }, [centerCursor]);
   useEffect(
-    () => useMidiStore.subscribe((state, prev) => {
+    () => subscribeMidi((state, prev) => {
       if (state.lastNoteOn && state.lastNoteOn !== prev.lastNoteOn) endLook();
     }),
     [endLook],
@@ -3216,7 +3248,7 @@ export function ScoreView() {
   // Esc turns the loop off (its bars stay remembered). Looking away, it only brings him back (#6369).
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape') return;
+      if (e.key !== 'Escape' || !scoreActive.current) return;
       if (endLook()) return;
       setPickStart(null);
       if (loopBars) applyLoop(null);
@@ -3233,6 +3265,7 @@ export function ScoreView() {
     const typing = (t: EventTarget | null) =>
       t instanceof HTMLElement && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName));
     const onKey = (e: KeyboardEvent) => {
+      if (!scoreActive.current) return;
       if (e.ctrlKey || e.metaKey || e.altKey || e.repeat || typing(e.target) || typing(document.activeElement)) return;
       if (e.key === 'p' || e.key === 'P') {
         e.preventDefault();
@@ -3243,7 +3276,7 @@ export function ScoreView() {
       }
     };
     const onButton = (e: MouseEvent) => {
-      if (scoreLayout !== 'pages' || (e.button !== 3 && e.button !== 4)) return;
+      if (!scoreActive.current || scoreLayout !== 'pages' || (e.button !== 3 && e.button !== 4)) return;
       e.preventDefault();
       turnSpread(e.button === 4 ? 1 : -1);
     };
@@ -3374,6 +3407,17 @@ export function ScoreView() {
     pagesOpenedRef.current = false; // #6851: a new piece opens its spread at the top too
     setSpreadView(null);
 
+    const fail = (err: unknown) => {
+      if (disposed) return;
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+      setStatus('error');
+    };
+    let built: OpenSheetMusicDisplay | null = null;
+    let builtObs: { disconnect(): void } | null = null;
+    // #8334: build and draw only after the "Opening ..." sign has painted, so a tap shows at once.
+    const cancelStart = afterPaint(() => {
+    try { // a throw here escapes the promise and React; without this "Opening..." stays forever
+    if (disposed) return;
     const osmd = new OpenSheetMusicDisplay(container, {
       // #8212: not on the tablet, where each automatic re-layout froze the page for 2 s while he
       // played. The resize effect below re-lays out there, once, and only when it must.
@@ -3410,6 +3454,12 @@ export function ScoreView() {
     const render = osmd.render.bind(osmd);
     // autoResize calls this.render(), so the instance override covers re-layouts too.
     osmd.render = () => {
+      // #8334: hidden behind another tab (display none): laid out again on return. (Not a 0-width
+      // test: in Strip the container is as wide as its music, so it is 0 before the first draw.)
+      if (!scoreActive.current) {
+        relayoutOwedRef.current = true;
+        return;
+      }
       orderChordFingers(osmd);
       if (scoreLayout === 'pages') fitPages(osmd, container);
       render();
@@ -3421,12 +3471,23 @@ export function ScoreView() {
       if (scoreLayout === 'pages') showSpread(spreadRef.current, true); // new page divs: hide again
     };
     osmdRef.current = osmd;
-    const cursorObs = keepCursorHeight(container);
+    built = osmd;
+    builtObs = keepCursorHeight(container);
 
     osmd
       .load(forOsmd(latestXmlRef.current))
       .then(() => {
         if (disposed) return;
+        // #8334: hidden meanwhile (another tab tapped): lay it out when the Score is shown again.
+        if (!scoreActive.current) {
+          pendingLoadRef.current = () => { if (!disposed) laidOut(); };
+          return;
+        }
+        laidOut();
+      })
+      .catch(fail);
+    const laidOut = () => {
+      try {
         const zoomKey = TABLET && strip ? stripZoomKey(piece.id, panelRef.current) : '';
         const knownZoom = zoomKey ? stripZooms()[zoomKey] : undefined;
         if (knownZoom) osmd.Zoom = knownZoom;
@@ -3496,19 +3557,23 @@ export function ScoreView() {
           piece: pieceName, steps: steps.length, bars: steps[steps.length - 1]?.measure ?? 0,
           expressionMarks: exprMarksParsed.length, marked: markedBpmRef.current,
         });
-      })
-      .catch((err: unknown) => {
-        if (disposed) return;
-        setErrorMsg(err instanceof Error ? err.message : String(err));
-        setStatus('error');
-      });
+      } catch (err) {
+        fail(err);
+      }
+    };
+    } catch (err) {
+      fail(err);
+    }
+    }); // afterPaint
 
     return () => {
       disposed = true;
-      cursorObs.disconnect();
+      cancelStart();
+      pendingLoadRef.current = null;
+      builtObs?.disconnect();
       window.clearTimeout(flashTimerRef.current);
       try {
-        osmd.cursor?.hide();
+        built?.cursor?.hide();
       } catch {
         /* ignore */
       }
@@ -3524,7 +3589,7 @@ export function ScoreView() {
   // #9976: pedal lifts, with what was ringing only on the pedal just before.
   useEffect(
     () =>
-      useMidiStore.subscribe((state, prev) => {
+      subscribeMidi((state, prev) => {
         if (state.pedal === prev.pedal) return;
         pedalCoachRef.current.pedal(state.pedal, Date.now(), state.held, prev.pedalRinging);
         noteBlurRef.current(pedalBlurRef.current.pedal(state.pedal, Date.now()));
@@ -3558,7 +3623,7 @@ export function ScoreView() {
   // Keep going: each note is graded against the step under the clock, not the follower.
   useEffect(() => {
     if (!keeping) return;
-    return useMidiStore.subscribe((state, prev) => {
+    return subscribeMidi((state, prev) => {
       const ev = state.lastNoteOn;
       const k = keepRef.current;
       const f = followerRef.current;
@@ -3583,7 +3648,7 @@ export function ScoreView() {
   // --- live MIDI → follower ---
   useEffect(() => {
     if (!following || watching || keeping) return;
-    return useMidiStore.subscribe((state, prev) => {
+    return subscribeMidi((state, prev) => {
       if (watchBpmRef.current !== null) return;
       const ev = state.lastNoteOn;
       if (!ev || ev === prev.lastNoteOn) return;
@@ -3864,7 +3929,7 @@ export function ScoreView() {
   const gateOn = !!keyGateNow;
   useEffect(() => {
     if (!gateOn) return;
-    return useMidiStore.subscribe((state, prev) => {
+    return subscribeMidi((state, prev) => {
       const g = keyGateRef.current;
       const ev = state.lastNoteOn;
       if (!g || !ev || ev === prev.lastNoteOn) return;
@@ -3893,7 +3958,7 @@ export function ScoreView() {
   }, []);
   useEffect(() => {
     if (!blockOn) return;
-    return useMidiStore.subscribe((state, prev) => {
+    return subscribeMidi((state, prev) => {
       const b = blockRef.current;
       if (!b || b.done) return;
       const ev = state.lastNoteOn;
@@ -3924,7 +3989,7 @@ export function ScoreView() {
   // only while its key is down (#9630), so the score doesn't fill up with red.
   useEffect(() => {
     if (!following) return;
-    return useMidiStore.subscribe((state, prev) => {
+    return subscribeMidi((state, prev) => {
       const latest = state.noteLog[0];
       if (!latest || latest === prev.noteLog[0] || latest.kind !== 'noteoff') return;
       setMarks((m) => (m.some((k) => k.wrong && k.midi === latest.note) ? m.filter((k) => !(k.wrong && k.midi === latest.note)) : m));
@@ -3933,10 +3998,50 @@ export function ScoreView() {
     });
   }, [following, status, reportExpression]);
 
+  // #8334: another tab shown: Keep going and Play it for me stop, as Pause stops them. Back on the
+  // Score: a load that finished while hidden is laid out now, or a re-layout owed from a resize.
+  const wasActiveRef = useRef(active);
+  useEffect(() => {
+    if (wasActiveRef.current === active) return;
+    wasActiveRef.current = active;
+    if (!active) {
+      // As Pause does: nothing keeps time or waits on keys behind another tab (a start still awaiting
+      // audio or the Roland is cut off by restart's run counter too). The no-hints run ends early.
+      if (keepRef.current || keepStartingRef.current || watchBpmRef.current !== null || watching || blockRef.current) restart();
+      if (bareRef.current) finishBare(true);
+      return;
+    }
+    // Keys let go while hidden were never seen: drop marks and lit chords from before.
+    setMarks([]);
+    chordLitRef.current = noChord();
+    const finish = pendingLoadRef.current;
+    pendingLoadRef.current = null;
+    if (finish) {
+      finish();
+      return;
+    }
+    if (status !== 'ready') return; // a failed load has no cursor to bring back
+    const osmd = osmdRef.current;
+    const width = containerRef.current?.clientWidth ?? 0;
+    // The tablet's Scroll view lays out only for a new width (#8212): a resize while hidden counts.
+    if (TABLET && !strip && width && width !== tabletWidthRef.current) relayoutOwedRef.current = true;
+    if (osmd && relayoutOwedRef.current) {
+      relayoutOwedRef.current = false;
+      tabletWidthRef.current = width;
+      osmd.render();
+      setLayoutTick((t) => t + 1);
+    }
+    // App scrolled <main> to the top on the tab switch: put him back where he was.
+    if (scoreLayout === 'pages') showSpread(spreadRef.current, true);
+    else if (strip) centerCursor('auto');
+    else revealCursor();
+  }, [active]); // eslint-disable-line react-hooks/exhaustive-deps
+
   // OSMD re-renders on resize, which moves every note; drop stale marks.
   useEffect(() => {
     let timer: number | undefined;
     const onResize = () => {
+      if (!scoreActive.current) return; // #8334: the re-layout is owed and done on return
       setMarks([]);
       // The re-render draws the symbols afresh (uncoloured); start the chord over.
       chordLitRef.current = noChord();
@@ -3982,6 +4087,8 @@ export function ScoreView() {
     let lastHeight = panel.clientHeight;
     let timer: number | undefined;
     const obs = new ResizeObserver(() => {
+      // #8334: hidden, the panel reads 0 px: never fit to that (the return re-checks).
+      if (!scoreActive.current || !panel.clientHeight) return;
       if (Math.abs(panel.clientHeight - lastHeight) < 8) return;
       lastHeight = panel.clientHeight;
       window.clearTimeout(timer);
@@ -5452,7 +5559,16 @@ export function ScoreView() {
             // Arrowing through the closed list (Windows changes the value per step) never opens it.
             if (e.target.value === ADD_FROM_FILE) {
               if (!arrowPickRef.current) void openPiece();
-            } else setPieceId(e.target.value);
+            } else {
+              const id = e.target.value;
+              cancelOpenRef.current();
+              setOpening(allPieces.find((p) => p.id === id)?.label ?? '');
+              const from = pieceId;
+              cancelOpenRef.current = afterPaint(() => {
+                setOpening(null);
+                setPieceId((cur) => (cur === from ? id : cur)); // a piece pushed meanwhile wins
+              });
+            }
           }}
           title="The piece to practise. The last entry adds a piece from a file on this computer."
           data-testid="piece-select"
@@ -6072,7 +6188,16 @@ export function ScoreView() {
           Failed to render score: {errorMsg}
         </p>
       )}
-      {status === 'loading' && <p className="text-sm text-gray-500">Loading score…</p>}
+      {/* #8334: shown the moment a piece is picked (the load waits for this to paint), so a tap
+          on the tablet visibly does something during the seconds the layout takes there. */}
+      {(status === 'loading' || opening !== null) && active && (
+        <div className="pointer-events-none fixed inset-x-0 top-1/3 z-50 flex justify-center" data-testid="score-opening">
+          <div className="flex items-center gap-3 rounded-lg bg-gray-900/95 px-5 py-3 text-base text-gray-100 shadow-xl ring-1 ring-indigo-500/60">
+            <Spinner className="h-5 w-5 text-indigo-400" />
+            Opening {opening || piece.label}…
+          </div>
+        </div>
+      )}
       {openError && (
         <p className="rounded-md border border-red-800/50 bg-red-900/20 p-3 text-sm text-red-300">
           Could not open that file: {openError}
