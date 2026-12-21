@@ -161,6 +161,17 @@ def main():
         check(page.locator("[data-testid=hand-left]").is_visible(), "never folds: hand-left visible")
         check(page.locator(KEYBOARD_LABEL).is_visible(), "never folds: keyboard label visible")
 
+        # 6. a hand with nothing to play (Karen, plan-back 76161): Let Me Fall (Quidam) opens with a
+        # right-hand whole rest, so Right must start past bar 1 and move on, not stall.
+        page = fresh(browser, url, "file:let-me-fall-from-quidam.musicxml")
+        set_hand(page, "right")
+        page.wait_for_timeout(400)
+        at = page.evaluate(LATEST) or {}
+        check(at.get("measure", 1) > 1 and bool(at.get("remaining")), "rest: Right skips the bar its hand rests in",
+              f"measure={at.get('measure')} remaining={at.get('remaining')}")
+        adv = play_steps(page, 4)
+        check(adv >= 3, "rest: Right advances from there", f"adv={adv}")
+
         browser.close()
     print("ALL PASS" if FAILS == 0 else f"{FAILS} FAILED")
     sys.exit(1 if FAILS else 0)

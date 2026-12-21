@@ -4858,7 +4858,11 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
       <>
         <div role="group" aria-label="Hand" className="flex overflow-hidden rounded-md border border-gray-700 text-sm">
           {(['both', 'right', 'left'] as const).map((value) => (
-            <button title="Choose which hand to practise: both, right only or left only."
+            <button
+              // #8336: say plainly what one hand means (Jarvis, plan-back 76161).
+              title={value === 'both' ? 'Both = the tutor waits for every note, both hands.'
+                : value === 'left' ? "Left = only your left hand's notes; the tutor moves on without waiting for the right."
+                  : "Right = only your right hand's notes; the tutor moves on without waiting for the left."}
               key={value}
               data-testid={`hand-${value}`}
               aria-pressed={hand === value}
