@@ -256,3 +256,90 @@ def test_add_tie_rejects_a_missing_partner():
         omr_fix.apply_edits(_root(score), [{"op": "add_tie", "measure": 1, "staff": 1, "pitch": "A5"}])
     with pytest.raises(ValueError, match="only 1 A5"):
         omr_fix.apply_edits(_root(score), [{"op": "add_tie", "measure": 1, "staff": 1, "pitch": "A5", "nth": 2}])
+
+
+
+def _triplet_bar(chord=False, mark_chord=False):
+    # _note writes two divisions per unit. At six per quarter the bar holds 18.
+    staff1 = _note("C5", 3, 1) + _note("D5", 1, 1)
+    if chord:
+        staff1 += _note("F5", 1, 1, chord=True)
+    staff1 += _note("E5", 1, 1) + _note("F5", 1, 1) + _note(None, 1.5, 1, rest=True)
+    root = _root(HEADER + _measure(1, staff1, _note("C3", 9, 2), first=True) + FOOTER)
+    measure = _measures(root)[0]
+    measure.find("attributes/divisions").text = "6"
+    measure.find("attributes/time/beats").text = "3"
+    measure.find("backup/duration").text = "15"
+    notes = measure.findall("note")[1:-2]
+    for note in notes:
+        if mark_chord or note.find("chord") is None:
+            note.insert(list(note).index(note.find("staff")), ET.fromstring(
+                "<time-modification><actual-notes>3</actual-notes>"
+                "<normal-notes>2</normal-notes></time-modification>"))
+    notes[0].append(ET.fromstring('<notations><tuplet type="start"/></notations>'))
+    notes[-1].append(ET.fromstring('<notations><tuplet type="stop"/></notations>'))
+    return root
+
+
+def test_drop_tuplet_restores_written_lengths_and_backup():
+    root = _triplet_bar()
+    bass = ET.tostring(_measures(root)[0].findall("note")[-1])
+    logs = []
+    out = omr_fix.apply_edits(root, [{"op": "drop_tuplet", "measure": 1, "staff": 1, "voice": "1"}],
+                              logs.append)
+    measure = _measures(out)[0]
+    notes = measure.findall("note")
+    assert [n.findtext("duration") for n in notes[:-1]] == ["6", "3", "3", "3", "3"]
+    assert measure.find("note/time-modification") is None
+    assert measure.find("note/notations") is None
+    assert measure.findtext("backup/duration") == "18"
+    assert _lane_total(measure, 1) == 18
+    assert ET.tostring(notes[-1]) == bass
+    assert any("staff 1 voice 1: 3 triplet notes get their written length back" in line for line in logs), logs
+
+
+@pytest.mark.parametrize("marked", [False, True])
+def test_drop_tuplet_restores_chord_mate_once_and_keeps_other_marks(marked):
+    root = _triplet_bar(chord=True, mark_chord=marked)
+    mate = _measures(root)[0].findall("note")[2]
+    mate.append(ET.fromstring('<notations><tuplet type="start" number="2"/><tuplet type="stop" number="2"/>'
+                              '<technical><fingering>4</fingering></technical></notations>'))
+    out = omr_fix.apply_edits(root, [{"op": "drop_tuplet", "measure": 1, "staff": 1}])
+    measure = _measures(out)[0]
+    head, mate = measure.findall("note")[1:3]
+    assert mate.find("chord") is not None
+    assert head.findtext("duration") == mate.findtext("duration") == "3"
+    assert mate.find("time-modification") is None and mate.find("notations/tuplet") is None
+    assert mate.findtext("notations/technical/fingering") == "4"
+    assert _lane_total(measure, 1) == 18 and measure.findtext("backup/duration") == "18"
+
+
+def test_drop_tuplet_rejects_a_voice_that_does_not_fill_the_bar():
+    root = _triplet_bar()
+    _measures(root)[0].find("attributes/time/beats").text = "4"
+    with pytest.raises(ValueError, match="does not fill"):
+        omr_fix.apply_edits(root, [{"op": "drop_tuplet", "measure": 1, "staff": 1}])
+
+
+def test_drop_tuplet_rejects_a_cross_staff_bracket():
+    root = _triplet_bar()
+    notes = _measures(root)[0].findall("note")
+    stop = notes[3].find("notations")
+    notes[3].remove(stop)
+    notes[-1].append(stop)
+    with pytest.raises(ValueError, match="cross-staff"):
+        omr_fix.apply_edits(root, [{"op": "drop_tuplet", "measure": 1, "staff": 1}])
+
+
+def test_drop_tuplet_rejects_fractional_divisions():
+    root = _triplet_bar()
+    _measures(root)[0].findall("note")[1].find("duration").text = "1"
+    with pytest.raises(ValueError, match="whole number"):
+        omr_fix.apply_edits(root, [{"op": "drop_tuplet", "measure": 1, "staff": 1}])
+
+
+def test_drop_tuplet_rejects_a_mismatched_backup_before_another_staff():
+    root = _triplet_bar()
+    _measures(root)[0].find("backup/duration").text = "12"
+    with pytest.raises(ValueError, match="cannot re-align the backup after staff 1 voice 1"):
+        omr_fix.apply_edits(root, [{"op": "drop_tuplet", "measure": 1, "staff": 1}])

@@ -1,10 +1,11 @@
 """Apply reviewed repairs to one MusicXML score.
 
 Ops: set_time, set_key, delete_measure, replace_measure, split_measure, transpose_note,
-delete_note, move_staff, add_tie. Measure references are original, one-based positions.
+delete_note, move_staff, add_tie, drop_tuplet. Measure references are original, one-based positions.
 add_tie (#5085): {"op": "add_tie", "measure": 5, "staff": 1, "pitch": "C5", "nth": 3, "to_measure": 6}
 ties the nth (default 1) note of that pitch in the measure to the next note of the same pitch: the first
 one in to_measure, or when to_measure is left out the next one in the same measure.
+drop_tuplet restores written lengths and adjusts backups for one staff and optional voice.
 apply_edits returns a repaired copy; its input tree is never modified.
 """
 import argparse
@@ -32,7 +33,7 @@ VALUES = [("whole", Fraction(4)), ("half", Fraction(2)), ("quarter", Fraction(1)
           ("eighth", Fraction(1, 2)), ("16th", Fraction(1, 4)),
           ("32nd", Fraction(1, 8)), ("64th", Fraction(1, 16))]
 OPS = {"set_time", "set_key", "delete_measure", "replace_measure", "split_measure",
-       "transpose_note", "delete_note", "move_staff", "add_tie"}
+       "transpose_note", "delete_note", "move_staff", "add_tie", "drop_tuplet"}
 
 
 def _positive(value, label):
@@ -355,6 +356,89 @@ def _add_tie(measure, target, edit):
     return f"{edit['pitch']} #{nth} tied to the next {edit['pitch']}"
 
 
+def _restore_tuplet_notes(notes, label):
+    """Restore written durations, counting each chord only once in the voice totals."""
+    old = new = count = 0
+    written = None
+    for note in notes:
+        chord = _child(note, "chord") is not None
+        if not chord:
+            written = None
+            old += Fraction(_text(note, "duration"))
+        modification = _child(note, "time-modification")
+        if modification is not None:
+            if written is None:
+                actual = _positive(_text(modification, "actual-notes"), "actual-notes")
+                normal = _positive(_text(modification, "normal-notes"), "normal-notes")
+                written = Fraction(_text(note, "duration")) * actual / normal
+                if written.denominator != 1:
+                    raise ValueError(f"{label}: {written} is not a whole number of divisions")
+            note.remove(modification)
+        if written is not None:
+            _put(note, "duration", written)
+            for notations in _children(note, "notations"):
+                for tuplet in _children(notations, "tuplet"):
+                    notations.remove(tuplet)
+                if len(notations) == 0:
+                    note.remove(notations)
+            count += 1
+        if not chord:
+            new += Fraction(_text(note, "duration"))
+    return old, new, count
+
+
+def _drop_tuplet(root, measure, edit):
+    staff = str(_positive(edit["staff"], "staff"))
+    voice = str(edit["voice"]) if "voice" in edit else None
+    opened, lanes, backups = {}, {}, []
+    last, last_note = {}, -1
+    for index, note in enumerate(measure):
+        if _name(note) == "backup":
+            backups.append((index, note, Fraction(_text(note, "duration"))))
+        if _name(note) != "note" or _child(note, "grace") is not None:
+            continue
+        last_note = index
+        current = _text(note, "staff", "1")
+        # Match bracket numbers across the whole measure, as in omr_audit.tuplet_flags.
+        for tuplet in (e for e in note.iter() if _name(e) == "tuplet"):
+            number = tuplet.get("number", "1")
+            if tuplet.get("type") == "start":
+                opened[number] = current
+            elif tuplet.get("type") == "stop":
+                began = opened.pop(number, current)
+                if began != current and staff in (began, current):
+                    raise ValueError("cross-staff triplet: needs the scan")
+        lane = _text(note, "voice", "1")
+        if current == staff and (voice is None or lane == voice):
+            lanes.setdefault(lane, []).append(note)
+            last[lane] = index
+
+    divisions = _divisions(_inherited(root, measure, "divisions"))
+    time = _inherited(root, measure, "time")
+    if time is None:
+        raise ValueError("missing time signature")
+    beats = _positive(_text(time, "beats"), "beats")
+    beat_type = _positive(_text(time, "beat-type"), "beat-type")
+    bar = divisions * beats * 4 / beat_type
+    details = []
+    for lane, notes in lanes.items():
+        if not any(_child(note, "time-modification") is not None for note in notes):
+            continue
+        label = f"staff {staff} voice {lane}"
+        old, new, count = _restore_tuplet_notes(notes, label)
+        # Only the first backup after the voice rewinds it; later ones belong to other voices.
+        after = [(backup, duration) for index, backup, duration in backups if index > last[lane]]
+        matched = bool(after) and after[0][1] == old
+        if matched:
+            _put(after[0][0], "duration", new)
+        if not matched and last[lane] < last_note:
+            raise ValueError(f"cannot re-align the backup after {label}")
+        if new != bar:
+            raise ValueError(f"{label} does not fill the bar after dropping its triplet: {new} vs {bar}")
+        details.append(f"{label}: {count} triplet notes get their written length back")
+    return "; ".join(details) or f"no matching triplet notes on staff {staff}"
+
+
 def _move(root, measures, edit, log):
     source = _positive(edit["from_staff"], "from_staff")
     target = _positive(edit["to_staff"], "to_staff")
@@ -462,6 +546,8 @@ def apply_edits(root, edits, log=lambda message: None):
                     part.insert(list(part).index(measure) + 1, second)
                     structural = True
                 detail = "replaced" if op == "replace_measure" else "split into two measures"
+            elif op == "drop_tuplet":
+                detail = _drop_tuplet(root, measure, edit)
             elif op == "add_tie":
                 to = edit.get("to_measure")
                 if to is not None and not 1 <= _positive(to, "to_measure") <= len(original):
