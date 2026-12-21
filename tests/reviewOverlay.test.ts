@@ -15,6 +15,31 @@ const map = (f: { sx: number; sy: number; tx: number; ty: number }, x: number, y
   [x * f.sx + f.tx, y * f.sy + f.ty];
 
 describe('alignBar', () => {
+  // #8341 Let Me Fall: the score draws its staves 30 px apart (the print: 84.5), and a treble
+  // note sits 2 spaces under its staff, past the score's gap middle (85).
+  const close = { staves: [{ y0: 30, y1: 70 }, { y0: 100, y1: 140 }] };
+  it('#8341: a low ledger note stays in its own staff window, where the print has it', () => {
+    const fit = alignBar(sys(), 0.5, 255, 1, digital({ ...close, notes: [{ staff: 1, y: 90 }, { staff: 2, y: 140 }] }));
+    if (!fit.ok) throw new Error(fit.reason);
+    expect(fit.check).toBeUndefined();
+    const [top, bottom] = fit.fits;
+    const y = map(top, 50, 90)[1];
+    const head = 0.55 * 10 * top.sy;
+    expect(y - head).toBeGreaterThanOrEqual(top.clip.y);
+    expect(y + head).toBeLessThanOrEqual(top.clip.y + top.clip.h); // shown whole, by the treble fit
+    expect(bottom.clip.y).toBeGreaterThan(top.clip.y + top.clip.h - 0.001); // and not by the bass fit
+  });
+  it('#8341: notes that cross between the staves are flagged, not silently misplaced', () => {
+    const fit = alignBar(sys(), 0.5, 255, 1, digital({ ...close, notes: [{ staff: 1, y: 120 }, { staff: 2, y: 110 }] }));
+    if (!fit.ok) throw new Error(fit.reason);
+    expect(fit.check).toMatch(/cross between the staves/);
+  });
+  it('#8341: notes on their own staves pass the check', () => {
+    const fit = alignBar(sys(), 0.5, 255, 1, digital({ notes: [{ staff: 1, y: 50 }, { staff: 2, y: 190 }] }));
+    if (!fit.ok) throw new Error(fit.reason);
+    expect(fit.check).toBeUndefined();
+  });
+
   it('scales by bar width and staff height, and lines up the left barline and top staff line', () => {
     const fit = alignBar(sys(), 0.5, 255, 1, digital());
     if (!fit.ok) throw new Error(fit.reason);

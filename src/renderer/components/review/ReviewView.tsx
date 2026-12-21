@@ -426,12 +426,13 @@ function DrawOverlay(props: {
 // staff, recoloured dark blue so it reads against the black print. `wipe` (0..1) clips it at
 // the slider's handle, so the scan alone shows to the right of the handle.
 const BLUE = '0 0 0 0 0.07  0 0 0 0 0.25  0 0 0 0 0.85  0 0 0 0.9 0';
-function DigitalLayer(props: { frame: Frame; svgUrl: string; svgFrame: Frame; fits: StaffFit[]; wipe: number }) {
-  const { frame, svgUrl, svgFrame, fits, wipe } = props;
+function DigitalLayer(props: { frame: Frame; svgUrl: string; svgFrame: Frame; fits: StaffFit[]; wipe: number; check: string }) {
+  const { frame, svgUrl, svgFrame, fits, wipe, check } = props;
   const edge = frame.w * wipe;
   return (
     <svg
       data-testid="review-digital-layer"
+      data-overlay-check={check}
       viewBox={`0 0 ${frame.w} ${frame.h}`}
       preserveAspectRatio="none"
       className="pointer-events-none absolute inset-0 h-full w-full"
@@ -703,11 +704,16 @@ function PieceReview({ slug, onBack }: { slug: string; onBack: () => void }) {
       const m = (sys.measures as [number, number])[0] + i;
       const box = score.boxes.find((b) => b.measure === m);
       return alignBar(sys, layout.crop_scale, scanFrame.h, m,
-        box && { measure: m, x: box.x, w: box.w, staves: box.lines, head: box.head, note: box.note }, ink);
+        box && {
+          measure: m, x: box.x, w: box.w, staves: box.lines, head: box.head, note: box.note,
+          notes: score.notes.filter((n) => n.measure === m).map((n) => ({ staff: n.staff, y: n.y })),
+        }, ink);
     });
   }, [layout, sys, score, scanFrame?.h, ink]); // eslint-disable-line react-hooks/exhaustive-deps
   const fits = barFits.flatMap((f) => (f.ok ? f.fits : []));
   const unaligned = barFits.filter((f) => !f.ok) as Extract<BarFit, { ok: false }>[];
+  // #8341: bars laid over the scan whose own self-check found notes the overlay may misplace.
+  const doubtful = barFits.filter((f) => f.ok && f.check) as Extract<BarFit, { ok: true }>[];
   const moveBar = (dir: 1 | -1) => {
     const to = stepBar(systems, lineIdx, barPos, dir);
     if (!to) return;
@@ -1120,7 +1126,8 @@ function PieceReview({ slug, onBack }: { slug: string; onBack: () => void }) {
               />
             )}
             {overlay && scanFrame && score && fits.length > 0 && (
-              <DigitalLayer frame={scanFrame} svgUrl={score.svgUrl} svgFrame={score.frame} fits={fits} wipe={wipe} />
+              <DigitalLayer frame={scanFrame} svgUrl={score.svgUrl} svgFrame={score.frame} fits={fits} wipe={wipe}
+                check={doubtful.map((f) => f.measure).join(',')} />
             )}
             {scanFrame && (
               <DrawOverlay
@@ -1147,6 +1154,15 @@ function PieceReview({ slug, onBack }: { slug: string; onBack: () => void }) {
                 onChange={(e) => setWipe(Number(e.target.value) / 100)}
                 className="w-full accent-blue-600"
               />
+              {doubtful.length > 0 && (
+                <p className="text-sm text-amber-300" data-testid="review-overlay-doubt">
+                  {doubtful.map((f) => {
+                    const at = layout && sys ? pageLineBar(layout, sys.index, f.measure) : null;
+                    return `In ${at ? at.label.replace(/^Page/, 'page') : `bar ${f.measure}`}, ${f.check}.`;
+                  }).join(' ')}{' '}
+                  Check those notes against the score below.
+                </p>
+              )}
               {unaligned.length > 0 && (
                 <p className="text-sm text-amber-300" data-testid="review-unaligned">
                   {unaligned.map((f) => {

@@ -9,6 +9,8 @@ export interface DigitalBar {
   head?: number;
   /** #5729: left edge of the bar's first note or rest. */
   note?: number;
+  /** #8341: centre of each notehead the score drew in this bar (staff 1-based, y in score px). */
+  notes?: { staff: number; y: number }[];
 }
 
 /**
@@ -36,7 +38,8 @@ export interface StaffFit {
 }
 
 export type BarFit =
-  | { measure: number; ok: true; fits: StaffFit[] }
+  /** check (#8341): why the overlay may still put some notes wrong in this bar; absent = none. */
+  | { measure: number; ok: true; fits: StaffFit[]; check?: string }
   | { measure: number; ok: false; reason: string };
 
 export function alignBar(
@@ -85,18 +88,41 @@ export function alignBar(
   const x1 = system.barlines[i + 1] * cropScale;
   const sx = (x1 - x0) / digital.w;
 
-  const fits: StaffFit[] = scanStaves.flatMap((scan, k) => {
+  // Each staff is fitted on its own lines, then shown through a window that stops between staves.
+  const vfit = scanStaves.map((scan, k) => {
     const staff = digital.staves[k];
     const sy = (scan.bottom - scan.top) / (staff.y1 - staff.y0);
-    const ty = scan.top - staff.y0 * sy;
-    // Stop at the midpoint between staves on BOTH sides: the score's own gap differs from the
-    // scan's, so its neighbouring staff would otherwise show through this staff's window.
-    const prev = digital.staves[k - 1];
+    return { sy, ty: scan.top - staff.y0 * sy };
+  });
+  // #8341: where to cut between staff k and k+1, in score px. The middle of the gap, unless a note
+  // sits past it (a treble note low on ledger lines, the score drawing its staves closer than the
+  // print): then the middle of the room left between the two staves' notes. Never past either
+  // staff's own lines, so a neighbour's lines can't show through.
+  const half = (k: number) => 0.55 * ((digital.staves[k].y1 - digital.staves[k].y0) / 4);
+  const ys = (k: number) => (digital.notes ?? []).filter((n) => n.staff === k + 1).map((n) => n.y);
+  const cuts = digital.staves.slice(0, -1).map((staff, k) => {
     const next = digital.staves[k + 1];
-    const top = k === 0 ? 0 : Math.max((scanStaves[k - 1].bottom + scan.top) / 2, ((prev.y1 + staff.y0) / 2) * sy + ty);
-    const bottom = k === scanStaves.length - 1
-      ? cropHeight
-      : Math.min((scan.bottom + scanStaves[k + 1].top) / 2, ((staff.y1 + next.y0) / 2) * sy + ty);
+    const mid = (staff.y1 + next.y0) / 2;
+    const low = Math.max(staff.y1, ...ys(k).map((y) => y + half(k)));
+    const high = Math.min(next.y0, ...ys(k + 1).map((y) => y - half(k + 1)));
+    if (low <= mid && mid <= high) return mid;
+    return low <= high ? (low + high) / 2 : mid; // crossing notes: no cut works; the check says so
+  });
+  // The cut, mapped by each staff's own fit; where those two overlap on the scan, split them at
+  // the scan's own gap middle (kept inside the overlap).
+  const scanCuts = cuts.map((c, k) => {
+    const a = c * vfit[k].sy + vfit[k].ty;
+    const b = c * vfit[k + 1].sy + vfit[k + 1].ty;
+    if (a <= b) return { above: a, below: b };
+    const split = Math.min(a, Math.max(b, (scanStaves[k].bottom + scanStaves[k + 1].top) / 2));
+    return { above: split, below: split };
+  });
+
+  const fits: StaffFit[] = scanStaves.flatMap((scan, k) => {
+    const staff = digital.staves[k];
+    const { sy, ty } = vfit[k];
+    const top = k === 0 ? 0 : scanCuts[k - 1].below;
+    const bottom = k === scanStaves.length - 1 ? cropHeight : scanCuts[k].above;
 
     const whole = { staff: k + 1, clip: { x: x0, y: top, w: x1 - x0, h: bottom - top }, sx, sy, tx: x0 - digital.x * sx, ty };
     // #5729: a line's first bar opens with clef and key. Their size follows the staff, not the
@@ -126,7 +152,23 @@ export function alignBar(
     return fail('the bar is too differently shaped to lay one over the other');
   }
 
-  return { measure, ok: true, fits };
+  // #8341 self-check: every notehead must show whole in its own staff's window, and in no other
+  // (there it would be drawn by the wrong staff's fit, in the wrong place).
+  const window = (k: number) => {
+    const top = k === 0 ? -Infinity : (scanCuts[k - 1].below - vfit[k].ty) / vfit[k].sy;
+    const bottom = k === scanStaves.length - 1 ? Infinity : (scanCuts[k].above - vfit[k].ty) / vfit[k].sy;
+    return { top, bottom };
+  };
+  const wrong = (digital.notes ?? []).some((n) => {
+    const own = n.staff - 1;
+    if (own < 0 || own >= scanStaves.length) return false;
+    const w = window(own);
+    if (n.y - half(own) < w.top - 0.5 || n.y + half(own) > w.bottom + 0.5) return true;
+    return scanStaves.some((_, k) => k !== own && n.y > window(k).top && n.y < window(k).bottom);
+  });
+  return wrong
+    ? { measure, ok: true, fits, check: 'notes cross between the staves, so the overlay may put some in the wrong place' }
+    : { measure, ok: true, fits };
 }
 
 function ordinal(value: number): string {
