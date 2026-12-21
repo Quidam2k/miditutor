@@ -1,33 +1,55 @@
-"""Status beacon for the MidiTutor tablet copy (#7132).
+"""Status beacon and read-only update channel for the MidiTutor tablet copy (#7132).
 
 The tablet page sends small JSON status posts (fetch mode no-cors,
 Content-Type text/plain) to POST /beacon. Each request is appended as one
 JSON line to the log file and summarised on stdout. GET /beacon/last?n=20
 returns the last n log lines as a JSON array.
 
+Update channel (read-only, bearer-token protected):
+    GET /tablet/manifest        -> <release_root>/current/manifest.txt
+    GET /tablet/file/<name>     -> a file listed in that manifest
+
+<release_root>/current.txt holds the name of the active release directory;
+it is re-read on every request so a rollback only needs to re-point it.
+The token is read from --token-file on every request; a missing or empty
+token file disables /tablet/* (503). The token is never logged or echoed.
+
 Run:
     python3 scripts/tablet_beacon.py [--port 8000] [--bind 0.0.0.0] [--log PATH]
+        [--release-root DIR] [--token-file PATH] [--allow-tailscale]
 
 Log: data/tablet_beacon.log under the repo root (parent of scripts/) by default.
 Only loopback and private (LAN) addresses are accepted; others get 403.
+Tailscale CGNAT (100.64.0.0/10) is accepted only with --allow-tailscale.
 The tablet build reads this beacon's URL from ~/.config/miditutor/beacon (scripts/build_web.ts).
 """
 import argparse
+import hmac
 import ipaddress
 import json
+import os
+import stat
 import threading
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 ROOT = Path(__file__).resolve().parent.parent
 MAX_BODY = 64 * 1024
+CHUNK = 64 * 1024
 LOCK = threading.Lock()
 LOG_PATH = ROOT / "data" / "tablet_beacon.log"
+DEFAULT_RELEASE_ROOT = ROOT / "data" / "tablet_release"
+DEFAULT_TOKEN_FILE = Path.home() / ".config" / "miditutor" / "tablet-token"
+TAILSCALE_NET = ipaddress.ip_network("100.64.0.0/10")
 
 
 class Handler(BaseHTTPRequestHandler):
+    RELEASE_ROOT = DEFAULT_RELEASE_ROOT
+    TOKEN_FILE = DEFAULT_TOKEN_FILE
+    ALLOW_TAILSCALE = False
+
     def log_message(self, fmt, *args):
         pass
 
@@ -36,7 +58,10 @@ class Handler(BaseHTTPRequestHandler):
             ip = ipaddress.ip_address(self.client_address[0])
         except ValueError:
             return False
-        return ip.is_loopback or ip.is_private
+        if ip.is_loopback or ip.is_private:
+            return True
+        # 100.64.0.0/10 is not is_private in Python 3.11, so Tailscale needs its own opt-in.
+        return self.ALLOW_TAILSCALE and ip in TAILSCALE_NET
 
     def _reply(self, code, body=None, ctype="application/json"):
         self.send_response(code)
@@ -97,6 +122,8 @@ class Handler(BaseHTTPRequestHandler):
         if not self._allowed():
             return self._reply(403)
         url = urlparse(self.path)
+        if url.path.startswith("/tablet/"):
+            return self._tablet(url.path)
         if url.path != "/beacon/last":
             return self._reply(404)
         try:
@@ -117,6 +144,130 @@ class Handler(BaseHTTPRequestHandler):
                 out.append({"bad": ln[:200]})
         self._reply(200, json.dumps(out).encode())
 
+    # ---- tablet update channel -------------------------------------------
+
+    def _tablet_log(self, kind, status, nbytes):
+        now = datetime.now().astimezone().isoformat(timespec="seconds")
+        print(f"{now} tablet {self.client_address[0]} {kind} {status} {nbytes}", flush=True)
+
+    def _tablet_fail(self, kind, status):
+        self.send_response(status)
+        if status == 401:
+            self.send_header("WWW-Authenticate", "Bearer")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+        self._tablet_log(kind, status, 0)
+
+    def _read_token(self):
+        try:
+            token = Path(self.TOKEN_FILE).read_text(encoding="utf-8").strip()
+        except (OSError, UnicodeDecodeError):
+            return None
+        return token or None
+
+    def _authorized(self, token):
+        header = self.headers.get("Authorization") or ""
+        if not header.startswith("Bearer "):
+            return False
+        supplied = header[len("Bearer "):].strip()
+        return hmac.compare_digest(supplied.encode("utf-8"), token.encode("utf-8"))
+
+    def _current_dir(self):
+        """Resolved <release_root>/<current.txt> directory, or None."""
+        try:
+            root = Path(self.RELEASE_ROOT).resolve()
+            name = (root / "current.txt").read_text(encoding="utf-8").strip()
+        except (OSError, UnicodeDecodeError):
+            return None
+        if not name or "\x00" in name:
+            return None
+        try:
+            cur = (root / name).resolve()
+        except (OSError, ValueError):
+            return None
+        if cur == root or not cur.is_relative_to(root) or not cur.is_dir():
+            return None
+        return cur
+
+    @staticmethod
+    def _manifest_names(data):
+        names = set()
+        for line in data.decode("utf-8", errors="replace").split("\n"):
+            parts = line.rstrip("\r").split("\t")
+            if parts[0] == "file" and len(parts) == 4:
+                names.add(parts[3])
+            elif parts[0] == "launcher" and len(parts) == 5:
+                names.add(parts[4])
+        return names
+
+    def _tablet(self, path):
+        if path == "/tablet/manifest":
+            kind = "manifest"
+        elif path.startswith("/tablet/file/"):
+            kind = "file"
+        else:
+            kind = "other"
+
+        token = self._read_token()
+        if token is None:
+            return self._tablet_fail(kind, 503)
+        if not self._authorized(token):
+            return self._tablet_fail(kind, 401)
+        if kind == "other":
+            return self._tablet_fail(kind, 404)
+
+        cur = self._current_dir()
+        if cur is None:
+            return self._tablet_fail(kind, 503)
+        try:
+            manifest = (cur / "manifest.txt").read_bytes()
+        except OSError:
+            return self._tablet_fail(kind, 503)
+
+        if kind == "manifest":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(manifest)))
+            self.end_headers()
+            self.wfile.write(manifest)
+            return self._tablet_log(kind, 200, len(manifest))
+
+        name = unquote(path[len("/tablet/file/"):])
+        if not name or "\x00" in name or name not in self._manifest_names(manifest):
+            return self._tablet_fail(kind, 404)
+        try:
+            target = (cur / name).resolve()
+        except (OSError, ValueError):
+            return self._tablet_fail(kind, 404)
+        if not target.is_relative_to(cur):
+            return self._tablet_fail(kind, 404)
+        try:
+            f = target.open("rb")
+        except OSError:
+            return self._tablet_fail(kind, 404)
+        sent = 0
+        status = 200
+        with f:
+            st = os.fstat(f.fileno())
+            if not stat.S_ISREG(st.st_mode):
+                return self._tablet_fail(kind, 404)
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(st.st_size))
+                self.end_headers()
+                remaining = st.st_size
+                while remaining > 0:
+                    chunk = f.read(min(CHUNK, remaining))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    sent += len(chunk)
+                    remaining -= len(chunk)
+            except OSError:  # client went away (Windows raises ConnectionAbortedError)
+                status = 499
+        self._tablet_log(kind, status, sent)
+
 
 def main():
     global LOG_PATH
@@ -124,8 +275,15 @@ def main():
     ap.add_argument("--port", type=int, default=8000)
     ap.add_argument("--log", default=str(LOG_PATH))
     ap.add_argument("--bind", default="0.0.0.0")
+    ap.add_argument("--release-root", default=str(DEFAULT_RELEASE_ROOT))
+    ap.add_argument("--token-file", default=str(DEFAULT_TOKEN_FILE))
+    ap.add_argument("--allow-tailscale", action="store_true",
+                    help="also accept clients in 100.64.0.0/10")
     args = ap.parse_args()
     LOG_PATH = Path(args.log)
+    Handler.RELEASE_ROOT = Path(args.release_root)
+    Handler.TOKEN_FILE = Path(args.token_file).expanduser()
+    Handler.ALLOW_TAILSCALE = bool(args.allow_tailscale)
     server = ThreadingHTTPServer((args.bind, args.port), Handler)
     print(f"tablet beacon on {args.bind}:{args.port}, log {LOG_PATH}", flush=True)
     try:

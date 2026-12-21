@@ -12,6 +12,9 @@
 # edits holds and fingering on the Mac, so Solace's copy goes stale), pulled read-only with scp
 # into out/web-pieces. If the Mac can't be reached it falls back to Solace's copy, LOUDLY.
 #   scripts/deploy_tablet.sh --build-only  pull + build, no tablet needed
+#   ... --publish  also publish the build for the tablet's own updater (#8339), after the
+#   tablet e2es pass on it (scripts/publish_tablet.py; rollback: publish_tablet.py rollback).
+#   Without --publish nothing is published. --build-only --publish needs no tablet.
 #
 # The tablet's adb serial comes from TABLET=<ip:5555>, else ~/.config/miditutor/tablet (one line,
 # kept off the repo: it is public). With the
@@ -25,12 +28,13 @@ DEST=/sdcard/MidiTutor
 URL="file://$DEST/index.html"
 export MSYS_NO_PATHCONV=1 # Git Bash would turn /sdcard/... into C:/Program Files/Git/sdcard/...
 
-build=1 open=1
+build=1 open=1 publish=0
 for arg in "$@"; do
   case "$arg" in
     --no-build) build=0 ;;
     --push-only) open=0 ;;
     --build-only) build=2 ;;
+    --publish) publish=1 ;;
     *) echo "unknown option: $arg" >&2; exit 2 ;;
   esac
 done
@@ -68,6 +72,7 @@ if [ "$build" != 2 ]; then
 fi
 
 if [ "$build" != 0 ]; then pull_mac_pieces; npm run build:web; fi
+[ "$publish" = 1 ] && .venv/Scripts/python.exe scripts/publish_tablet.py publish
 [ "$build" = 2 ] && exit 0
 [ -s out/web/index.html ] && [ -s out/web/pieces.js ] || { echo "out/web is not built" >&2; exit 1; }
 

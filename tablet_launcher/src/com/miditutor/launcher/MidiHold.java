@@ -164,6 +164,15 @@ public class MidiHold extends Service {
         startScan();
     }
 
+    // #8339: while the service runs, look for a newer tutor build every 6 h (the tap already checked).
+    private final Runnable updateTask = new Runnable() {
+        @Override
+        public void run() {
+            Updater.checkAsync(MidiHold.this, false);
+            mainHandler.postDelayed(this, Updater.EVERY_MS);
+        }
+    };
+
     private final Runnable stopTask = new Runnable() {
         @Override
         public void run() {
@@ -176,6 +185,7 @@ public class MidiHold extends Service {
         super.onCreate();
         midiManager = (MidiManager) getSystemService(Context.MIDI_SERVICE);
         if (midiManager != null) midiManager.registerDeviceCallback(deviceCallback, mainHandler);
+        mainHandler.postDelayed(updateTask, Updater.EVERY_MS);
     }
 
     @Override
