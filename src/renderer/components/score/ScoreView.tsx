@@ -33,6 +33,7 @@ import { hesitationMs, PACE_SAMPLES } from '../../engine/TrainingWheels';
 import { useMidiStore } from '../../store/useMidiStore';
 import { afterPaint } from '../../afterPaint';
 import { Spinner } from '../Spinner';
+import { startNote } from '../../engine/StartNote';
 import { ScoreFollower, ScoreStep, heldTies, soundUntil } from '../../engine/ScoreFollower';
 import { ExpressionTracker, describeMark, parseExpression, type ExpressionFinding } from '../../engine/Expression';
 import { PedalCoach } from '../../engine/PedalCoach';
@@ -4839,6 +4840,11 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
     }
   };
 
+  // #8380: why the cursor waits where it does, while it waits there.
+  const startF = followerRef.current;
+  const startWhy = status === 'ready' && startF && !showPhoto && !finished && !watching && !keeping && !block && !lesson && !looking
+    ? startNote(startF.steps, { index: startF.index, range: startF.range, lap: startF.lap }, staffCount < 2 ? 'both' : hand, loopBars)
+    : null;
   const loopBtn = loopOn ? 'bg-yellow-500 text-gray-950 hover:bg-yellow-400' : '';
 
   // #6062: which controls are ON, whether or not they are on the front row (the "N on" count on More).
@@ -4860,7 +4866,8 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
           {(['both', 'right', 'left'] as const).map((value) => (
             <button
               // #8336: say plainly what one hand means (Jarvis, plan-back 76161).
-              title={value === 'both' ? 'Both = the tutor waits for every note, both hands.'
+              title={staffCount === 1 ? 'This piece is written on one staff, so there are no hands to split.'
+                : value === 'both' ? 'Both = the tutor waits for every note, both hands.'
                 : value === 'left' ? "Left = only your left hand's notes; the tutor moves on without waiting for the right."
                   : "Right = only your right hand's notes; the tutor moves on without waiting for the left."}
               key={value}
@@ -4880,6 +4887,10 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
             </button>
           ))}
         </div>
+        {/* #8380: say it, not only on hover: the tablet has no hover. */}
+        {status === 'ready' && staffCount === 1 && (
+          <span className="ml-1 text-xs text-gray-400" data-testid="hand-why">One staff here, so there are no hands to split.</span>
+        )}
       </>
     ),
     layout: (
@@ -5551,6 +5562,26 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
         {looking && (
           <span data-testid="looking" className="pointer-events-none absolute right-2 top-full mt-1 rounded bg-sky-700 px-2 py-0.5 text-xs text-white">
             Looking — play or Esc to go back
+          </span>
+        )}
+        {/* #8380: floats over the score's top margin, so nothing moves when he plays his first note. */}
+        {startWhy && (
+          <span data-testid="start-note" className="absolute left-2 top-full mt-1 flex max-w-[calc(100%-1rem)] items-center gap-2 rounded bg-sky-900 px-2 py-1 text-sm text-white shadow">
+            {startWhy.text}
+            {startWhy.offer && (
+              <button
+                onClick={() => {
+                  if (startWhy.offer === 'whole') return applyLoop(null);
+                  setHand('both');
+                  reportEvent('hand', { hand: 'both', from: 'start-note' });
+                }}
+                title={startWhy.offer === 'both' ? 'Follow both hands, from the first note of the music.' : 'Turn the loop off and start at bar 1. Your bars are remembered.'}
+                data-testid="start-note-fix"
+                className="shrink-0 rounded bg-sky-500 px-2 py-1 font-medium text-gray-950 hover:bg-sky-400"
+              >
+                {startWhy.offer === 'both' ? 'Play both hands' : 'Play the whole piece'}
+              </button>
+            )}
           </span>
         )}
       <div className="flex flex-wrap items-center gap-2" data-testid="toolbar-row">
