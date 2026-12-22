@@ -19,7 +19,10 @@ export function FindPiece({ pieces, onPick }: { pieces: { id: string; label: str
           if (e.key === 'Enter' && found.length) {
             e.currentTarget.blur();
             pick(found[0].id);
-          } else if (e.key === 'Escape') setQuery('');
+          } else if (e.key === 'Escape' && query) {
+            e.stopPropagation(); // the Score tab's own Esc would turn his loop off
+            setQuery('');
+          }
         }}
         placeholder="Find a piece"
         aria-label="Find a piece"

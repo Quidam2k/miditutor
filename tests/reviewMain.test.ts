@@ -68,7 +68,7 @@ describe('Review', () => {
     expect((await review.list())[0]).toMatchObject({ homework: true, added: null }); // no added.json: nothing is made up
     await writeFile(file, JSON.stringify({ 'tiny.musicxml': '2026-10-25' }));
     await writeFile(path.join(lib, 'typed.musicxml'), SCORE);
-    const then = new Date('2026-12-01T12:00:00Z');
+    const then = new Date(2026, 11, 1, 21); // evening, local time: still that day
     await utimes(path.join(lib, 'typed.musicxml'), then, then);
     const day = Date.UTC(2026, 11, 1);
     expect((await review.list()).map((p) => [p.slug, p.homework, p.added])).toEqual([

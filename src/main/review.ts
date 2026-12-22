@@ -247,7 +247,9 @@ export class Review {
     if (!fresh.length) return added;
     for (const name of fresh) {
       const st = await fs.stat(path.join(this.cfg.library, name));
-      added[name] = new Date(Math.min(st.birthtimeMs || st.mtimeMs, st.mtimeMs)).toISOString().slice(0, 10);
+      const at = new Date(Math.min(st.birthtimeMs || st.mtimeMs, st.mtimeMs));
+      // The local day: by UTC, one added in the evening would say tomorrow.
+      added[name] = new Date(at.getTime() - at.getTimezoneOffset() * 60_000).toISOString().slice(0, 10);
     }
     await this.serial(() => writeJsonAtomic(file, sortKeys(added)));
     return added;

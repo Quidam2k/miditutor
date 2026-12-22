@@ -56,6 +56,18 @@ def score_search(page, tag, shots):
     found.locator("button").first.click()
     page.wait_for_function("() => document.querySelector('[data-testid=piece-select]').value === 'file:the-stormy-sea.musicxml'", timeout=20000)
     check(True, f"{tag} score: a tap opens it")
+    page.wait_for_function(f"() => {LATEST}?.status === 'ready'", timeout=60000)
+    loop = page.locator("[data-testid=loop-bars]")
+    loop.click()
+    page.wait_for_timeout(300)
+    on = loop.get_attribute("class")
+    box.fill("the")
+    box.press("Escape")
+    page.wait_for_timeout(300)
+    kept = loop.get_attribute("class") == on
+    page.keyboard.press("Escape")  # the box is empty now: Esc means the loop again
+    page.wait_for_timeout(300)
+    check(kept and loop.get_attribute("class") != on, f"{tag} score: Escape in the box leaves the loop on")
 
 
 def review_list(page, tag, shots):
