@@ -8,6 +8,7 @@
 // the desk's pushes keep in ~/MidiTutor Pieces: it never runs python or writes the
 // logs; his actions go to review/outbox.jsonl, which the desk pulls over ssh every
 // 2 minutes while it is open, then pushes the results back.
+import { addedAt, homeworkFiles } from '../shared/pieceList';
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
@@ -27,6 +28,8 @@ export interface ReviewConfig {
   backup?: string;
   /** Pinocchio's copy: his actions go to the outbox for the desk to pull. */
   mirror?: boolean;
+  /** The "MidiTutor Review" shortcut (--start-review): open on the Review tab (#8269). */
+  startHere?: boolean;
   /** Desk only: the ssh destination whose outbox it pulls (and pushes results to). */
   pinocchio?: string;
 }
@@ -52,6 +55,7 @@ export function reviewConfig(argv: string[], appPath: string): ReviewConfig | nu
     scripts: option(argv, 'review-scripts', 'MIDITUTOR_REVIEW_SCRIPTS') ?? path.join(appPath, 'scripts'),
     backup: option(argv, 'review-backup', 'MIDITUTOR_REVIEW_BACKUP'),
     pinocchio: option(argv, 'review-pinocchio', 'MIDITUTOR_REVIEW_PINOCCHIO'),
+    startHere: argv.includes('--start-review'),
   };
 }
 
@@ -119,6 +123,10 @@ export interface ReviewPieceSummary {
   confirmed: number;
   openMarks: number;
   verified: boolean;
+  /** Named in the newest homework (#8269). */
+  homework: boolean;
+  /** When it joined the library (added.json), in ms; null when it isn't there. */
+  added: number | null;
 }
 
 export interface ReviewPiece {
@@ -166,6 +174,10 @@ export class Review {
     return this.cfg.library;
   }
 
+  get startHere() {
+    return !!this.cfg.startHere;
+  }
+
   get mirror() {
     return !!this.cfg.mirror;
   }
@@ -192,8 +204,11 @@ export class Review {
     const lib = this.cfg.library;
     if (this.mirror) await this.serial(() => this.pruneOutbox());
     const trust = await this.readTrust();
+    const homework = homeworkFiles(await this.readJson(path.join(lib, 'homework.json')));
+    const names = (await fs.readdir(lib)).sort();
+    const added = await this.addedDates(names);
     const out: ReviewPieceSummary[] = [];
-    for (const name of (await fs.readdir(lib)).sort()) {
+    for (const name of names) {
       const m = /^([a-z0-9][a-z0-9-]*)\.musicxml$/.exec(name);
       if (!m) continue;
       const slug = m[1];
@@ -210,12 +225,32 @@ export class Review {
           confirmed: Object.keys(piece.state.confirmed).length,
           openMarks: piece.state.marks.filter((mk) => mk.status === 'open').length,
           verified: piece.state.verified,
+          homework: homework.has(name),
+          added: addedAt(added, name),
         });
       } catch (err) {
         console.warn(`[review] ${slug}: ${(err as Error).message}`);
       }
     }
     return out;
+  }
+
+  /**
+   * added.json (#8269): when each score joined the library. The desk writes down a score it has not seen
+   * before, today, while its file time still says so: a later repair resets that time.
+   */
+  private async addedDates(names: string[]): Promise<Record<string, unknown> | null> {
+    const file = path.join(this.cfg.library, 'added.json');
+    const added = await this.readJson<Record<string, unknown>>(file);
+    if (!added || this.mirror) return added;
+    const fresh = names.filter((n) => /^[a-z0-9][a-z0-9-]*\.musicxml$/.test(n) && !(n in added));
+    if (!fresh.length) return added;
+    for (const name of fresh) {
+      const st = await fs.stat(path.join(this.cfg.library, name));
+      added[name] = new Date(Math.min(st.birthtimeMs || st.mtimeMs, st.mtimeMs)).toISOString().slice(0, 10);
+    }
+    await this.serial(() => writeJsonAtomic(file, sortKeys(added)));
+    return added;
   }
 
   async piece(slug: string): Promise<ReviewPiece> {

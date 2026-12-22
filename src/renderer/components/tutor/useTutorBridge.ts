@@ -57,7 +57,7 @@ interface TutorBridge {
   controlUsageLoad?: () => Promise<unknown>;
   controlUsageSave?: (record: unknown) => void;
   /** Scan review (#9664): null unless the desk app was started with a review library. */
-  reviewInfo?: () => Promise<{ library: string } | null>;
+  reviewInfo?: () => Promise<{ library: string; startHere?: boolean } | null>;
 }
 
 declare global {

@@ -5,6 +5,7 @@
 // browser's localStorage. Everything that writes to his pieces folder (finger saves,
 // mixes, binder print, recorder, the tutor invite) is left out: the app already
 // hides or explains those when the bridge has no such call. Scan review works offline (#8260).
+import { addedAt, homeworkFiles } from '../shared/pieceList';
 import { foldReview, type Layout, type MarkCheck, type ReviewEvent } from '../shared/review';
 
 export type Baked = {
@@ -12,6 +13,7 @@ export type Baked = {
   pieces?: unknown[];
   homework?: unknown;
   notebook?: unknown[];
+  added?: unknown; // added.json (#8269)
   beacon?: string; // status beacon URL on the home LAN (#7132), baked at build time
   review?: Record<string, { sha: string; layout: Layout; events: ReviewEvent[]; trust: unknown }>; // #8260
 };
@@ -152,6 +154,7 @@ function cropsFor(slug: string): Promise<Record<string, string>> {
 
 export function reviewBridge(baked: Baked) {
   const review = baked.review ?? {};
+  const homework = homeworkFiles(baked.homework);
   const pieces = (baked.pieces ?? []) as { file: string; title: string; musicxml: string }[];
 
   const pieceOf = (slug: string) => {
@@ -191,6 +194,8 @@ export function reviewBridge(baked: Baked) {
             confirmed: Object.keys(p.state.confirmed).length,
             openMarks: p.state.marks.filter((m) => m.status === 'open').length,
             verified: p.state.verified,
+            homework: homework.has(`${slug}.musicxml`),
+            added: addedAt(baked.added, `${slug}.musicxml`),
           }];
         } catch {
           return [];

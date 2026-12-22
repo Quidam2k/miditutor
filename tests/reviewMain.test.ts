@@ -1,10 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { existsSync } from 'node:fs';
-import { cp, mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { cp, mkdtemp, mkdir, readFile, rm, utimes, writeFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
-import { Remote, Review } from '../src/main/review';
+import { Remote, Review, reviewConfig } from '../src/main/review';
 
 const SCORE = '<?xml version="1.0"?><score-partwise><work><work-title>Tiny</work-title></work><part id="P1"/></score-partwise>\n';
 const sha = createHash('sha256').update(SCORE).digest('hex');
@@ -60,6 +60,30 @@ describe('Review', () => {
     const piece = await review.ensureLayout('typed-by-hand');
     expect(piece.layout).toBeNull();
     expect(piece.title).toBe('Typed By Hand');
+  });
+
+  it('marks homework pieces, and writes down a new score\'s date once so a repair cannot reset it (#8269)', async () => {
+    const file = path.join(lib, 'added.json');
+    await writeFile(path.join(lib, 'homework.json'), JSON.stringify({ items: [{ kind: 'piece', file: 'tiny.musicxml' }] }));
+    expect((await review.list())[0]).toMatchObject({ homework: true, added: null }); // no added.json: nothing is made up
+    await writeFile(file, JSON.stringify({ 'tiny.musicxml': '2026-10-25' }));
+    await writeFile(path.join(lib, 'typed.musicxml'), SCORE);
+    const then = new Date('2026-12-01T12:00:00Z');
+    await utimes(path.join(lib, 'typed.musicxml'), then, then);
+    const day = Date.UTC(2026, 11, 1);
+    expect((await review.list()).map((p) => [p.slug, p.homework, p.added])).toEqual([
+      ['tiny', true, Date.UTC(2026, 9, 25)], ['typed', false, day],
+    ]);
+    await writeFile(path.join(lib, 'typed.musicxml'), SCORE.replace('Tiny', 'Repaired'));
+    expect((await review.list())[1].added).toBe(day);
+    expect(JSON.parse(await readFile(file, 'utf8'))).toEqual({ 'tiny.musicxml': '2026-10-25', 'typed.musicxml': '2026-12-01' });
+  });
+
+  it('only the Review shortcut opens on Review (#8269)', () => {
+    expect(reviewConfig(['--review-library=x', '--start-review'], '.')?.startHere).toBe(true);
+    expect(reviewConfig(['--review-library=x'], '.')?.startHere).toBe(false);
+    expect(reviewConfig(['--start-review'], '.')).toBeNull();
+    expect(review.startHere).toBe(false);
   });
 
   it('confirming every line writes "Verified by you" and a new mark restores the audit badge', async () => {

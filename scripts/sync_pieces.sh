@@ -5,7 +5,7 @@
 # after adding or fixing a piece. The scores are copyrighted: they live in the local
 # score library and are never committed. Only top-level *.musicxml/*.mxl (plus
 # trust.json, the per-score badges, #9644, and versions.json, which groups one song's
-# Easy / Harder / My mix files, #9627) are copied; the scanner's omr-*/ working
+# Easy / Harder / My mix files, #9627, and added.json, when each piece was added, #8269) are copied; the scanner's omr-*/ working
 # folders, partial/ pages and *.pre-annotate.musicxml backups are skipped.
 #
 # Newer wins (#6390): a file is copied only when the destination lacks it or has an
@@ -35,7 +35,7 @@ for f in "$LIBRARY"/*.musicxml "$LIBRARY"/*.mxl; do
   [[ $f == *.pre-* || $f == *-my-mix.* ]] || files+=("$f")
 done
 (( ${#files[@]} )) || { echo "No scores in $LIBRARY." >&2; exit 1; }
-for extra in trust.json versions.json; do
+for extra in trust.json versions.json added.json; do
   [[ -f "$LIBRARY/$extra" ]] && files+=("$LIBRARY/$extra")
 done
 

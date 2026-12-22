@@ -68,6 +68,14 @@ describe('tablet review bridge', () => {
     expect(outbox()).toHaveLength(0);
   });
 
+  it('knows the homework pieces and when each was added (#8269)', async () => {
+    const [tune] = await reviewBridge({
+      ...baked(), homework: { items: [{ kind: 'piece', file: 'tune.musicxml' }] }, added: { 'tune.musicxml': '2026-12-17' },
+    }).reviewList();
+    expect(tune).toMatchObject({ homework: true, added: Date.UTC(2026, 11, 17) });
+    expect((await reviewBridge(baked()).reviewList())[0]).toMatchObject({ homework: false, added: null });
+  });
+
   it('counts an event once when it was sent home and baked back', async () => {
     await reviewBridge(baked()).reviewAppend('tune', { kind: 'mark', system: 0, measure: 1, staff: null, note: '' });
     const [line] = outbox();

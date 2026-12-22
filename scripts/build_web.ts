@@ -96,7 +96,8 @@ async function bakePieces(): Promise<{ count: number; bytes: number }> {
     || (await fs.readFile(path.join(os.homedir(), '.config', 'miditutor', 'beacon'), 'utf8').catch(() => '')).trim()
     || undefined;
   const review = await bakeReview(new Set(pieces.map((p) => p.file)));
-  const data = { builtAt: new Date().toISOString(), pieces, homework, notebook, beacon, review };
+  const added = await readJson(path.join(piecesDir, 'added.json')); // #8269: Review's "Recently added"
+  const data = { builtAt: new Date().toISOString(), pieces, homework, notebook, added, beacon, review };
   const js = `window.__TUTOR_WEB__ = ${JSON.stringify(data)};\n`;
   await fs.writeFile(path.join(outDir, 'pieces.js'), js, 'utf8');
   // #8301: names this build; an open tutor tab reads it on coming back into view and reloads when it differs.

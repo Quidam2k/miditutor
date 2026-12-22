@@ -40,7 +40,7 @@ def ps(script: str, *args: str) -> str:
 def flags() -> str:
     return " ".join([f'--review-library="{LIBRARY}"', f'--review-python="{REPO / ".venv" / "Scripts" / "python.exe"}"',
                      f'--review-scripts="{REPO / "scripts"}"', f'--review-backup="{BACKUP}"',
-                     f'--review-pinocchio={PINOCCHIO}'])
+                     f'--review-pinocchio={PINOCCHIO}', "--start-review"])
 
 
 def main() -> int:

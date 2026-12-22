@@ -34,6 +34,8 @@ import { useMidiStore } from '../../store/useMidiStore';
 import { afterPaint } from '../../afterPaint';
 import { Spinner } from '../Spinner';
 import { startNote } from '../../engine/StartNote';
+import { FindPiece } from './FindPiece';
+import { compareTitles } from '../../../shared/pieceList';
 import { ScoreFollower, ScoreStep, heldTies, soundUntil } from '../../engine/ScoreFollower';
 import { ExpressionTracker, describeMark, parseExpression, type ExpressionFinding } from '../../engine/Expression';
 import { PedalCoach } from '../../engine/PedalCoach';
@@ -122,9 +124,7 @@ interface Piece {
 const ADD_FROM_FILE = '__add-from-file';
 // One order for the piece list (#9611): alphabetical by the shown title, ignoring
 // case and leading punctuation ('O Sole Mio files under O); "The" is not stripped.
-const sortKey = (label: string) => label.replace(/^[^\p{L}\p{N}]+/u, '');
-const byTitle = (a: Piece, b: Piece) =>
-  sortKey(a.label).localeCompare(sortKey(b.label), undefined, { sensitivity: 'base', numeric: true });
+const byTitle = (a: Piece, b: Piece) => compareTitles(a.label, b.label);
 
 const PIECES: Piece[] = [
   { id: 'minuet', label: 'Minuet in G (simplified) — Petzold', xml: minuetXml, targetBpm: 100 },
@@ -4840,6 +4840,15 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
     }
   };
 
+  const pickPiece = (id: string) => {
+    cancelOpenRef.current();
+    setOpening(allPieces.find((p) => p.id === id)?.label ?? '');
+    const from = pieceId;
+    cancelOpenRef.current = afterPaint(() => {
+      setOpening(null);
+      setPieceId((cur) => (cur === from ? id : cur)); // a piece pushed meanwhile wins
+    });
+  };
   // #8380: why the cursor waits where it does, while it waits there.
   const startF = followerRef.current;
   const startWhy = status === 'ready' && startF && !showPhoto && !finished && !watching && !keeping && !block && !lesson && !looking
@@ -5595,14 +5604,7 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
             if (e.target.value === ADD_FROM_FILE) {
               if (!arrowPickRef.current) void openPiece();
             } else {
-              const id = e.target.value;
-              cancelOpenRef.current();
-              setOpening(allPieces.find((p) => p.id === id)?.label ?? '');
-              const from = pieceId;
-              cancelOpenRef.current = afterPaint(() => {
-                setOpening(null);
-                setPieceId((cur) => (cur === from ? id : cur)); // a piece pushed meanwhile wins
-              });
+              pickPiece(e.target.value);
             }
           }}
           title="The piece to practise. The last entry adds a piece from a file on this computer."
@@ -5631,6 +5633,7 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
             </option>
           )}
         </select>
+        <FindPiece pieces={pieces} onPick={pickPiece} />
         <button
           onClick={() => toggleFavorite(piece.label)}
           aria-pressed={favorites.includes(piece.label)}
@@ -5645,7 +5648,7 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
           onClick={() => setFavoritesOnly(!favoritesOnly)}
           disabled={favoritePieces.length === 0}
           aria-pressed={favoritesOnly}
-          title="List only your favorites"
+          title={favoritePieces.length ? 'List only your favorites' : 'Nothing to list yet: star a piece first (☆)'}
           data-testid="favorites-only"
           className={`${btn} ${favoritesOnly && favoritePieces.length ? 'ring-2 ring-yellow-400' : ''}`}
         >

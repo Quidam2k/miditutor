@@ -1,3 +1,4 @@
+import { compareTitles, matchesSearch } from '../../../shared/pieceList';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { OpenSheetMusicDisplay } from 'opensheetmusicdisplay';
 import {
@@ -39,6 +40,10 @@ interface Summary {
   confirmed: number;
   openMarks: number;
   verified: boolean;
+  /** Named in the newest homework (#8269). */
+  homework?: boolean;
+  /** When it joined the library, in ms; null when nobody knows. */
+  added?: number | null;
 }
 
 interface Piece {
@@ -92,7 +97,7 @@ const LEARNING = ['o-from-o', 'the-stormy-sea', 'sorcerers-apprentice', 'let-me-
 
 const trustRank = (s: Summary) => (s.trust?.status === 'issues' ? 0 : s.trust?.status === 'checked' || s.trust?.status === 'verified' ? 2 : 1);
 const matchRank = (s: Summary) => (s.match === 'exact' ? 2 : s.match === 'partial' ? 1 : 0);
-const byTitle = (a: Summary, b: Summary) => a.title.localeCompare(b.title, undefined, { numeric: true });
+const byTitle = (a: Summary, b: Summary) => compareTitles(a.title, b.title);
 
 function worstFirst(a: Summary, b: Summary): number {
   return (
@@ -105,12 +110,25 @@ function worstFirst(a: Summary, b: Summary): number {
 }
 
 function learningFirst(list: Summary[], favorites: string[]): Summary[] {
-  const learning = LEARNING.flatMap((slug) => list.filter((s) => s.slug === slug));
-  const rest = list.filter((s) => !LEARNING.includes(s.slug));
+  const homework = list.filter((s) => s.homework).sort(byTitle);
+  const learning = LEARNING.flatMap((slug) => list.filter((s) => s.slug === slug && !s.homework));
+  const rest = list.filter((s) => !s.homework && !LEARNING.includes(s.slug));
   const favs = rest.filter((s) => favorites.includes(s.title)).sort(byTitle);
-  const others = rest.filter((s) => !favorites.includes(s.title)).sort(worstFirst);
-  return [...learning, ...favs, ...others];
+  const others = rest.filter((s) => !favorites.includes(s.title)).sort(byTitle);
+  return [...homework, ...learning, ...favs, ...others];
 }
+
+// #8269 (Todd msg 79328: the sorting was "mystifying"): each order says what it does.
+const SORTS = {
+  learning: { label: 'Learning now', says: 'Your homework and the pieces you are learning, then your starred ones, then the rest A to Z.',
+    order: learningFirst },
+  worst: { label: 'Needs checking most', says: 'The scores most likely to have mistakes in them come first. The ones you verified are at the end.',
+    order: (list: Summary[]) => [...list].sort(worstFirst) },
+  recent: { label: 'Recently added', says: 'The newest pieces come first.',
+    order: (list: Summary[]) => [...list].sort((a, b) => (b.added ?? 0) - (a.added ?? 0) || byTitle(a, b)) },
+  az: { label: 'A to Z', says: 'By title. "The Entertainer" is under T.', order: (list: Summary[]) => [...list].sort(byTitle) },
+} satisfies Record<string, { label: string; says: string; order: (list: Summary[], favorites: string[]) => Summary[] }>;
+type SortMode = keyof typeof SORTS;
 
 function summaryTrust(s: Summary): PieceTrust | undefined {
   if (s.verified) return { status: 'verified', note: s.trust?.note ?? '' };
@@ -1547,12 +1565,11 @@ function BarRender({ label, xml, measure }: { label: string; xml: string; measur
 
 // ---- list view ----
 
-type SortMode = 'learning' | 'worst';
-
 function ReviewList({ sort, onSort, onOpen }: { sort: SortMode; onSort: (s: SortMode) => void; onOpen: (slug: string) => void }) {
   const favorites = useSettingsStore((s) => s.favoritePieces);
   const [list, setList] = useState<Summary[] | null>(null);
   const [error, setError] = useState('');
+  const [query, setQuery] = useState('');
 
   // Mounted fresh each time the list is shown, so this reloads every time.
   useEffect(() => {
@@ -1572,8 +1589,8 @@ function ReviewList({ sort, onSort, onOpen }: { sort: SortMode; onSort: (s: Sort
   }, []);
 
   const shown = useMemo(
-    () => (list ? (sort === 'learning' ? learningFirst(list, favorites) : [...list].sort(worstFirst)) : []),
-    [list, sort, favorites],
+    () => (list ? SORTS[sort].order(list, favorites).filter((s) => matchesSearch(s.title, query)) : []),
+    [list, sort, favorites, query],
   );
 
   const toggle = (mode: SortMode) =>
@@ -1582,16 +1599,27 @@ function ReviewList({ sort, onSort, onOpen }: { sort: SortMode; onSort: (s: Sort
   return (
     <div className="mx-auto max-w-3xl" data-testid="review-list">
       <h2 className="mb-3 text-xl font-semibold">Review</h2>
-      <div className="mb-4 flex gap-2">
-        <button title="Put the pieces you are still learning at the top of the list." data-testid="review-sort-learning" onClick={() => onSort('learning')} className={toggle('learning')}>
-          Learning first
-        </button>
-        <button title="Put the scores that most need checking at the top of the list." data-testid="review-sort-worst" onClick={() => onSort('worst')} className={toggle('worst')}>
-          Worst first
-        </button>
+      <div className="mb-2 flex flex-wrap items-center gap-2">
+        <input
+          type="search"
+          value={query}
+          onChange={(e) => setQuery(e.target.value)}
+          placeholder="Find a piece"
+          aria-label="Find a piece"
+          title="Type any part of a title to shorten the list."
+          data-testid="review-search"
+          className="w-48 rounded-md border border-gray-700 bg-gray-900 px-2 py-1 text-sm text-gray-200"
+        />
+        {(Object.keys(SORTS) as SortMode[]).map((mode) => (
+          <button key={mode} title={SORTS[mode].says} aria-pressed={sort === mode} data-testid={`review-sort-${mode}`} onClick={() => onSort(mode)} className={toggle(mode)}>
+            {SORTS[mode].label}
+          </button>
+        ))}
       </div>
+      <p className="mb-4 text-sm text-gray-400" data-testid="review-sort-says">{SORTS[sort].says}</p>
       {error && <p className="text-red-400" data-testid="review-error">{error}</p>}
       {!list && !error && <p className="text-gray-400">Loading…</p>}
+      {list && !shown.length && query.trim() && <p className="text-gray-400" data-testid="review-none">No piece has “{query.trim()}” in its title.</p>}
       <div className="space-y-1">
         {shown.map((s) => (
           <button title="Open this score to review it against the scan."
@@ -1613,6 +1641,7 @@ function ReviewList({ sort, onSort, onOpen }: { sort: SortMode; onSort: (s: Sort
               {s.openMarks > 0 && ` · ${s.openMarks} flagged bar${s.openMarks === 1 ? '' : 's'}`}
               {s.match === 'partial' && " · some lines don't line up"}
               {s.scan === false ? ' · no scan to compare' : (s.match === 'none' || s.match === null) && ' · scan not lined up'}
+              {sort === 'recent' && (s.added ? ` · added ${new Date(s.added).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' })}` : ' · date not known')}
             </div>
           </button>
         ))}

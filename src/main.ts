@@ -484,7 +484,7 @@ const startTutorApi = () => {
   const review = reviewCfg
     ? new Review(reviewCfg, deskCfg?.pinocchio ? sshRemote(deskCfg.pinocchio, deskCfg.library) : null)
     : null;
-  handle('review:info', () => (review ? { library: review.library, mirror: review.mirror } : null));
+  handle('review:info', () => (review ? { library: review.library, mirror: review.mirror, startHere: review.startHere } : null));
   if (review) {
     handle('review:list', () => review.list());
     handle('review:piece', (_e, slug: string) => review.ensureLayout(slug));

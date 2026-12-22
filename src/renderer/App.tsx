@@ -54,7 +54,10 @@ export function App() {
   const mainRef = useRef<HTMLElement>(null);
   const [reviewOn, setReviewOn] = useState(false);
   useEffect(() => {
-    window.tutorBridge?.reviewInfo?.().then((info) => setReviewOn(info !== null), () => undefined);
+    window.tutorBridge?.reviewInfo?.().then((info) => {
+      setReviewOn(info !== null);
+      if (info?.startHere) setView('review'); // #8269: the "MidiTutor Review" icon
+    }, () => undefined);
   }, []);
   const tabs = reviewOn ? [...TABS, REVIEW_TAB] : TABS;
   const cancelGoRef = useRef<() => void>(() => undefined);
