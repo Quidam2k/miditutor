@@ -190,6 +190,41 @@ def tuplet_flags(score, flag):
                      f"voice {voice} holds {held} but fills the bar ({expected}) without its triplets")
 
 
+def start_flags(score, fills, flag):
+    """#8380: does the piece start where the page does? Notes for a person to check against the scan:
+    many are genuine pickups, so none is in VERDICT_RULE and none moves a trust badge.
+
+    start_silent  nothing sounds on beat 1 of bar 1
+    start_short   bar 1 is short and the last bar doesn't make up the difference
+    start_padded  bar 1's notes end before a resting voice does (omr_fix fit_pickup_rest mends it)
+    start_hand    one hand comes in after the other; Right or Left alone then starts there
+    """
+    first = {}
+    for index, measure in enumerate(score.measures, 1):
+        for note in measure["notes"]:
+            if note["pitch"] is not None and note["onset"] is not None and not note["tied_into"]:
+                place = (index, note["onset"])
+                first[note["staff"]] = min(first.get(note["staff"], place), place)
+    if not first:
+        return
+    opening = min(first.values())
+    if opening != (1, 0):
+        flag(1, None, "start_silent", f"first note is in bar {opening[0]}, {opening[1]} quarters in")
+    for staff, place in sorted(first.items()):
+        if place != opening:
+            flag(1, staff, "start_hand", f"staff {staff} starts in bar {place[0]}, {place[1]} quarters in")
+    bar, held = bar_quarters(score.measures[0]), max(fills[0].values(), default=0)
+    last = max(fills[-1].values(), default=0)
+    tolerance = Fraction(1, 64)
+    if bar and held < bar - tolerance and abs(held + last - bar) > tolerance:
+        flag(1, None, "start_short", f"bar 1 holds {held} of {bar} quarters; last bar holds {last}")
+    sounding = {(str(n["staff"]), _text(n["element"], "voice", "1")) for n in score.measures[0]["notes"] if n["pitch"] is not None}
+    notes = max((v for k, v in fills[0].items() if k in sounding), default=0)
+    rests = max((v for k, v in fills[0].items() if k not in sounding), default=0)
+    if notes and min(rests, bar or rests) > notes + tolerance:
+        flag(1, None, "start_padded", f"notes end after {notes} quarters but a rest lasts {rests}")
+
+
 # #8342: a major 10th (16 semitones) is the widest chord one hand is asked to hold, and four or
 # more notes at once fit only within a 9th (14): Love Dance bar 14's G4 B4 G5 B5 is a 10th, but unplayable.
 HAND_SPAN = 16
@@ -277,6 +312,7 @@ def lint_score(score):
                          note_name(value) + " start without matching stop in next 8 notes")
                 pending[value] += 1
     tuplet_flags(score, flag)
+    start_flags(score, fills, flag)
     # The bar content the piece usually has vs its declared meter: a misread time signature. #9625
     declared = Counter(bar_quarters(m) for m in score.measures)
     usual = Counter(v for f in fills for v in f.values())
@@ -806,7 +842,7 @@ def main(argv=None):
         else:
             selected = set(args.only.split(",")) if args.only else None
             files = sorted(p for p in args.library.glob("*.musicxml")
-                           if not p.name.endswith((".pre-annotate.musicxml", ".omr-raw.musicxml"))
+                           if not p.name.endswith(".omr-raw.musicxml") and ".pre-" not in p.name  # backups
                            and (selected is None or p.stem in selected))
             protected = list(args.library.glob("*.musicxml")) + list(args.library.glob("pages/**/*.png"))
             if args.command == "compare":

@@ -36,7 +36,7 @@ def open_piece(page, piece: str | None) -> None:
     if piece:
         page.get_by_text(piece, exact=False).first.click()
     else:
-        opener.first.click()
+        opener.filter(has_not_text="no scan to compare").first.click()  # the list may lead with an unscanned piece
     page.wait_for_selector("[data-testid=review-scan-overlay]", timeout=30000)
 
 
