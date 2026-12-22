@@ -1,10 +1,12 @@
 """Apply reviewed repairs to one MusicXML score.
 
 Ops: set_time, set_key, delete_measure, replace_measure, split_measure, transpose_note,
-delete_note, move_staff, add_tie, drop_tuplet. Measure references are original, one-based positions.
+delete_note, move_staff, add_tie, drop_tuplet, fit_pickup_rest. Measure references are original, one-based positions.
 add_tie (#5085): {"op": "add_tie", "measure": 5, "staff": 1, "pitch": "C5", "nth": 3, "to_measure": 6}
 ties the nth (default 1) note of that pitch in the measure to the next note of the same pitch: the first
 one in to_measure, or when to_measure is left out the next one in the same measure.
+fit_pickup_rest (#8380) shortens a resting hand's whole-bar rest in a pickup bar to the length of the
+notes beside it. Only rest durations change: no note, onset, bar number or bar count.
 drop_tuplet restores written lengths and adjusts backups for one staff and optional voice.
 apply_edits returns a repaired copy; its input tree is never modified.
 """
@@ -33,7 +35,7 @@ VALUES = [("whole", Fraction(4)), ("half", Fraction(2)), ("quarter", Fraction(1)
           ("eighth", Fraction(1, 2)), ("16th", Fraction(1, 4)),
           ("32nd", Fraction(1, 8)), ("64th", Fraction(1, 16))]
 OPS = {"set_time", "set_key", "delete_measure", "replace_measure", "split_measure",
-       "transpose_note", "delete_note", "move_staff", "add_tie", "drop_tuplet"}
+       "transpose_note", "delete_note", "move_staff", "add_tie", "drop_tuplet", "fit_pickup_rest"}
 
 
 def _positive(value, label):
@@ -439,6 +441,46 @@ def _drop_tuplet(root, measure, edit):
     return "; ".join(details) or f"no matching triplet notes on staff {staff}"
 
 
+def _fit_pickup_rest(measure):
+    """#8380: each voice that is one lone rest longer than the bar's notes gets the notes' length.
+
+    The page prints a whole rest under a pickup, and homr stores it at full length, so the bar lasts
+    a full bar. The <backup> after
+    the rest shrinks by as much, so whatever follows keeps its place.
+    """
+    cursor = end = 0
+    voices = {}
+    for element in measure:
+        name = _name(element)
+        if name in ("backup", "forward"):
+            cursor += int(_text(element, "duration")) * (-1 if name == "backup" else 1)
+        elif name == "note" and _child(element, "grace") is None and _child(element, "chord") is None:
+            voices.setdefault((_text(element, "staff", "1"), _text(element, "voice", "1")), []).append((cursor, element))
+            cursor += int(_text(element, "duration"))
+            if _child(element, "rest") is None:
+                end = max(end, cursor)
+    if not end:
+        raise ValueError("no notes in this bar to fit the rest to")
+    changed = []
+    for (staff, _), notes in voices.items():
+        start, note = notes[0]
+        length = int(_text(note, "duration"))
+        if len(notes) > 1 or start or _child(note, "rest") is None or length <= end:
+            continue
+        after = list(measure)[list(measure).index(note) + 1:]
+        back = next((e for e in after if _name(e) in ("backup", "forward", "note")), None)
+        if back is not None:
+            step = int(_text(back, "duration")) - (length - end) if _name(back) == "backup" else -1
+            if step < 0:
+                raise ValueError("the rest is not followed by a long enough backup")
+            _child(back, "duration").text = str(step)
+        _child(note, "duration").text = str(end)
+        changed.append(f"staff {staff} rest {length} -> {end}")
+    if not changed:
+        raise ValueError("no lone rest longer than the notes")
+    return ", ".join(changed)
+
+
 def _move(root, measures, edit, log):
     source = _positive(edit["from_staff"], "from_staff")
     target = _positive(edit["to_staff"], "to_staff")
@@ -548,6 +590,8 @@ def apply_edits(root, edits, log=lambda message: None):
                 detail = "replaced" if op == "replace_measure" else "split into two measures"
             elif op == "drop_tuplet":
                 detail = _drop_tuplet(root, measure, edit)
+            elif op == "fit_pickup_rest":
+                detail = _fit_pickup_rest(measure)
             elif op == "add_tie":
                 to = edit.get("to_measure")
                 if to is not None and not 1 <= _positive(to, "to_measure") <= len(original):

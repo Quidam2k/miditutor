@@ -343,3 +343,51 @@ def test_drop_tuplet_rejects_a_mismatched_backup_before_another_staff():
     _measures(root)[0].find("backup/duration").text = "12"
     with pytest.raises(ValueError, match="cannot re-align the backup after staff 1 voice 1"):
         omr_fix.apply_edits(root, [{"op": "drop_tuplet", "measure": 1, "staff": 1}])
+
+
+# --- fit_pickup_rest (#8380) ---
+
+def _pickup(first, second, backup):
+    bar = _measure(1, first, second, first=True).replace("<backup><duration>8<", f"<backup><duration>{backup}<")
+    return HEADER + bar + _measure(2, _note("E4", 4, 1), _note("C3", 4, 2, voice=5)) + FOOTER
+
+
+def _notes_in(measure):
+    return [(n.findtext("pitch/step"), n.findtext("duration"), n.findtext("staff")) for n in measure.iter("note")]
+
+
+def test_fit_pickup_rest_shortens_only_the_rest():
+    root = _root(_pickup(_note("C4", 1, 1), _note(None, 4, 2, voice=5, rest=True), 2))
+    fixed = omr_fix.apply_edits(root, [{"op": "fit_pickup_rest", "measure": 1}])
+    before, after = _measures(root), _measures(fixed)
+    assert _notes_in(after[0]) == [("C", "2", "1"), (None, "2", "2")]
+    assert [m.attrib for m in after] == [m.attrib for m in before]  # same numbers, no implicit mark
+    assert ET.tostring(after[1]) == ET.tostring(before[1])
+    assert _notes_in(before[0])[1] == (None, "8", "2")  # the input tree is not touched
+
+
+def test_fit_pickup_rest_shrinks_the_backup_after_a_rest_that_comes_first():
+    root = _root(_pickup(_note(None, 4, 1, rest=True), _note("C3", 1, 2, voice=5), 8))
+    fixed = _measures(omr_fix.apply_edits(root, [{"op": "fit_pickup_rest", "measure": 1}]))[0]
+    assert _notes_in(fixed) == [(None, "2", "1"), ("C", "2", "2")]
+    assert fixed.findtext("backup/duration") == "2"
+
+
+def test_fit_pickup_rest_keeps_the_place_of_a_note_after_the_rest():
+    # Oh Susanna: G, back, a stray half rest in a second voice, back to just after the G, then A.
+    bar = (_note("G4", 0.5, 1) + "<backup><duration>1</duration></backup>" + _note(None, 2, 1, voice=2, rest=True)
+           + "<backup><duration>3</duration></backup>" + _note("A4", 0.5, 1))
+    root = _root(_pickup(_note(None, 4, 2, voice=5, rest=True), bar, 8))
+    fixed = _measures(omr_fix.apply_edits(root, [{"op": "fit_pickup_rest", "measure": 1}]))[0]
+    assert [b.findtext("duration") for b in fixed.iter("backup")] == ["2", "1", "1"]  # A still lands at 1
+    assert _notes_in(fixed) == [(None, "2", "2"), ("G", "1", "1"), (None, "2", "1"), ("A", "1", "1")]
+
+
+@pytest.mark.parametrize("first,second,backup", [
+    (_note("C4", 4, 1), _note(None, 4, 2, voice=5, rest=True), 8),  # a full bar: nothing to fit
+    (_note(None, 4, 1, rest=True), _note(None, 4, 2, voice=5, rest=True), 8),  # no notes at all
+    (_note(None, 4, 1, rest=True), _note("C3", 1, 2, voice=5), 1),  # the notes start too late to fit
+])
+def test_fit_pickup_rest_refuses(first, second, backup):
+    with pytest.raises(ValueError):
+        omr_fix.apply_edits(_root(_pickup(first, second, backup)), [{"op": "fit_pickup_rest", "measure": 1}])
