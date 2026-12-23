@@ -189,6 +189,11 @@ export class UnsavedQueue {
     });
   }
 
+  /** The pieces with edits waiting. */
+  stems(): Promise<string[]> {
+    return this.run(async () => [...new Set((await readUnsaved(this.file)).map((e) => e.stem))]);
+  }
+
   /** This piece's waiting edits, split into ones still for this file and ones the file has changed under. */
   for(stem: string): Promise<{ edits: UnsavedEdit[]; stale: UnsavedEdit[] }> {
     return this.run(async () => {

@@ -8,6 +8,7 @@ import type { RecordingStatus } from '../../../main/recorder';
 import type { InviteState } from '../../../main/invite';
 import type { UnsavedEdit } from '../../../main/scoreFiles';
 import type { PieceTrust } from '../../../shared/trust';
+import type { BuiltFrom, CopyState, PieceEdits, TapMark } from '../../../shared/scoreEdits';
 import type { PieceGroupRef } from '../../../shared/versions';
 import type { MixChoice } from '../../../shared/mix';
 import type { Homework } from '../../engine/Homework';
@@ -23,8 +24,11 @@ interface TutorBridge {
   screen: (state: unknown) => void;
   device: (d: unknown) => void;
   openPiece: () => Promise<{ title: string; musicxml: string } | null>;
-  listPieces?: () => Promise<{ file: string; title: string; musicxml: string; trust?: PieceTrust; group?: PieceGroupRef }[]>;
+  listPieces?: () => Promise<{ file: string; title: string; musicxml: string; trust?: PieceTrust; group?: PieceGroupRef; edits?: PieceEdits }[]>;
   writeScore?: (slug: string, musicxml: string) => Promise<void>;
+  /** #8543: keep one tap. Resolves once it is on the disk. `on`: what the score on screen was built from. */
+  editMarks?: (piece: string, on: BuiltFrom, marks: Omit<TapMark, 'id'>[]) => Promise<void>;
+  editState?: () => Promise<CopyState | null>;
   /** #6654: finger edits a save refused, waiting to be saved (main keeps them in userData). */
   unsavedAdd?: (stem: string, edits: Omit<UnsavedEdit, 'stem' | 'at' | 'mtimeMs' | 'tries'>[]) => Promise<number>;
   unsavedFor?: (stem: string) => Promise<{ edits: UnsavedEdit[]; stale: UnsavedEdit[] }>;
@@ -116,6 +120,9 @@ export function useTutorBridge(onShowScore: () => void) {
 
     const unsubCmd = bridge.onCommand((cmd) => {
       switch (cmd.type) {
+        case 'pieces-changed':
+          useTutorStore.getState().piecesChanged();
+          break;
         case 'inject':
           useMidiStore.getState().ingestNote({
             kind: cmd.kind,

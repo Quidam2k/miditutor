@@ -40,7 +40,9 @@ export type RendererCommand =
   | { type: 'recording'; status: RecordingStatus }
   | { type: 'render-take'; id: string; events: TakeEvent[]; durationMs: number }
   | { type: 'invite'; state: InviteState; error?: string }
-  | { type: 'tablet-quiet'; on: boolean };
+  | { type: 'tablet-quiet'; on: boolean }
+  /** #8543: Solace put a new score, or word of his edits, in the Pieces folder. */
+  | { type: 'pieces-changed' };
 
 type NoteEvent = {
   kind: 'noteon' | 'noteoff';

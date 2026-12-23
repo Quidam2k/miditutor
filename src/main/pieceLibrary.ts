@@ -7,6 +7,7 @@ import JSZip from 'jszip';
 import { isPieceFileName, isScoreXml, pieceTitle } from '../shared/pieceFiles';
 import { TrustMap, parseTrust, trustFor, verifiedHolds } from '../shared/trust';
 import { contentSha256 } from './contentSha';
+import type { ScoreEdits } from './scoreEdits';
 import { SavedMix, VersionMap, applyTrust, groupOf, parseMixes, parseVersions, withMixes } from '../shared/versions';
 
 // Score file -> MusicXML text. A compressed .mxl is a zip whose container.xml
@@ -68,7 +69,11 @@ const fileSha256 = async (filePath: string) =>
   createHash('sha256').update(await fs.readFile(filePath)).digest('hex');
 
 /** Every score in `dir` as the Score tab lists it: [{ file, title, musicxml, trust?, group? }]. */
-export const listPiecesIn = async (dir: string, onEvent?: (ev: { kind: string; timestamp: number } & Record<string, unknown>) => void) => {
+export const listPiecesIn = async (
+  dir: string,
+  onEvent?: (ev: { kind: string; timestamp: number } & Record<string, unknown>) => void,
+  scoreEdits?: ScoreEdits,
+) => {
   const pieces = [];
   const skipped: string[] = [];
   try {
@@ -79,14 +84,21 @@ export const listPiecesIn = async (dir: string, onEvent?: (ev: { kind: string; t
     // trust.json can hide an unusable version or turn My mix off (#9794).
     const { versions, hidden } = applyTrust(withMixes(await readVersions(dir), mixes), trust);
     const mixTrust = new Map(Object.values(mixes).map((m) => [m.file, m.trust]));
+    // Before the scores: a tap made after this shows at the next look, and one a newer score has is never laid on twice.
+    const own = scoreEdits?.on() ? { edits: scoreEdits, taps: (await scoreEdits.taps()).taps } : null;
     for (const name of names) {
       if (hidden.has(name)) continue;
       try {
-        const musicxml = await readScoreFile(path.join(dir, name));
+        let musicxml = await readScoreFile(path.join(dir, name));
         let entry = mixTrust.get(name) ?? trustFor(trust, name);
         // His "Verified by you" holds for the file he reviewed, finger edits aside (#9664, #11358).
         if (entry?.status === 'verified' &&
             !verifiedHolds(entry, await fileSha256(path.join(dir, name)), contentSha256(musicxml))) entry = undefined;
+        // #8543: the score as the list built it, and his own taps that aren't in it yet. A mix is this computer's own.
+        let edits;
+        if (own && name.endsWith('.musicxml') && !mixTrust.has(name)) {
+          ({ xml: musicxml, edits } = await own.edits.shown(name.slice(0, -'.musicxml'.length), await fs.readFile(path.join(dir, name)), own.taps));
+        }
         const group = groupOf(versions, name);
         pieces.push({
           file: name,
@@ -94,6 +106,7 @@ export const listPiecesIn = async (dir: string, onEvent?: (ev: { kind: string; t
           musicxml,
           ...(entry ? { trust: entry } : {}),
           ...(group ? { group } : {}),
+          ...(edits ? { edits } : {}),
         });
       } catch (err) {
         skipped.push(`${name}: ${(err as Error).message}`);

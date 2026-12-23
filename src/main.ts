@@ -1,6 +1,6 @@
 import { app, BrowserWindow, dialog, ipcMain, OpenDialogOptions, powerSaveBlocker, screen, session } from 'electron';
 import os from 'node:os';
-import { createWriteStream, WriteStream } from 'node:fs';
+import { createWriteStream, existsSync, WriteStream } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import started from 'electron-squirrel-startup';
@@ -22,8 +22,10 @@ import { listPiecesIn, readMixes, readScoreFile, readTrust, readVersions } from 
 import { confirmedLines, paperPageStarts } from './shared/binderPrint';
 import { parseNotebook } from './shared/lessonNotebook';
 import { sendToPaper } from './main/binderPaper';
+import { ScoreEdits } from './main/scoreEdits';
 import { UnsavedQueue, backupOnce, checkPieceStem, resolveScoreFile, serial, writeFileAtomic } from './main/scoreFiles';
 import { applyTrust, mixPlanOf, parseMixes } from './shared/versions';
+import type { BuiltFrom, TapMark } from './shared/scoreEdits';
 
 if (started) {
   app.quit();
@@ -149,9 +151,14 @@ const piecesDir = () =>
 // #6654: any plain file stem in the folder (pushed pieces are named by title), checked to stay
 // inside it, and written atomically.
 // Writes go one at a time, in the order asked, so an older score never lands over a newer one.
+// #8543: once the scores are built from the list, he only ever adds taps; a mix is still this computer's own file.
+const scoreEdits = new ScoreEdits(piecesDir);
 const scoreWrites = serial();
 const writeScore = (stem: string, musicxml: string) =>
   scoreWrites(async () => {
+    if (scoreEdits.on() && !Object.values(await readMixes(piecesDir())).some((m) => m.file === `${stem}.musicxml`)) {
+      throw new Error('this score is built from the list: only taps are saved');
+    }
     const file = await resolveScoreFile(piecesDir(), stem);
     if (!isScoreXml(musicxml)) throw new Error('not a MusicXML score');
     // Todd msg 65534: the day's first edit keeps a copy of the file as it was (userData, never synced).
@@ -254,11 +261,38 @@ const saveMix = async (slug: string, mix: { harder: string; choice: unknown; mus
   return { file };
 };
 
-const listPieces = () => listPiecesIn(piecesDir(), (ev) => tutorApi?.onEvent(ev));
+const listPieces = () => listPiecesIn(piecesDir(), (ev) => tutorApi?.onEvent(ev), scoreEdits);
+
+// #8543: a new score or manifest lands by rename, which changes the folder's own time. The window looks when he pauses.
+const watchScores = () => {
+  let last: number | null = null;
+  let adopted = false;
+  const look = async () => {
+    if (!scoreEdits.on()) return;
+    if (!adopted) {
+      adopted = true;
+      await scoreEdits.adopt(unsaved(), await unsaved().stems());
+      await scoreEdits.purge();
+    }
+    const at = (await fs.stat(path.join(piecesDir(), 'master'))).mtimeMs;
+    if (last !== null && at !== last) mainWindow?.webContents.send('tutor:command', { type: 'pieces-changed' });
+    last = at;
+  };
+  const again = () => void look().catch((err) => console.warn('[edits]', (err as Error).message)).finally(() => setTimeout(again, 5_000).unref());
+  again();
+};
 
 const savePiece = async (title: string, musicxml: string) => {
   await fs.mkdir(piecesDir(), { recursive: true });
-  await fs.writeFile(path.join(piecesDir(), pieceFileName(title)), musicxml, 'utf8');
+  const file = path.join(piecesDir(), pieceFileName(title));
+  if (scoreEdits.on() && existsSync(file)) {
+    // #8543: a new version of a piece the list has: Solace takes it from here, and his marks stay.
+    const incoming = path.join(piecesDir(), 'incoming');
+    await fs.mkdir(incoming, { recursive: true });
+    await writeFileAtomic(path.join(incoming, `${path.basename(file, '.musicxml')}.${Date.now()}.musicxml`), musicxml);
+    return;
+  }
+  await writeFileAtomic(file, musicxml);
 };
 
 // Take recorder (#9574): the window's own frames -> bundled ffmpeg, plus piano
@@ -444,6 +478,11 @@ const startTutorApi = () => {
   handle('pieces:list', listPieces);
   handle('pieces:saveMix', (_e, slug: string, mix) => saveMix(slug, mix));
   handle('pieces:writeScore', (_e, slug: string, musicxml: string) => writeScore(slug, musicxml));
+  handle('edits:add', async (_e, piece: string, on: BuiltFrom, marks: Omit<TapMark, 'id'>[]) => {
+    await scoreEdits.add(piece, on, marks);
+  });
+  handle('edits:state', () => (scoreEdits.on() ? scoreEdits.state() : null));
+  watchScores();
   handle('pieces:unsavedAdd', (_e, stem: string, edits: unknown) => unsaved().add(stem, Array.isArray(edits) ? edits : []));
   handle('pieces:unsavedFor', (_e, stem: string) => unsaved().for(stem));
   handle('pieces:unsavedClear', (_e, stem: string, upTo: unknown) => unsaved().clear(stem, typeof upTo === 'number' ? upTo : null));

@@ -11,7 +11,8 @@ export interface FingerTarget {
 }
 
 export type Digit = '1' | '2' | '3' | '4' | '5';
-export type FingerResult = { ok: true; xml: string } | { ok: false; reason: string };
+/** `shared`: two voices have that same note, so a mark can't belong to one of them. */
+export type FingerResult = { ok: true; xml: string } | { ok: false; reason: string; shared?: boolean };
 
 export interface XmlImpl {
   parse(xml: string): Document;
@@ -278,7 +279,7 @@ function editAt(
       return { ok: false, reason: 'no such note' };
     }
     if (candidates.length > 1) {
-      return { ok: false, reason: `ambiguous: ${candidates.length} notes` };
+      return { ok: false, reason: `ambiguous: ${candidates.length} notes`, shared: true };
     }
     change(parsed.doc, candidates[0]);
     return { ok: true, xml: parsed.impl.serialize(parsed.doc) };
@@ -320,6 +321,34 @@ export const isNoteMark = (m: unknown): m is NoteMark => m === null || (typeof m
 export function setMark(xml: string, target: FingerTarget, mark: NoteMark, impl?: XmlImpl): FingerResult {
   if (mark === 'hold' || mark === 'unhold') return setHold(xml, target, mark === 'hold', impl);
   return setFingering(xml, target, mark, impl);
+}
+
+/** #8543: many marks in one go, in order. `missed`: which of them have no note of their own here. */
+export function setMarks(xml: string, edits: readonly { target: FingerTarget; mark: NoteMark }[], impl?: XmlImpl): { xml: string; missed: number[] } {
+  const all = edits.map((_, i) => i);
+  try {
+    const parsed = parseScore(xml, impl);
+    if (typeof parsed === 'string') return { xml, missed: all };
+    const at = edits.map((): Element[] => []);
+    const byBar = new Map<number, number[]>();
+    edits.forEach((e, i) => byBar.set(e.target.measure, [...(byBar.get(e.target.measure) ?? []), i]));
+    walkNotes(parsed.part, Infinity, (note, here) => {
+      for (const i of byBar.get(here.measure) ?? []) {
+        const { target } = edits[i];
+        if (here.staff === target.staff && here.midi === target.midi && Math.abs(here.onset - target.onset) < 1e-4) at[i].push(note);
+      }
+    });
+    const missed = all.filter((i) => at[i].length !== 1);
+    if (missed.length === edits.length) return { xml, missed };
+    edits.forEach(({ mark }, i) => {
+      if (at[i].length !== 1) return;
+      if (mark === 'hold' || mark === 'unhold') editHold(parsed.doc, at[i][0], mark === 'hold');
+      else edit(parsed.doc, at[i][0], mark);
+    });
+    return { xml: parsed.impl.serialize(parsed.doc), missed };
+  } catch {
+    return { xml, missed: all };
+  }
 }
 
 /**

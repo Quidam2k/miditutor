@@ -33,8 +33,8 @@ const isAnnotation = (node: XmlElement) =>
   node.name === 'fingering' ||
   (node.name === 'other-play' && node.attributes.some(([k, v]) => k === 'type' && v === 'miditutor'));
 
-/** The score's content without his fingers or hold marks; throws on XML it can't read. */
-export function scoreContentKey(xml: string): string {
+/** The score's content without his fingers or hold marks (or with: #8543); throws on XML it can't read. */
+export function scoreContentKey(xml: string, withMarks = false): string {
   xml = xml.replace(/^﻿/, '').replace(/\r\n?/g, '\n');
   const root: XmlElement = { name: '', attributes: [], children: [] };
   const stack = [root];
@@ -111,7 +111,7 @@ export function scoreContentKey(xml: string): string {
   if (stack.length !== 1 || root.children.length !== 1 || typeof root.children[0] === 'string') fail();
 
   const serialize = (node: XmlElement): string[] => {
-    if (isAnnotation(node)) return [];
+    if (!withMarks && isAnnotation(node)) return [];
     const content = node.children.flatMap((child) =>
       typeof child === 'string'
         ? (child.trim() ? [`text:${JSON.stringify(child.trim())}`] : [])
@@ -122,4 +122,13 @@ export function scoreContentKey(xml: string): string {
     return [`<${node.name}${attrs}>`, ...content, `</${node.name}>`];
   };
   return serialize(root.children[0] as XmlElement).join('\n');
+}
+
+/** #8543: the same score to look at, however it was written down: notes, fingers and ties. */
+export function sameScore(a: string, b: string): boolean {
+  try {
+    return a === b || scoreContentKey(a, true) === scoreContentKey(b, true);
+  } catch {
+    return false;
+  }
 }

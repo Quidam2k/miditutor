@@ -23,6 +23,7 @@ import time
 import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from fractions import Fraction
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -67,6 +68,11 @@ class Settled:
 
 def now_ms() -> int:
     return int(time.time() * 1000)
+
+
+def _spot(key: str) -> list:
+    bar, staff, onset, midi = key.split("/")[0], key.split("/")[1], "/".join(key.split("/")[2:-1]), key.rsplit("/", 1)[1]
+    return [int(bar), int(staff), float(Fraction(onset)), float(Fraction(midi))]
 
 
 class Master:
@@ -135,7 +141,7 @@ class Master:
         return self.db.execute(
             "INSERT INTO edits (id, piece, source, kind, value, notes, key, spot, device, counter, made, received, numbered_by, master, seen)"
             " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (id or uuid.uuid4().hex, piece, source, kind, value, notes, key, json.dumps(spot or key), device, counter, made, now_ms(),
+            (id or uuid.uuid4().hex, piece, source, kind, value, notes, key, json.dumps(spot or _spot(key)), device, counter, made, now_ms(),
              mine, master or mine, seen)).lastrowid
 
     def start(self, piece: str, data: bytes, source: str) -> None:
@@ -283,6 +289,25 @@ class Master:
 
     def build(self, piece: str) -> bytes:
         return with_marks(self.data(piece, self.head(piece)), self.settle(piece).marks)
+
+    def manifest(self, piece: str, data: bytes) -> dict:
+        """What is in the score just built, for the apps (Manifest in src/shared/scoreEdits.ts)."""
+        s, sheet = self.settle(piece), self.sheet(piece, self.head(piece))
+        rows = {e["id"]: e for e in self.db.execute("SELECT * FROM edits WHERE piece = ? AND source = ?", (piece, HIS))}
+        standing = {e["id"]: key for (key, _kind), e in s.standing.items()}
+
+        def crossed(lost, stands):
+            note = sheet.only(standing[stands["id"]])
+            return {"measure": note.bar, "staff": note.staff, "onset": float(note.onset), "midi": float(note.midi), "kind": stands["kind"],
+                    "kept": {"value": stands["value"], "device": stands["device"]}, "other": {"value": lost["value"], "device": lost["device"]}}
+
+        def waiting(id):
+            bar, _staff, _onset, midi = json.loads(rows[id]["spot"])
+            return {"id": id, "measure": bar, "midi": midi, "kind": rows[id]["kind"], "value": rows[id]["value"]}
+
+        return {"piece": piece, "score": hashlib.sha256(data).hexdigest(), "master": self.ids[-1], "number": s.number, "notes": self.head(piece),
+                "got": list(rows) + [r["id"] for r in self.db.execute("SELECT id FROM history WHERE piece = ?", (piece,))],
+                "waiting": [waiting(id) for id in s.waiting if id in rows], "crossed": [crossed(*pair) for pair in s.unseen]}
 
     # --- our own tools ---
 

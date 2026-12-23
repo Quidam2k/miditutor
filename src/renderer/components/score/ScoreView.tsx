@@ -68,6 +68,10 @@ import { useSettingsStore } from '../../store/useSettingsStore';
 import { PieceTrust, trustBadge, trustMark, trustTitle } from '../../../shared/trust';
 import type { MixChoice } from '../../../shared/mix';
 import type { PieceGroupRef } from '../../../shared/versions';
+import { sameScore, scoreContentKey } from '../../../shared/scoreContent';
+import { markOf, tapMark, type Crossed, type PieceEdits, type TapMark } from '../../../shared/scoreEdits';
+import { pieceFileName } from '../../../shared/pieceFiles';
+import { EditLines } from './EditLines';
 import { reportEvent, reportScreen } from '../tutor/useTutorBridge';
 import { startBare, bareNote, bareMiss, closeBar, BARE_MS, type BareRun } from '../../engine/TrainingWheels';
 import { hintsSnapshot, sameHints, type HintsSnapshot } from '../../engine/HintsState';
@@ -81,7 +85,7 @@ import { MixBuilder } from './MixBuilder';
 import { OriginalScan, useScanLayout } from './OriginalScan';
 import { applyQueued, droppedLine, isFinalSaveError, waitingLine } from './unsavedEdits';
 import type { UnsavedEdit } from '../../../main/scoreFiles';
-import { holdsOf, nextSamePitch, planSpread, setFingering, setHold, spreadFingering, type Digit, type FingerTarget } from '../../../shared/fingering';
+import { holdsOf, nextSamePitch, planSpread, setFingering, setHold, setMark, spreadFingering, type Digit, type FingerTarget } from '../../../shared/fingering';
 import { ChordSymbol, chordSymbol, playsChord } from './chordSymbols';
 import {
   WrittenNote,
@@ -98,6 +102,8 @@ import { forOsmd } from '../../engine/osmdXml';
 
 /** The tablet copy (#7132, web build): no Electron, a slow Android CPU. */
 const TABLET = import.meta.env.MODE === 'web';
+const EDIT_PAUSE_MS = 5000; // #8543: no notes for this long before a score that came in is shown
+const TWO_NOTES = "Two notes share this spot, so I can't mark one of them yet.";
 const TABLET_REFIT_QUIET_MS = 3000; // #8212: the tablet re-fits the Strip only after this long with no notes
 
 // Milestone 2: the score follows live MIDI. Each OSMD cursor position becomes a
@@ -118,6 +124,8 @@ interface Piece {
   trust?: PieceTrust;
   /** Its place among the song's versions (versions.json); label is then the song's title. */
   group?: PieceGroupRef;
+  /** #8543: set when Solace builds this score from the list of his edits; he then saves taps, never the score. */
+  edits?: PieceEdits;
 }
 
 /** #6655: the piece list's last entry; picking it opens the file picker instead of changing piece. */
@@ -1098,6 +1106,11 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
   // The folder is re-read when the window regains focus, so a synced file shows up.
   const [folder, setFolder] = useState<Piece[]>([]);
   const [folderLoaded, setFolderLoaded] = useState(false);
+  // #8543: his taps, counted, and how many are on their way to the disk; the two functions are set further down.
+  const editSeqRef = useRef(0);
+  const savingRef = useRef(0);
+  const pausedRef = useRef<() => boolean>(() => true);
+  const takeEditsRef = useRef<(files: { file: string; musicxml: string; edits?: PieceEdits }[]) => void>(() => undefined);
   // Re-read the folder now (after a mix is saved), whatever it looked like before.
   const reloadFolderRef = useRef<(() => Promise<void>) | undefined>(undefined);
   useEffect(() => {
@@ -1107,14 +1120,21 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
       return;
     }
     let lastKey = '';
-    const refresh = () =>
-      list()
+    let lastXml: string[] = [];
+    const refresh = (): Promise<void> => {
+      const seq = editSeqRef.current;
+      return list()
         .then((files) => {
+          // #8543: a tap still on its way to the disk isn't in this list: look again once it is.
+          if (savingRef.current > 0) return;
+          if (seq !== editSeqRef.current) return refresh();
           const key = files
-            .map((f) => `${f.file}:${f.musicxml.length}:${f.trust?.status}:${f.trust?.note}:${f.group?.slug}:${f.group?.label}:${JSON.stringify(f.group?.mix?.choice)}`)
+            .map((f) => `${f.file}:${f.trust?.status}:${f.trust?.note}:${f.group?.slug}:${f.group?.label}:${JSON.stringify(f.group?.mix?.choice)}:${JSON.stringify(f.edits)}`)
             .join('|');
-          if (key === lastKey) return;
+          if (key === lastKey && files.every((f, i) => f.musicxml === lastXml[i])) return;
           lastKey = key;
+          lastXml = files.map((f) => f.musicxml);
+          takeEditsRef.current(files);
           setFolder(
             files.map((f) => ({
               id: `file:${f.file}`,
@@ -1122,18 +1142,34 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
               xml: f.musicxml,
               trust: f.trust,
               group: f.group,
+              edits: f.edits,
             })),
           );
         })
         .catch((err) => console.warn('[pieces] list failed:', err))
         .finally(() => setFolderLoaded(true));
+    };
     reloadFolderRef.current = () => {
       lastKey = '';
       return refresh();
     };
     refresh();
-    window.addEventListener('focus', refresh);
-    return () => window.removeEventListener('focus', refresh);
+    // #8543: a score from Solace, or word that it has his taps. Never while he plays: the next pause is time enough.
+    let timer = 0;
+    const soon = () => {
+      window.clearTimeout(timer);
+      if (pausedRef.current()) void refresh();
+      else timer = window.setTimeout(soon, 1000);
+    };
+    window.addEventListener('focus', soon);
+    const stop = useTutorStore.subscribe((s, p) => {
+      if (s.piecesChangedAt !== p.piecesChangedAt) soon();
+    });
+    return () => {
+      stop();
+      window.clearTimeout(timer);
+      window.removeEventListener('focus', soon);
+    };
   }, []);
   const pushed = useTutorStore((s) => s.pieces);
   const selectPieceId = useTutorStore((s) => s.selectPieceId);
@@ -1190,6 +1226,15 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
   useEffect(() => {
     if (startResolved && onScreen) setLastPiece(rememberRef(onScreen.id, onScreen.label, !!onScreen.xml));
   }, [startResolved, onScreen?.id, onScreen?.label, setLastPiece]);
+  // #8543: a pushed piece is a file as soon as it is saved: his taps on it belong to that file, if it has these notes.
+  const savedAs = useMemo(() => {
+    const file = onScreen?.id.startsWith('pushed-') && onScreen.xml ? folder.find((p) => p.edits && p.id === `file:${pieceFileName(onScreen.label)}`) : undefined;
+    try {
+      return file && scoreContentKey(file.xml) === scoreContentKey(onScreen!.xml) ? file : undefined;
+    } catch {
+      return undefined;
+    }
+  }, [onScreen?.id, onScreen?.xml, folder]);
   // #9988: his fingering edits this session, by piece id (the file is saved too).
   const [xmlEdits, setXmlEdits] = useState<Record<string, string>>({});
   const listed = onScreen ?? PIECES[0];
@@ -1278,8 +1323,9 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
     setPendingOpen(pieceRequest);
   }, [pieceRequest, folderLoaded, folder]);
   // #9988: the scanned original, for pieces with a scan layout (library slug = file stem).
-  const scanSlug = piece.id.startsWith('file:')
-    ? piece.id.slice(5).replace(/\.(musicxml|xml|mxl)$/i, '')
+  const fromList = piece.edits ?? savedAs?.edits; // #8543
+  const scanSlug = piece.id.startsWith('file:') || savedAs
+    ? (savedAs ?? piece).id.slice(5).replace(/\.(musicxml|xml|mxl)$/i, '')
     : /^[a-z0-9][a-z0-9-]*$/.test(piece.label) ? piece.label : null;
   const scanLayout = useScanLayout(scanSlug);
   // #5723: print for his binder; #6083: preview first, and an unverified score warns instead of blocking.
@@ -1361,6 +1407,22 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
   // Any reload (a new layout, say) must load his latest marks, not the ones it was drawn with.
   const latestXmlRef = useRef(piece.xml);
   latestXmlRef.current = piece.xml;
+  // #8543: he is not playing, and nothing is playing for him.
+  pausedRef.current = () =>
+    !keepRef.current && !watching && Date.now() - (useMidiStore.getState().noteLog[0]?.timestamp ?? 0) > EDIT_PAUSE_MS;
+  // The scores as the folder has them now, his own taps laid on. What only differs in how it is written is not
+  // drawn again; a real change is, and he stays where he is.
+  takeEditsRef.current = (files) => {
+    const here = files.find((f) => f.edits && `file:${f.file}` === piece.id);
+    if (here && here.musicxml !== piece.xml) {
+      if (sameScore(here.musicxml, piece.xml)) quietXmlRef.current = here.musicxml;
+      else {
+        resumeStepRef.current = cursorIndexRef.current;
+        resumeLoopRef.current = loopBars;
+      }
+    }
+    setXmlEdits((all) => Object.fromEntries(Object.entries(all).filter(([id]) => !files.some((f) => f.edits && `file:${f.file}` === id))));
+  };
   const fifths = useMemo(() => fifthsOf(piece.xml), [piece.xml]);
   // #6530 B: the tempo the score marks (a bundled piece's own target wins), on screen and in lap/pass events.
   // Only a bundled target caps Keep going: a MIDI import's mark is often just the file's default 120.
@@ -4298,7 +4360,7 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
     if (!pick || !target) return;
     const result = setHold(piece.xml, target, on);
     if (!result.ok) {
-      setFingerMsg(`Couldn't change that note: ${result.reason}`);
+      setFingerMsg(result.shared ? TWO_NOTES : `Couldn't change that note: ${result.reason}`);
       return;
     }
     showEditedXml(result.xml);
@@ -4309,13 +4371,14 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
       ? (on ? `${name} is tied to the note before: held, not struck again` : `${name} is struck again`)
       : (on ? `The ${name} ${where} is tied to this one: held, not struck again` : `The ${name} ${where} is struck again`);
     reportEvent('hold', { ...target, on, name, via });
+    const mark = on ? 'hold' : 'unhold';
+    if (saveTap([tapMark(target, mark)], what)) return;
     const bridge = window.tutorBridge;
     if (!scanSlug || !bridge?.writeScore) {
       setFingerMsg(`${what} (this session only: the piece has no file to save to).`);
       return;
     }
     const slug = scanSlug;
-    const mark = on ? 'hold' : 'unhold';
     saveFingers(slug, result.xml, [{ ...target, digit: mark, name }], what, async () => {
       const sent = scanLayout && bridge.reviewAppend ? await bridge.reviewAppend(slug, { kind: 'fingering', ...target, digit: mark }) : null;
       return sent
@@ -4368,7 +4431,7 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
   const writeFinger = (pick: { target: FingerTarget; name: string }, digit: Digit | null) => {
     const result = setFingering(piece.xml, pick.target, digit);
     if (!result.ok) {
-      setFingerMsg(`Couldn't change that note's finger: ${result.reason}`);
+      setFingerMsg(result.shared ? TWO_NOTES : `Couldn't change that note's finger: ${result.reason}`);
       return;
     }
     if (setFingerInPlace(pick.target, digit)) {
@@ -4380,6 +4443,7 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
     const what = digit ? `Finger ${digit} on ${pick.name}` : `Finger removed from ${pick.name}`;
     reportEvent('fingering', { ...pick.target, digit, name: pick.name });
     setSpreadFrom(digit ? { target: pick.target, name: pick.name } : null);
+    if (saveTap([tapMark(pick.target, digit)], what)) return;
     const bridge = window.tutorBridge;
     if (!scanSlug || !bridge?.writeScore) {
       setFingerMsg(`${what} (this session only: the piece has no file to save to).`);
@@ -4398,7 +4462,35 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
   // change in main's unsaved-edits.json; the next save writes the whole score, so a success
   // clears this piece's queue once it has been put back on screen (queueShownRef).
   const queueShownRef = useRef(new Set<string>());
-  const editSeqRef = useRef(0);
+  // #8543: one tap kept on this computer; Solace puts it in the score. False: this piece is saved the old way.
+  // A tap that can't be kept stays on screen and is tried again until it is.
+  const saveTap = (marks: Omit<TapMark, 'id'>[], what: string): boolean => {
+    const keep = window.tutorBridge?.editMarks;
+    if (!fromList || !scanSlug || !keep) return false;
+    const [slug, on] = [scanSlug, { master: fromList.master, number: fromList.number, notes: fromList.notes }];
+    editSeqRef.current += 1;
+    savingRef.current += 1;
+    const go = (): Promise<void> => keep(slug, on, marks).then(
+      () => {
+        savingRef.current -= 1;
+        setFingerMsg(`${what}: saved.`);
+        useTutorStore.getState().piecesChanged();
+      },
+      (err: unknown) => {
+        setFingerMsg(`${what}, but it isn't saved yet (${err instanceof Error ? err.message : String(err)}). Trying again.`);
+        window.setTimeout(() => void go(), 5000);
+      });
+    void go();
+    return true;
+  };
+  // Two of his edits crossed: he keeps the one that stands or takes the other, and either way that is his latest word.
+  const settleCrossed = (c: Crossed, value: string) => {
+    const mark = markOf({ kind: c.kind, value });
+    const result = setMark(piece.xml, c, mark);
+    if (!result.ok) return;
+    if (value !== c.kept.value) showEditedXml(result.xml);
+    saveTap([tapMark(c, mark)], `Bar ${c.measure}`);
+  };
   const saveFingers = (slug: string, xml: string, edits: Omit<UnsavedEdit, 'stem' | 'at' | 'mtimeMs' | 'tries'>[], what: string, after: () => Promise<string>) => {
     const bridge = window.tutorBridge;
     if (!bridge?.writeScore) return;
@@ -4433,7 +4525,7 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
   useEffect(() => {
     const bridge = window.tutorBridge;
     // Only once the new piece is drawn: on a switch, status is still 'ready' from the last one.
-    if (!scanSlug || status !== 'ready' || drawnPieceRef.current !== piece.id || queueShownRef.current.has(scanSlug)) return;
+    if (!scanSlug || fromList || status !== 'ready' || drawnPieceRef.current !== piece.id || queueShownRef.current.has(scanSlug)) return;
     const pending = bridge?.unsavedFor;
     const clear = bridge?.unsavedClear;
     const failed = bridge?.unsavedFailed;
@@ -4501,6 +4593,7 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
     const kept = result.skipped ? `, kept ${result.skipped} you fingered differently` : '';
     const what = `Fingered ${result.applied} more note${result.applied === 1 ? '' : 's'} like ${from.name}${kept}`;
     reportEvent('fingering-spread', { ...from.target, applied: result.applied, skipped: result.skipped, spots: result.spots });
+    if (saveTap(result.changes.map((c) => tapMark(c, c.digit)), what)) return;
     const bridge = window.tutorBridge;
     if (!scanSlug || !bridge?.writeScore) {
       setFingerMsg(`${what} (this session only: the piece has no file to save to).`);
@@ -6106,6 +6199,7 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
               {fingerMsg}
             </span>
           )}
+          {fromList && <EditLines edits={fromList} paused={() => pausedRef.current()} onSettle={settleCrossed} />}
           {spreadFrom && spreadPlan?.ok && spreadPlan.applicable > 0 && (
             <button
               onClick={spreadAll}

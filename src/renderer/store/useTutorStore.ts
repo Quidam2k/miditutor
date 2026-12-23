@@ -27,6 +27,9 @@ interface TutorState {
   setTask: (task: Task | null) => void;
   requestLoop: (bars: { firstBar: number; lastBar: number; backwards?: boolean; outward?: boolean } | null) => void;
   addPiece: (p: Omit<PushedPiece, 'id'>) => void;
+  /** #8543: counts up when the scores in the Pieces folder may have changed. */
+  piecesChangedAt: number;
+  piecesChanged: () => void;
 }
 
 let pieceSeq = 0;
@@ -38,6 +41,8 @@ export const useTutorStore = create<TutorState>((set) => ({
   selectPieceId: null,
   loopRequest: null,
   pieceRequest: null,
+  piecesChangedAt: 0,
+  piecesChanged: () => set((s) => ({ piecesChangedAt: s.piecesChangedAt + 1 })),
   requestPiece: (pieceId, backwards) => set({ pieceRequest: { pieceId, backwards } }),
   clearPieceRequest: () => set({ pieceRequest: null }),
   clearLoopRequest: () => set({ loopRequest: null }),
