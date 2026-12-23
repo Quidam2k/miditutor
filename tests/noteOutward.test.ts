@@ -115,4 +115,11 @@ describe('Build outward note by note (#8585)', () => {
     expect(notesFit(inBar, steps)).toBe(true);
     expect(notesFit(inBar, corrected)).toBe(false);
   });
+  it('a leap back at a repeat sign has its bars low to high, and still fits', () => {
+    const twice = [1, 2, 3, 4, 1, 2, 3, 4].map((measure) => ({ measure, notes: [measure === 1 ? 40 : 80], beat: (measure - 1) * 4 }));
+    const c = startNotes(twice, { first: 1, last: 4 }, 4, 3)!; // bar 4, back to bar 1
+    expect(c).toMatchObject({ start: 1, end: 4, notes: { from: 3, to: 4 } });
+    expect(notesFit(c, twice)).toBe(true);
+    expect(noteLabel(c, twice)).toContain('2 notes, bars 1–4');
+  });
 });

@@ -29,6 +29,8 @@ function parseLoop(v: unknown): SessionSnapshot['loop'] {
   return l && isBar(l.first) && isBar(l.last) && l.first <= l.last ? { first: l.first, last: l.last } : null;
 }
 
+const isBeat = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
+
 function parseChunk(v: unknown): ChunkState | null {
   const c = v as Partial<ChunkState> | null;
   if (!c || !isBar(c.first) || !isBar(c.last) || !isBar(c.start) || !isCount(c.clean) || !isBar(c.need)) return null;
@@ -41,8 +43,10 @@ function parseChunk(v: unknown): ChunkState | null {
   if (c.notes === undefined) return out;
   // #8585 note by note: whether these steps are still the same notes is checked against the score (notesFit).
   const { from, to, start, land } = c.notes ?? {};
-  return isCount(from) && isCount(to) && isCount(start) && isCount(land) && from <= start && start < land && land <= to
-    ? { ...out, notes: { from, to, start, land } } : null;
+  const beats = { from: c.beats?.from, to: c.beats?.to };
+  return isCount(from) && isCount(to) && isCount(start) && isCount(land) && from <= start && start < land && land <= to &&
+    isBeat(beats.from) && isBeat(beats.to)
+    ? { ...out, notes: { from, to, start, land }, beats: { from: beats.from, to: beats.to } } : null;
 }
 
 /** The snapshot to restore, or null: nothing saved, too old, or not something we wrote. */

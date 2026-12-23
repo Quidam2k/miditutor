@@ -18,6 +18,8 @@ export interface ChunkState {
   grown?: number; // times the outward loop has grown
   // #8585 note by note (engine/NoteOutward.ts): the follower steps it loops, inside start..end.
   notes?: { from: number; to: number; start: number; land: number };
+  /** Where the loop's end steps fall in the piece: a corrected score can number its steps differently. */
+  beats?: { from: number; to: number };
 }
 
 /** The loop's last bar: Build backwards always loops to the section's end. */

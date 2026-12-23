@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { RESTORE_MAX_AGE_MS, restorable } from '../src/renderer/components/score/sessionSnapshot';
 import { practiceLabel, parseTally, tallyNote, PRACTICE_IDLE_MS, PRACTICE_RESET_MS } from '../src/renderer/engine/PracticeTally';
 import { rangeEdited, startChunk } from '../src/renderer/engine/BackwardChunk';
+import { byNote, notesFit, startNotes } from '../src/renderer/engine/NoteOutward';
 import { parseBar } from '../src/renderer/components/score/noteEdit';
 
 const NOW = 1_000_000_000;
@@ -77,11 +78,20 @@ describe('practice tally (#10240)', () => {
 });
 
 describe('a note-by-note drill (#8585)', () => {
-  const c = { first: 40, last: 44, start: 41, end: 42, clean: 1, need: 3, done: false, out: true, grown: 0, notes: { from: 3, to: 4, start: 3, land: 4 } };
+  const c = { first: 40, last: 44, start: 41, end: 42, clean: 1, need: 3, done: false, out: true, grown: 0, notes: { from: 3, to: 4, start: 3, land: 4 }, beats: { from: 1.5, to: 2 } };
   const of = (notes: unknown) => restorable({ ...snap, loop: { first: 41, last: 42 }, chunk: { ...c, notes } }, false, NOW)?.chunk;
   it('comes back with its notes; a damaged one does not come back as a bar drill', () => {
     expect(of(c.notes)).toEqual(c);
     for (const bad of [null, {}, { from: 4, to: 3, start: 3, land: 4 }, { from: 3, to: 4, start: 3, land: 3 }, { from: 'x', to: 4, start: 3, land: 4 }]) expect(of(bad)).toBeNull();
+    expect(restorable({ ...snap, loop: { first: 41, last: 42 }, chunk: { ...c, beats: undefined } }, false, NOW)?.chunk).toBeNull();
+  });
+  it('a real drill, saved as JSON and read back, still fits its score', () => {
+    const steps = [40, 41, 41, 41, 42, 42, 43].map((measure, i) => ({ measure, notes: [60 + i], beat: i / 2 }));
+    const drill = startNotes(steps, { first: 40, last: 43 }, 4, 3)!;
+    const saved = JSON.parse(JSON.stringify({ ...snap, loop: { first: drill.start, last: drill.end }, chunk: drill }));
+    const back = restorable(saved, false, NOW)?.chunk ?? null;
+    expect(back).toEqual(drill);
+    expect(byNote(back) && notesFit(back, steps)).toBe(true);
   });
 });
 

@@ -12,9 +12,8 @@ export type HandNotes = readonly { R: number[]; L: number[] }[];
 
 /** A drill that grows by notes: the steps it loops now, and the pair it began with. */
 export interface NoteChunk extends ChunkState {
-  notes: { from: number; to: number; start: number; land: number };
-  /** Where the loop's end steps fall in the piece: a corrected score can number its steps differently. */
-  beats: { from: number; to: number };
+  notes: NonNullable<ChunkState['notes']>;
+  beats: NonNullable<ChunkState['beats']>;
 }
 
 /** Clean laps before the loop grows by a note, unless he changes it. */
@@ -63,9 +62,11 @@ export function stopRange(loop: Span, whole: Span): Span {
   return { first: Math.max(whole.first, first - BEFORE), last: Math.min(whole.last, last + AFTER) };
 }
 
-const placeOf = (steps: Steps, from: number, to: number) => ({
-  start: steps[from].measure, end: steps[to].measure, beats: { from: steps[from].beat, to: steps[to].beat },
-});
+/** Its bars, lowest to highest (across a repeat sign the music jumps back), and where its ends fall. */
+function placeOf(steps: Steps, from: number, to: number) {
+  const bars = steps.slice(from, to + 1).map((s) => s.measure);
+  return { start: Math.min(...bars), end: Math.max(...bars), beats: { from: steps[from].beat, to: steps[to].beat } };
+}
 
 /**
  * The loop that lands on step `land`, from the note before it (or from `start`: with both hands, the other hand may
@@ -122,8 +123,9 @@ export function noteRangeEdited(c: NoteChunk, bars: Span, steps: Steps): NoteChu
 /** Does a saved drill still fit this score? (A corrected score can have other steps.) */
 export function notesFit(c: NoteChunk, steps: Steps): boolean {
   const { from, to } = c.notes;
-  return from < to && steps[from]?.measure === c.start && steps[to]?.measure === loopEnd(c) &&
-    steps[from].beat === c.beats?.from && steps[to].beat === c.beats.to;
+  if (from >= to || !steps[from] || !steps[to]) return false;
+  const now = placeOf(steps, from, to);
+  return now.start === c.start && now.end === loopEnd(c) && now.beats.from === c.beats?.from && now.beats.to === c.beats.to;
 }
 
 const barWord = (a: number, b: number) => (a === b ? `bar ${a}` : `bars ${a}–${b}`);
