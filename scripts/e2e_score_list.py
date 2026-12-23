@@ -46,6 +46,26 @@ def until(test, seconds: float = 15) -> bool:
     return False
 
 
+def digits_on(page) -> list[str]:
+    """The digits over the notes, left to right (the bars' own numbers left out)."""
+    return page.evaluate("""(HEADS) => {
+      const heads = [...document.querySelectorAll(HEADS)].map((h) => h.getBoundingClientRect()).filter((r) => r.width > 0);
+      return [...document.querySelectorAll('[data-testid=score-panel] svg text')].filter((t) => /^[1-5]$/.test(t.textContent.trim()))
+        .map((t) => ({ d: t.textContent.trim(), r: t.getBoundingClientRect() }))
+        .filter(({ r }) => heads.some((h) => Math.abs((h.left + h.right) / 2 - (r.left + r.right) / 2) < 7))
+        .sort((a, b) => a.r.left - b.r.left).map((x) => x.d);
+    }""", HEADS[1:-1])
+
+
+def pick_note(page, nth: int) -> None:
+    """Click the nth note, left to right: the picker opens."""
+    page.evaluate("""([k, HEADS]) => { const hs = [...document.querySelectorAll(HEADS)].filter((e) => e.getBoundingClientRect().width > 0)
+          .sort((a, b) => a.getBoundingClientRect().left - b.getBoundingClientRect().left);
+        const r = hs[k].getBoundingClientRect();
+        hs[k].dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, clientX: r.left + r.width / 2, clientY: r.top + r.height / 2 })); }""", [nth, HEADS[1:-1]])
+    page.wait_for_selector("[data-testid=finger-picker]", timeout=5000)
+
+
 def a_score(title: str) -> bytes:
     bars = []
     for i, steps in enumerate(("CDEF", "GAGF", "EDCD", "EFGA"), 1):
@@ -132,14 +152,7 @@ def scenes(p, home: Path, master: Master, file: Path, apps: list[App], before_ex
         return Sheet(path.read_bytes()).marks()
 
     def on_screen() -> list[str]:
-        """The digits over the notes, left to right (the bars' own numbers left out)."""
-        return page.evaluate("""(HEADS) => {
-          const heads = [...document.querySelectorAll(HEADS)].map((h) => h.getBoundingClientRect()).filter((r) => r.width > 0);
-          return [...document.querySelectorAll('[data-testid=score-panel] svg text')].filter((t) => /^[1-5]$/.test(t.textContent.trim()))
-            .map((t) => ({ d: t.textContent.trim(), r: t.getBoundingClientRect() }))
-            .filter(({ r }) => heads.some((h) => Math.abs((h.left + h.right) / 2 - (r.left + r.right) / 2) < 7))
-            .sort((a, b) => a.r.left - b.r.left).map((x) => x.d);
-        }""", HEADS[1:-1])
+        return digits_on(page)
 
     def open_score() -> None:
         page.get_by_role("button", name="Score", exact=True).click()
@@ -151,11 +164,7 @@ def scenes(p, home: Path, master: Master, file: Path, apps: list[App], before_ex
         page.wait_for_timeout(800)
 
     def pick(nth: int) -> None:
-        page.evaluate("""([k, HEADS]) => { const hs = [...document.querySelectorAll(HEADS)].filter((e) => e.getBoundingClientRect().width > 0)
-              .sort((a, b) => a.getBoundingClientRect().left - b.getBoundingClientRect().left);
-            const r = hs[k].getBoundingClientRect();
-            hs[k].dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, clientX: r.left + r.width / 2, clientY: r.top + r.height / 2 })); }""", [nth, HEADS[1:-1]])
-        page.wait_for_selector("[data-testid=finger-picker]", timeout=5000)
+        pick_note(page, nth)
 
     def tap(nth: int, digit: str) -> None:
         pick(nth)
