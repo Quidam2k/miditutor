@@ -663,12 +663,12 @@ def main(argv=None) -> int:
         sync.take_over(args.box, tuple(args.anyway))
         return 0
     beat = db.with_suffix(".beat.json")  # what a watcher outside this process looks at
-    reached_at: dict[str, float] = {}
+    started, reached_at = time.time(), {}  # `started`: a box not reached yet is only news some time after it
     while True:
         began = time.time()
         reached = sync.round()
         reached_at |= {name: began for name, ok in reached.items() if ok}
-        beat.write_text(json.dumps({"at": began, "reached": reached_at}))
+        beat.write_text(json.dumps({"started": started, "at": time.time(), "reached": reached_at}))
         if args.what == "once":
             return 0 if all(reached.values()) else 1
         time.sleep(max(0.5, ROUND_S - (time.time() - began)))

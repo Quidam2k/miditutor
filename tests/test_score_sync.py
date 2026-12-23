@@ -667,3 +667,21 @@ def test_shadow_only_reads_and_takes_in_what_the_old_app_writes(s, tmp_path):
     assert Sheet((out / "p.musicxml").read_bytes()).marks() == Sheet(his).marks()
     assert {p for p in s.mac_dir.rglob("*") if p.is_file()} == set(before)
     list2.db.close()
+
+
+def test_the_heartbeat_says_who_was_reached_and_since_when_it_runs(tmp_path, monkeypatch):
+    """A watcher outside the sync reads this file: a Mac that is away must not look like one that was reached."""
+    home, library = tmp_path / "home", tmp_path / "library"
+    (home / "MidiTutor Pieces").mkdir(parents=True)
+    library.mkdir()
+    db = tmp_path / "list.db"
+    score_sync.Master(db).db.close()
+    monkeypatch.setattr(score_sync.Path, "home", lambda: home)
+    monkeypatch.setattr(score_sync, "mac", lambda host: Folder("mac", tmp_path / "away"))
+    for name, value in {"PINOCCHIO_HOST": "nowhere", "MIDITUTOR_LIBRARY": str(library), "APPDATA": str(tmp_path)}.items():
+        monkeypatch.setenv(name, value)
+    before = time.time()
+    assert score_sync.main(["--db", str(db), "once"]) == 1
+    beat = json.loads(db.with_suffix(".beat.json").read_text())
+    assert before <= beat["started"] <= beat["reached"]["pc"] <= beat["at"] <= time.time()
+    assert beat["reached"].keys() == {"pc", "library"}
