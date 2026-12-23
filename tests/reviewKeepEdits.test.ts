@@ -491,6 +491,38 @@ describe.runIf(existsSync(PYTHON))('a score on the Mac is never replaced while i
     });
   });
 
+  it('an answer he gave about one waiting edit stands; his other waiting edits, and a later change of mind, go through', async () => {
+    const answer = (...more: string[]) => execFileSync(PYTHON, ['-I', path.resolve('scripts/answer_waiting_edit.py'),
+      'tiny', '2', '1', '1', '69', 'unhold', '--why', 'he said no', '--library', lib, ...more], { encoding: 'utf8' });
+    const log = path.join(lib, 'review/tiny.events.jsonl');
+    const waiting = (id: string, note: object, digit: string) =>
+      rawOutbox(`${JSON.stringify({ id, slug: 'tiny', origin: 'pinocchio', ts: Date.now() - 86_400_000, kind: 'fingering', ...note, digit })}\n`);
+    await waiting('answered', a4, 'hold');
+    await waiting('other', e4, 'hold');
+    await writeFile(macScore(), score({ e4: HOLD })); // the first one was wiped there, and he likes it that way
+    const before = await read(log);
+    expect(answer()).toMatch(/Would add/);
+    expect(await read(log)).toBe(before);
+    answer('--go');
+    expect(answer('--go')).toMatch(/Already answered/);
+    expect((await read(log)).startsWith(before)).toBe(true);
+    const kept = (await readdir(path.join(lib, 'review'))).filter((n) => n.includes('.pre-answer-'));
+    expect(await Promise.all(kept.map((n) => read(path.join(lib, 'review', n))))).toEqual([before]);
+
+    await desk.pull();
+    await desk.pushDirty();
+    expect(marksIn(await read(macScore()))).toEqual(marksIn(score({ e4: HOLD })));
+    expect(marksIn(await read(libScore()))).toEqual(marksIn(score({ e4: HOLD })));
+    expect(await desk.notSent()).toEqual([]);
+    expect((await desk.piece('tiny')).events.map((e) => e.id)).toContain('answered'); // kept in the log
+
+    await tapOnMac(score({ e4: HOLD, a4: HOLD }), { digit: 'hold' });
+    await desk.pull();
+    await desk.pushDirty();
+    expect(marksIn(await read(macScore()))).toEqual(marksIn(score({ e4: HOLD, a4: HOLD })));
+    expect(await desk.notSent()).toEqual([]);
+  });
+
   it('a log whose score is gone does not stop the other pieces', async () => {
     await writeFile(path.join(lib, 'review/gone.events.jsonl'), `${JSON.stringify({ id: 'g', origin: 'solace', ts: 1, kind: 'withdraw', mark: 'x' })}\n`);
     await writeFile(libScore(), score({ e4: finger('1') }));
