@@ -63,8 +63,16 @@ type AppendEvent =
   | { kind: 'withdraw'; mark: string }
   | { kind: 'reject'; mark: string; note: string };
 
+interface NotSentScore {
+  /** null: not about one piece. */
+  title: string | null;
+  why: string;
+}
+
 interface ReviewBridge {
   reviewList(): Promise<Summary[]>;
+  /** Scores held back from the piano Mac, and why (#8535); the tablet has none. */
+  reviewNotSent?(): Promise<NotSentScore[]>;
   reviewPiece(slug: string): Promise<Piece>;
   reviewCrop(slug: string, rel: string): Promise<string>;
   reviewAppend(slug: string, event: AppendEvent): Promise<Piece>;
@@ -78,6 +86,7 @@ const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 // The tablet copy (#8260) is tapped, not clicked: its line and bar steppers get 44 px targets.
 const TOUCH = import.meta.env.MODE === 'web' ? ' [&_button]:min-h-11 [&_button]:min-w-11' : '';
+const NOT_SENT_POLL_MS = 10_000;
 const CHECK_POLL_MS = 4000;
 const OSMD_OPTIONS = {
   autoResize: false,
@@ -1650,11 +1659,31 @@ function ReviewList({ sort, onSort, onOpen }: { sort: SortMode; onSort: (s: Sort
   );
 }
 
+/** #8535: a score isn't copied to the Mac while that could lose his edits there; both copies stay, and this says so. */
+function NotSent() {
+  const [items, setItems] = useState<NotSentScore[]>([]);
+  useEffect(() => {
+    const look = () => void getBridge()?.reviewNotSent?.().then(setItems, () => undefined);
+    look();
+    const timer = setInterval(look, NOT_SENT_POLL_MS);
+    return () => clearInterval(timer);
+  }, []);
+  if (!items.length) return null;
+  return (
+    <div className="mx-auto mb-4 max-w-3xl rounded border border-amber-600 bg-gray-900 px-3 py-2 text-sm text-amber-300" data-testid="review-not-sent">
+      {items.map(({ title, why }) => (
+        <p key={title ?? ''}>{title ? <><b>{title}</b> was not sent to the piano Mac. {why} Both copies are kept as they are.</> : why}</p>
+      ))}
+    </div>
+  );
+}
+
 export function ReviewView() {
   const [slug, setSlug] = useState<string | null>(null);
   const [sort, setSort] = useState<SortMode>('learning');
   return (
     <div className="text-white">
+      <NotSent />
       {slug ? (
         <PieceReview key={slug} slug={slug} onBack={() => setSlug(null)} />
       ) : (

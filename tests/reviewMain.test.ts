@@ -4,7 +4,8 @@ import { cp, mkdtemp, mkdir, readFile, rm, utimes, writeFile } from 'node:fs/pro
 import { createHash } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
-import { Remote, Review, reviewConfig } from '../src/main/review';
+import { Review, reviewConfig } from '../src/main/review';
+import { folderRemote } from './folderRemote';
 
 const SCORE = '<?xml version="1.0"?><score-partwise><work><work-title>Tiny</work-title></work><part id="P1"/></score-partwise>\n';
 const sha = createHash('sha256').update(SCORE).digest('hex');
@@ -323,12 +324,7 @@ describe.runIf(existsSync(PYTHON))('Pinocchio round trip', () => {
     for (const rel of ['tiny.musicxml', 'trust.json', 'review', 'review-pages']) {
       await cp(path.join(lib, rel), path.join(pin, rel), { recursive: true });
     }
-    const remote: Remote = {
-      outbox: () => readFile(outbox(), 'utf8').catch(() => ''),
-      push: async (rels) => {
-        for (const rel of rels) await cp(path.join(lib, rel), path.join(pin, rel), { recursive: true });
-      },
-    };
+    const remote = folderRemote(lib, pin);
     mirror = new Review({ library: pin, python: '', scripts: '', mirror: true });
     desk = new Review({ library: lib, python: PYTHON, scripts }, remote);
   });
@@ -385,13 +381,16 @@ describe.runIf(existsSync(PYTHON))('Pinocchio round trip', () => {
     expect(await calls()).toBe(2);
     const pushed: string[] = [];
     desk = new Review({ library: lib, python: PYTHON, scripts: path.join(lib, 'scripts') }, {
-      outbox: () => readFile(outbox(), 'utf8').catch(() => ''),
+      ...folderRemote(lib, pin),
+      replaceScore: async (slug) => void pushed.push(`${slug}.musicxml`),
       push: async (rels) => void pushed.push(...rels),
     });
     await desk.pull();
     await settle(mark);
     expect(await calls()).toBe(2);
     // A push the closed app never finished is redone, crops and score before the layout and log.
+    await writeFile(path.join(lib, 'tiny.pre-fix.musicxml'), SCORE);
+    await writeFile(path.join(lib, 'tiny.musicxml'), SCORE.replace('Tiny', 'Tiny2'));
     await desk.pushDirty();
     expect(pushed).toEqual(['review/tiny.proposals', 'review-pages/tiny', 'tiny.musicxml',
       'review/tiny.layout.json', 'review/tiny.events.jsonl', 'trust.json']);
@@ -440,12 +439,7 @@ describe.runIf(existsSync(PYTHON))('fingering from Pinocchio', () => {
       await cp(path.join(lib, rel), path.join(pin, rel), { recursive: true });
     }
     const outbox = path.join(pin, 'review', 'outbox.jsonl');
-    const remote: Remote = {
-      outbox: () => readFile(outbox, 'utf8').catch(() => ''),
-      push: async (rels) => {
-        for (const rel of rels) await cp(path.join(lib, rel), path.join(pin, rel), { recursive: true });
-      },
-    };
+    const remote = folderRemote(lib, pin);
     const mirror = new Review({ library: pin, python: '', scripts: '', mirror: true });
     // The real fingering scripts beside the same stand-ins the round trip above uses.
     const scripts = path.join(lib, 'scripts');

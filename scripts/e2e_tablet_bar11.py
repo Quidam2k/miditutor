@@ -19,8 +19,10 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-# #8334: no "--hold 92@4" any more. Todd took the hold marks off bars 2 and 4 of Sorcerer's on the
-# Mac (12/17), so bar 4's second Ab6 is struck again and a held key would leave the run stuck there.
+# #8334: no "--hold 92@4", because the pieces baked on 12/20 had no tie on bar 4's second Ab6, so it is
+# struck. Not Todd's doing, as 39ad01e said: our own Review app copied an older score over the Mac's on
+# 12/17 and wiped his ties on bars 2 and 4 (#8535). He put bar 4's back on 12/22: a build baked from
+# that score needs "--hold", "92@4" here again.
 HARNESS = [sys.executable, str(ROOT / "scripts" / "perf_tablet_web.py")]
 
 

@@ -13,11 +13,13 @@ import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { Layout, MarkCheck, MarkState, Proposal, ReviewEvent, ReviewState, foldReview, markCheck, orderEvents } from '../shared/review';
 import { isNoteMark } from '../shared/fingering';
 import { pieceTitle } from '../shared/pieceFiles';
 import { contentSha256 } from './contentSha';
+import { notApplied, onlyOnMac, superseded } from './keepEdits';
 import { isPieceStem } from './scoreFiles';
 
 export interface ReviewConfig {
@@ -34,13 +36,31 @@ export interface ReviewConfig {
   pinocchio?: string;
 }
 
+/** Pinocchio's score is not the one we read: nothing was replaced. */
+export class ScoreChanged extends Error {}
+
 /** The desk's link to Pinocchio's copy of the review (ssh in the app; a fake in tests). */
 export interface Remote {
-  /** Every line in Pinocchio's review/outbox.jsonl ('' when there is none). */
+  /** Every line in Pinocchio's review/outbox.jsonl ('' when there is none); rejects when it can't be read. */
   outbox(): Promise<string>;
-  /** Copy these library-relative files and folders to the same place in Pinocchio's copy. */
+  /** Pinocchio's copy of a score; null when it has none. Rejects when it can't be read. */
+  readScore(slug: string): Promise<Buffer | null>;
+  /** Put `score` in place of `was` (null: none there), keeping a dated copy; ScoreChanged, changing nothing, if it is no longer `was` (#8535). */
+  replaceScore(slug: string, score: Buffer, was: Buffer | null): Promise<void>;
+  /** Copy these library-relative files and folders to the same place in Pinocchio's copy. Never a score: replaceScore. */
   push(rels: string[]): Promise<void>;
 }
+
+/** Runs ssh or scp; the error carries the exit code. */
+type Run = (cmd: string, args: string[]) => Promise<Buffer>;
+
+const runRemote: Run = (cmd, args) => new Promise((resolve, reject) => {
+  execFile(cmd, ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', ...args],
+    { windowsHide: true, maxBuffer: 16 * 1024 * 1024, timeout: 5 * 60_000, encoding: 'buffer' },
+    (err, stdout, stderr) => (err
+      ? reject(Object.assign(new Error(`${cmd}: ${stderr.toString().trim() || err.message}`), { code: err.code }))
+      : resolve(stdout)));
+});
 
 /** --name=value from argv, else the env var, else undefined. */
 const option = (argv: string[], name: string, env: string): string | undefined =>
@@ -65,16 +85,44 @@ export function mirrorConfig(piecesDir: string): ReviewConfig | null {
 }
 
 /** Pinocchio's pieces folder over ssh; scp speaks SFTP (OpenSSH 9+), so remote paths are literal. */
-export function sshRemote(host: string, library: string, dir = process.env.MIDITUTOR_REVIEW_REMOTE_DIR || 'MidiTutor Pieces'): Remote {
-  const run = (cmd: string, args: string[]) => new Promise<string>((resolve, reject) => {
-    execFile(cmd, ['-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', ...args],
-      { windowsHide: true, maxBuffer: 16 * 1024 * 1024, timeout: 5 * 60_000 },
-      (err, stdout, stderr) => (err ? reject(new Error(`${cmd}: ${stderr.trim() || err.message}`)) : resolve(stdout)));
-  });
+export function sshRemote(host: string, library: string, dir = process.env.MIDITUTOR_REVIEW_REMOTE_DIR || 'MidiTutor Pieces', run = runRemote): Remote {
   // A shell word for the remote side (only for ssh commands; dir is ours, not his input).
   const quote = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
+  const inPieces = (command: string) => run('ssh', [host, `cd "$HOME"/${quote(dir)} || exit 1; ${command}`]);
+  const md5 = (bytes: Buffer) => createHash('md5').update(bytes).digest('hex');
   return {
-    outbox: () => run('ssh', [host, `cat "$HOME"/${quote(`${dir}/review/outbox.jsonl`)} 2>/dev/null || true`]),
+    outbox: async () => (await inPieces('if [ -e review/outbox.jsonl ]; then cat review/outbox.jsonl; fi')).toString('utf8'),
+    readScore: (slug) => {
+      const file = quote(`./${slug}.musicxml`);
+      return inPieces(`if [ -e ${file} ]; then cat ${file}; else exit ${NO_SCORE}; fi`).catch((err) => {
+        if (err.code === NO_SCORE) return null;
+        throw err;
+      });
+    },
+    async replaceScore(slug, score, was) {
+      const id = randomUUID().slice(0, 8);
+      const incoming = `review/.incoming-${id}.musicxml`;
+      const local = path.join(os.tmpdir(), `miditutor-${id}.musicxml`);
+      try {
+        await fs.writeFile(local, score);
+        await run('scp', ['-q', local, `${host}:${dir}/${incoming}`]);
+      } finally {
+        await fs.rm(local, { force: true });
+      }
+      const [file, next] = [quote(`./${slug}.musicxml`), quote(incoming)];
+      const now = new Date(Date.now() - new Date().getTimezoneOffset() * 60_000).toISOString();
+      const kept = quote(`review/score-backups/${slug}.${now.slice(0, 10)}-${now.slice(11, 19).replace(/:/g, '')}-${id}.musicxml`);
+      const stop = (code: number) => `{ rm -f ${next}; exit ${code}; }`;
+      // Checked again right before the swap: he may have tapped a note while the file was on its way.
+      const ready = was
+        ? `mkdir -p review/score-backups && cp -p ${file} ${kept} || ${stop(1)}; ` +
+          `[ "$(md5 -q ${kept})" = ${md5(was)} ] && [ "$(md5 -q ${file})" = ${md5(was)} ] || ${stop(SCORE_CHANGED)}`
+        : `[ ! -e ${file} ] || ${stop(SCORE_CHANGED)}`;
+      await inPieces(`PATH="$PATH:/sbin"; [ "$(md5 -q ${next})" = ${md5(score)} ] || ${stop(1)}; ${ready}; mv ${next} ${file}`)
+        .catch((err) => {
+          throw err.code === SCORE_CHANGED ? new ScoreChanged('the score changed on the Mac') : err;
+        });
+    },
     async push(rels) {
       const parents = [...new Set(rels.map((r) => path.posix.dirname(r)))];
       await run('ssh', [host, `cd "$HOME" && mkdir -p ${parents.map((p) => quote(`${dir}/${p}`)).join(' ')}`]);
@@ -92,6 +140,9 @@ export function sshRemote(host: string, library: string, dir = process.env.MIDIT
   };
 }
 
+// Exit codes of our own ssh commands.
+const NO_SCORE = 44;
+const SCORE_CHANGED = 45;
 const ID = /^[A-Za-z0-9-]{1,64}$/;
 // review_queue.py exit codes that mean "not now": another check holds the lock, or Solace is short of memory.
 const QUEUE_BUSY = 3;
@@ -159,6 +210,14 @@ export class Review {
   private dirty = new Set<string>();
   private pushTimer: NodeJS.Timeout | null = null;
   private pushing = false;
+  // #8535: scores held back from Pinocchio because its copy may have edits this one lacks.
+  /** Why his changes there can't be trusted to be here; null once a pull has read them all. */
+  private unread: string | null = 'The changes you made on the piano Mac have not been read yet.';
+  private pullFailed = false;
+  /** Pieces with an outbox line this build can't take in. */
+  private unknown = new Set<string>();
+  /** Held-back pieces and why, for the screen; the next pull tries them again. */
+  private heldBack = new Map<string, string>();
 
   constructor(private readonly cfg: ReviewConfig, private readonly remote: Remote | null = null) {
     // Catches whatever the last session wrote after its final backup.
@@ -461,25 +520,37 @@ export class Review {
 
   private async pullOnce() {
     const incoming = new Map<string, ReviewEvent[]>();
-    for (const line of (await this.remote!.outbox()).split('\n')) {
+    const outbox = await this.remote!.outbox().catch((err) => {
+      this.unread = 'The changes you made on the piano Mac could not be read.';
+      this.pullFailed = true;
+      throw err;
+    });
+    this.pullFailed = false;
+    this.unread = null;
+    this.unknown.clear();
+    for (const line of outbox.split('\n')) {
       if (!line.trim()) continue;
       let e: Record<string, unknown>;
       try {
         e = JSON.parse(line);
       } catch {
+        // Whose edit it is can't be told: no score is replaced until it reads.
+        this.unread = 'One of the changes you made on the piano Mac could not be read.';
+        console.warn('[review] pull: a damaged outbox line');
         continue;
       }
       const { slug, ...event } = e ?? {};
       const ids = [event.id, ...(['mark', 'proposal'] as const).filter((k) => k in event).map((k) => event[k])];
-      if (typeof slug !== 'string' || !isPieceStem(slug) || !ids.every((i) => typeof i === 'string' && ID.test(i)) ||
-          typeof event.kind !== 'string' || !PINOCCHIO_KINDS.has(event.kind) || typeof event.ts !== 'number') continue;
-      if (!existsSync(this.scorePath(slug))) continue;
-      if (event.kind === 'fingering') {
-        try {
-          checkFingering(event);
-        } catch {
-          continue;
-        }
+      if (typeof slug !== 'string' || !isPieceStem(slug) || !existsSync(this.scorePath(slug))) {
+        console.warn(`[review] pull: skipped a line for a piece that is not here: ${String(slug)}`);
+        continue;
+      }
+      if (!ids.every((i) => typeof i === 'string' && ID.test(i)) || typeof event.kind !== 'string' ||
+          !PINOCCHIO_KINDS.has(event.kind) || typeof event.ts !== 'number' || (event.kind === 'fingering' && !isFingering(event))) {
+        // A newer Mac app can send edits this build doesn't know. It stays in the outbox, and the score stays put.
+        this.unknown.add(slug);
+        console.warn(`[review] pull ${slug}: cannot take in ${String(event.kind)} ${JSON.stringify(event.digit)}`);
+        continue;
       }
       // `received` is the desk's clock: "Try again" is answered by a check that ran after it (the Mac's clock may differ).
       incoming.set(slug, [...(incoming.get(slug) ?? []), { ...event, origin: 'pinocchio', received: Date.now() } as ReviewEvent]);
@@ -498,10 +569,11 @@ export class Review {
       try {
         await this.ensureLayout(slug);
         await this.serial(async () => this.updateTrust(slug, await this.piece(slug)));
-        await this.carryOut(slug);
       } catch (err) {
+        // A scan that won't line up is no reason to leave his edits out of the score (#8535).
         console.warn(`[review] pull ${slug}: ${(err as Error).message}`);
       }
+      await this.carryOut(slug).catch((err) => console.warn(`[review] pull ${slug}: ${(err as Error).message}`));
     }
     if (!this.pulledOnce) {
       // First pull since the desk app opened: finish requests a closed app left undone, and
@@ -512,6 +584,7 @@ export class Review {
         this.dirty.add(slug);
       }
     }
+    for (const slug of this.heldBack.keys()) this.dirty.add(slug);
     // Also retries a push that failed (Pinocchio asleep).
     if (this.dirty.size) this.schedulePush();
   }
@@ -531,7 +604,7 @@ export class Review {
     for (const e of orderEvents(piece.events)) {
       if (e.kind !== 'fingering' || done.has(e.id) || failed.has(e.id) || this.attempted.has(e.id)) continue;
       this.attempted.add(e.id);
-      await this.applyFingering(slug, e);
+      await this.applyFingering(slug, e, superseded(e, piece.events));
     }
     for (const e of orderedRequests(piece.events)) {
       if (this.attempted.has(e.id) || failed.has(e.id)) continue;
@@ -554,13 +627,14 @@ export class Review {
    * #9988: write one of his fingerings into the library score (scripts/set_fingering.py).
    * Logged as `fingered` with the score's sha before and after, so his confirmed lines
    * stand; a failure is logged as request_failed. The caller holds no lock.
+   * `settled`: a later edit of that mark is already in (#8535), so this one is only logged.
    */
-  private applyFingering(slug: string, e: Extract<ReviewEvent, { kind: 'fingering' }>): Promise<ReviewPiece> {
+  private applyFingering(slug: string, e: Extract<ReviewEvent, { kind: 'fingering' }>, settled = false): Promise<ReviewPiece> {
     return this.serial(async () => {
       const before = (await this.piece(slug)).sha;
       const args = [this.scorePath(slug), e.measure, e.staff, e.onset, e.midi, e.digit ?? 'none'].map(String);
       try {
-        await this.python('set_fingering.py', args);
+        if (!settled) await this.python('set_fingering.py', args);
         const after = createHash('sha256').update(await fs.readFile(this.scorePath(slug))).digest('hex');
         await this.writeEvents(slug, [{ kind: 'fingered', request: e.id, before, after, id: randomUUID(), origin: 'solace', ts: Date.now() }]);
       } catch (err) {
@@ -587,10 +661,48 @@ export class Review {
     this.pushTimer.unref();
   }
 
+  private macBase = (slug: string) => path.join(this.reviewDir(), 'mac-base', `${slug}.musicxml`);
+
+  /** The Mac's copy as of now: whatever differs from it later was changed there (sync_pieces.sh reads these too). */
+  private async rememberMac(slug: string, score: Buffer) {
+    const file = this.macBase(slug);
+    if ((await fs.readFile(file).catch(() => null))?.equals(score)) return;
+    await fs.mkdir(path.dirname(file), { recursive: true });
+    await fs.writeFile(`${file}.tmp`, score);
+    await fs.rename(`${file}.tmp`, file);
+  }
+
+  /** The desk's score and the Mac's, once everything on the Mac's is in the desk's; else why not (#8535). */
+  private async readBoth(slug: string): Promise<{ score: Buffer; was: Buffer | null } | string> {
+    const was = await this.remote!.readScore(slug);
+    // Under the queue, so neither is caught halfway through an edit.
+    const [score, events] = await this.serial(async () => [await fs.readFile(this.scorePath(slug)), await this.readEvents(slug)] as const);
+    if (!was || was.equals(score)) return { score, was };
+    if (this.unread) return `${this.unread} Nothing was sent there.`;
+    if (this.unknown.has(slug)) return "It has a change from the Mac that this version of Review can't add. Review needs an update.";
+    const refused = notApplied(events);
+    if (refused.length) return `A change you made on the Mac could not be added here: ${some(refused)}.`;
+    const names = (await fs.readdir(this.cfg.library)).filter((n) => n.startsWith(`${slug}.pre-`) && n.endsWith('.musicxml'));
+    const [base, ...older] = await Promise.all([this.macBase(slug), ...names.map((n) => path.join(this.cfg.library, n))]
+      .map((f) => fs.readFile(f, 'utf8').catch(() => null)));
+    const missing = onlyOnMac(was.toString('utf8'), score.toString('utf8'), base, older.filter((x) => x !== null), events);
+    return missing.length ? `The Mac's copy has something this one doesn't: ${some(missing)}.` : { score, was };
+  }
+
+  /** Scores not sent to the Mac because that could lose his edits there, in plain words for the screen (#8535). */
+  async notSent(): Promise<{ title: string | null; why: string }[]> {
+    return [
+      ...(this.pullFailed ? [{ title: null, why: `${this.unread} Nothing was sent there; trying again every 2 minutes.` }] : []),
+      ...await Promise.all([...this.heldBack].map(async ([slug, why]) =>
+        ({ title: pieceTitle(await fs.readFile(this.scorePath(slug), 'utf8').catch(() => ''), slug), why }))),
+    ];
+  }
+
   /**
    * Copy the dirty pieces' review files to Pinocchio, in the order that keeps its copy
    * usable if a copy dies part way: proposals and crops, then the score, then the
-   * layout and log that describe it, then trust.json.
+   * layout and log that describe it, then trust.json. A piece whose score there has
+   * anything this one lacks is left alone, all of it, and says so (#8535).
    */
   async pushDirty() {
     this.pushTimer = null;
@@ -602,15 +714,37 @@ export class Review {
     await this.serial(async () => undefined);
     const slugs = [...this.dirty];
     this.dirty.clear();
+    const push = async (rels: string[]) => {
+      const here = rels.filter((r) => existsSync(path.join(this.cfg.library, r)));
+      if (here.length) await this.remote!.push(here);
+    };
+    const hold = (slug: string, why: string) => {
+      this.heldBack.set(slug, why);
+      console.warn(`[review] push ${slug}: held back. ${why}`);
+    };
     try {
-      const rels = [
-        ...slugs.map((s) => `review/${s}.proposals`),
-        ...slugs.map((s) => `review-pages/${s}`),
-        ...slugs.map((s) => `${s}.musicxml`),
-        ...slugs.flatMap((s) => [`review/${s}.layout.json`, `review/${s}.events.jsonl`]),
-        'trust.json',
-      ];
-      await this.remote.push(rels.filter((r) => existsSync(path.join(this.cfg.library, r))));
+      const ready = new Map<string, { score: Buffer; was: Buffer | null }>();
+      for (const slug of slugs) {
+        const both = await this.readBoth(slug);
+        if (typeof both === 'string') hold(slug, both);
+        else ready.set(slug, both);
+      }
+      await push([...ready.keys()].flatMap((s) => [`review/${s}.proposals`, `review-pages/${s}`]));
+      for (const [slug, { score, was }] of ready) {
+        if (!was?.equals(score)) {
+          try {
+            await this.remote.replaceScore(slug, score, was);
+          } catch (err) {
+            if (!(err instanceof ScoreChanged)) throw err;
+            hold(slug, 'You changed it on the Mac a moment ago. Review takes that in first, then tries again.');
+            ready.delete(slug);
+            continue;
+          }
+        }
+        await this.rememberMac(slug, score);
+        this.heldBack.delete(slug);
+      }
+      if (ready.size) await push([...[...ready.keys()].flatMap((s) => [`review/${s}.layout.json`, `review/${s}.events.jsonl`]), 'trust.json']);
       ok = true;
     } catch (err) {
       console.warn(`[review] push: ${(err as Error).message}`);
@@ -618,7 +752,7 @@ export class Review {
     } finally {
       this.pushing = false;
     }
-    // Failed: the next pull retries. Changed meanwhile: go again.
+    // Failed or held back: the next pull retries. Changed meanwhile: go again.
     if (ok && this.dirty.size) this.schedulePush();
   }
 
@@ -670,11 +804,11 @@ export class Review {
     if (typeof input.kind !== 'string' || !USER_KINDS.has(input.kind)) {
       throw new Error(`not an event he can add: ${String(input.kind)}`);
     }
-    return this.serial(async () => {
+    const { next, fingering } = await this.serial(async (): Promise<{ next: ReviewPiece; fingering?: Extract<ReviewEvent, { kind: 'fingering' }> }> => {
       const piece = await this.piece(slug);
       const origin = this.mirror ? 'pinocchio' : 'solace';
       const event = { ...input, id: randomUUID(), origin, ts: Date.now() } as ReviewEvent;
-      if (event.kind === 'fingering') checkFingering(input);
+      if (event.kind === 'fingering' && !isFingering(input)) throw new Error('bad fingering');
       if (event.kind === 'confirm_system') {
         if (!piece.layout?.systems.some((s) => s.index === event.system && s.measures)) {
           throw new Error(`line ${event.system} can't be confirmed: the scan and the score don't line up there`);
@@ -687,11 +821,13 @@ export class Review {
       }
       await this.writeEvents(slug, [event]);
       const next = await this.piece(slug);
-      if (this.mirror) return next;
-      if (event.kind === 'fingering') return this.applyFingering(slug, event);
+      if (this.mirror) return { next };
+      if (event.kind === 'fingering') return { next, fingering: event };
       await this.updateTrust(slug, next);
-      return this.queueChecks(next);
+      return { next: this.queueChecks(next) };
     });
+    // After, not inside: it takes the same queue, and waiting for itself hung every later save (#8535).
+    return fingering ? this.applyFingering(slug, fingering) : next;
   }
 
   /** The piece's log; on Pinocchio, plus what he did there that the desk hasn't taken yet. */
@@ -843,13 +979,14 @@ export class Review {
 }
 
 /** #9988: a fingering event's fields, before it reaches the log or the python script. */
-function checkFingering(e: Record<string, unknown>) {
+function isFingering(e: Record<string, unknown>) {
   const int = (v: unknown) => Number.isInteger(v) && (v as number) >= 0;
-  if (!int(e.measure) || !int(e.staff) || !int(e.midi) || typeof e.onset !== 'number' || !Number.isFinite(e.onset) ||
-      e.onset < 0 || !isNoteMark(e.digit)) {
-    throw new Error('bad fingering');
-  }
+  return int(e.measure) && int(e.staff) && int(e.midi) && typeof e.onset === 'number' && Number.isFinite(e.onset) &&
+    e.onset >= 0 && isNoteMark(e.digit);
 }
+
+/** The first few of a list, for one line on screen. */
+const some = (items: string[]) => items.slice(0, 3).join(', ') + (items.length > 3 ? ` and ${items.length - 3} more` : '');
 
 type Request = Extract<ReviewEvent, { kind: 'accept_request' | 'recheck' }>;
 

@@ -42,6 +42,7 @@ contextBridge.exposeInMainWorld('tutorBridge', {
   // Scan review (#9664): null from reviewInfo unless the desk app was started with a review library.
   reviewInfo: () => ipcRenderer.invoke('review:info'),
   reviewList: () => ipcRenderer.invoke('review:list'),
+  reviewNotSent: () => ipcRenderer.invoke('review:notSent'),
   reviewPiece: (slug: string) => ipcRenderer.invoke('review:piece', slug),
   reviewCrop: (slug: string, rel: string) => ipcRenderer.invoke('review:crop', slug, rel),
   reviewAppend: (slug: string, event: unknown) => ipcRenderer.invoke('review:append', slug, event),

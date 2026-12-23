@@ -487,6 +487,7 @@ const startTutorApi = () => {
   handle('review:info', () => (review ? { library: review.library, mirror: review.mirror, startHere: review.startHere } : null));
   if (review) {
     handle('review:list', () => review.list());
+    handle('review:notSent', () => review.notSent());
     handle('review:piece', (_e, slug: string) => review.ensureLayout(slug));
     handle('review:crop', (_e, slug: string, rel: string) => review.crop(slug, rel));
     handle('review:append', (_e, slug: string, event: Record<string, unknown>) => review.append(slug, event));

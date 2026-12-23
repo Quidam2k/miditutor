@@ -345,6 +345,29 @@ export function nextSamePitch(xml: string, target: FingerTarget, impl?: XmlImpl)
   }
 }
 
+/** Where each fingered or tied note sits, and its marks (#8535). */
+export type NoteMarks = Map<string, { at: FingerTarget; finger: string; tie: string }>;
+
+/** Every finger and "hold" (tie) mark in the score; throws when it can't be read. */
+export function marksOf(xml: string, impl?: XmlImpl): NoteMarks {
+  const parsed = parseScore(xml, impl);
+  if (typeof parsed === 'string') throw new Error(parsed);
+  const out: NoteMarks = new Map();
+  walkNotes(parsed.part, Infinity, (note, at) => {
+    const finger = children(note, 'notations')
+      .flatMap((n) => children(n, 'technical'))
+      .flatMap((t) => children(t, 'fingering'))
+      .map((f) => (f.textContent || '').trim())
+      .join(' ');
+    const tie = holdMarks(note).length ? 'hold' : '';
+    if (!finger && !tie) return;
+    const key = `${at.measure}/${at.staff}/${Math.round(at.onset * 1e4)}/${at.midi}`;
+    const had = out.get(key); // two voices can share a note: keep both notes' marks
+    out.set(key, { at, finger: [had?.finger, finger].filter(Boolean).join(' '), tie: had?.tie || tie });
+  });
+  return out;
+}
+
 /** #10146: every note marked "hold"; [] when the score can't be read. */
 export function holdsOf(xml: string, impl?: XmlImpl): FingerTarget[] {
   if (!xml.includes('other-play')) return [];
