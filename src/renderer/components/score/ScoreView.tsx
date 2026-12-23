@@ -2407,7 +2407,7 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
     putNotes(c, { on: true });
     useSettingsStore.getState().setPieceLoop(pieceLabelRef.current, { first: c.first, last: c.last });
   };
-  const stepNames = (i: number) => [...new Set((stepNotesRef.current[i] ?? []).map(writtenOf).filter((w): w is WrittenNote => w !== null).map(writtenName))].join('+');
+  const stepNames = (i: number) => [...new Set([...(stepNotesRef.current[i] ?? [])].sort((a, b) => toMidi(a) - toMidi(b)).map(writtenOf).filter((w): w is WrittenNote => w !== null).map(writtenName))].join('+');
   const pairNames = (c: NoteChunk) => `${stepNames(c.notes.from)} → ${stepNames(c.notes.to)}`;
   // #6460 trouble spots. The 3 s line under the toolbar for added / ticked-off spots.
   const showSpotTip = (text: string) => {
@@ -3131,7 +3131,7 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
     chunkEvent(state, { grew, wrongInLap: wrong, ...(hit ? { reached: true } : {}) });
     if (grew) {
       applyLoop({ first: state.start, last: loopEnd(state) }, true, state.notes);
-      setGrewTip(byNote(state) ? noteGrewLabel(state) : state.out ? outwardGrewLabel(state) : grewLabel(state));
+      setGrewTip(byNote(state) && byNote(c) ? noteGrewLabel(c, state, followerRef.current?.steps ?? []) : state.out ? outwardGrewLabel(state) : grewLabel(state));
       window.clearTimeout(grewTipTimerRef.current);
       grewTipTimerRef.current = window.setTimeout(() => setGrewTip(''), 3000);
     }
@@ -6113,7 +6113,9 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
                       onClick={toggleOutward}
                       disabled={watching || !!block || (!!chunk && !chunk.out) || (!chunk && growBy === 'bar' && loopBars.first === firstPieceBar && loopBars.last === lastBar)}
                       className={`${btn} ${chunk?.out ? 'bg-yellow-500 text-gray-950 hover:bg-yellow-400' : ''}`}
-                      title="Loop just this spot; after enough clean laps, add a bar on each side, until it fills the smallest starred range around it (or the whole piece)"
+                      title={(chunk ? byNote(chunk) : growBy === 'note')
+                        ? 'Loop just the hard jump; after enough clean laps, add a note on each side, up to the Selected bars'
+                        : 'Loop just this spot; after enough clean laps, add a bar on each side, until it fills the smallest starred range around it (or the whole piece)'}
                       data-testid="build-outward"
                     >
                       {chunk?.out ? 'Outward: on' : 'Build outward'}

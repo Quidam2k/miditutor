@@ -37,7 +37,9 @@ describe('Build outward note by note (#8585)', () => {
     expect(noteLapDone(c, 1, steps, 3)).toEqual({ state: c, grew: false, reached: false });
     const r = noteLapDone(c, 0, steps, 3);
     expect(r).toMatchObject({ grew: true, reached: false, state: { clean: 0, grown: 1, start: 41, end: 42, notes: { from: 2, to: 6, start: 3, land: 4 } } });
-    expect(noteGrewLabel(r.state)).toBe('Grew by a note: now bars 41–42');
+    expect(noteGrewLabel(start(), r.state, steps)).toBe('Added a note each side: now 4 notes, bars 41–42');
+    const one = { ...r.state, notes: { ...r.state.notes, from: start().notes.from } }; // no room before
+    expect(noteGrewLabel(start(), one, steps)).toBe('Added a note after: now 3 notes, bars 41–42');
     c = clean(r.state, 3);
     expect(c.notes).toEqual({ from: 1, to: 7, start: 3, land: 4 });
     expect([c.start, c.end]).toEqual([41, 43]);

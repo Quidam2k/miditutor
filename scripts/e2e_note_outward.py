@@ -3,7 +3,8 @@
 Same recipe as e2e_outward.py (hidden, muted copy; MIDITUTOR_URL, MIDITUTOR_TOKEN_FILE, MIDITUTOR_CDP).
 Minuet in G, loop bars 3-4, Grow by: note. The start pair moves with Start earlier / Start later, 3 clean laps
 take in a note on each side, a wrong lap doesn't count, no trouble spot counts these laps, Keep going
-is off meanwhile, and Build outward by bar still works as before afterwards. Still to add when it first runs: relaunch, layout change, hand switch, typed bars,
+is off meanwhile, and Build outward by bar still works as before afterwards. Still to add when it first runs: the saved drill comes back on the same
+notes after a relaunch (Jarvis, row 19854), layout change, hand switch, typed bars,
 and finishing the drill.
 """
 from __future__ import annotations

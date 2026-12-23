@@ -3,7 +3,9 @@
 Same recipe as e2e_outward.py (hidden, muted copy; MIDITUTOR_URL, MIDITUTOR_TOKEN_FILE, MIDITUTOR_CDP).
 Five made-up bars of eighths at a marked 100, once with a swing mark and once without. Even playing of the marked
 piece brings up one line, once that day; swung playing doesn't; Straight brings back even eighths everywhere and
-says nothing; the piece with no mark behaves as before. Still to add when it first runs: Keep going's cursor.
+says nothing; the piece with no mark behaves as before. Still to add when it first runs: Keep going's cursor, and an unmarked
+piece compared with the installed version (row 19854): the same __playLog, and the same fields on every follow, lap,
+pass and keep event for the same playing.
 """
 from __future__ import annotations
 

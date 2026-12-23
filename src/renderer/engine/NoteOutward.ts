@@ -128,14 +128,18 @@ export function notesFit(c: NoteChunk, steps: Steps): boolean {
 
 const barWord = (a: number, b: number) => (a === b ? `bar ${a}` : `bars ${a}–${b}`);
 
+const noteCount = (c: NoteChunk, steps: Steps) =>
+  playable(steps, { first: c.start, last: loopEnd(c) }).filter((i) => i >= c.notes.from && i <= c.notes.to).length;
+
 /** "Note by note: 4 notes, bars 41–42 · clean ●○○ 1 of 3 · up to bars 40–44". */
 export function noteLabel(c: NoteChunk, steps: Steps): string {
-  const n = playable(steps, { first: c.start, last: loopEnd(c) }).filter((i) => i >= c.notes.from && i <= c.notes.to).length;
   if (c.done) return `Note by note: all of ${barWord(c.first, c.last)} · ${c.clean} clean laps`;
   const dots = '●'.repeat(Math.min(c.clean, c.need)) + '○'.repeat(Math.max(0, c.need - c.clean));
-  return `Note by note: ${n} notes, ${barWord(c.start, loopEnd(c))} · clean ${dots} ${c.clean} of ${c.need} · up to ${barWord(c.first, c.last)}`;
+  return `Note by note: ${noteCount(c, steps)} notes, ${barWord(c.start, loopEnd(c))} · clean ${dots} ${c.clean} of ${c.need} · up to ${barWord(c.first, c.last)}`;
 }
 
-export function noteGrewLabel(c: NoteChunk): string {
-  return `Grew by a note: now ${barWord(c.start, loopEnd(c))}`;
+/** What the loop took in, from `was` to `c`; at a limit it grows on one side only. */
+export function noteGrewLabel(was: NoteChunk, c: NoteChunk, steps: Steps): string {
+  const side = c.notes.from === was.notes.from ? 'after' : c.notes.to === was.notes.to ? 'before' : 'each side';
+  return `Added a note ${side}: now ${noteCount(c, steps)} notes, ${barWord(c.start, loopEnd(c))}`;
 }
