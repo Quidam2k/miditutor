@@ -66,6 +66,8 @@ def main(argv=None) -> int:
     if is_open():
         sys.exit("MidiTutor Review is open - close it first.")
     kept = log.with_name(f"{log.name}.pre-answer-{time.strftime('%Y%m%d-%H%M%S')}")
+    while kept.exists():  # two answers in one second: the first one's copy is the log as it was
+        kept = kept.with_name(kept.name + "b")
     shutil.copy2(log, kept)
     with log.open("ab") as f:
         f.write(json.dumps(event).encode() + b"\n")
