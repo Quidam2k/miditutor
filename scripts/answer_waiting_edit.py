@@ -14,7 +14,6 @@ from __future__ import annotations
 import argparse
 import json
 import shutil
-import subprocess
 import sys
 import time
 import uuid
@@ -22,17 +21,10 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import localcfg  # noqa: E402
+from install_review_desk import is_open  # noqa: E402
 from set_fingering import _MARKS  # noqa: E402
 
 TIES = ("hold", "unhold")
-
-
-def review_is_open() -> bool:
-    if sys.platform != "win32":
-        return False
-    out = subprocess.run(["tasklist", "/FI", "IMAGENAME eq MidiTutor Review.exe", "/NH"],
-                         capture_output=True, text=True, check=True).stdout
-    return "miditutor review" in out.lower()
 
 
 def main(argv=None) -> int:
@@ -71,7 +63,7 @@ def main(argv=None) -> int:
     print(("Adding: " if args.go else "Would add: ") + json.dumps(event))
     if not args.go:
         return 0
-    if review_is_open():
+    if is_open():
         sys.exit("MidiTutor Review is open - close it first.")
     kept = log.with_name(f"{log.name}.pre-answer-{time.strftime('%Y%m%d-%H%M%S')}")
     shutil.copy2(log, kept)

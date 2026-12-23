@@ -20,7 +20,7 @@ import localcfg  # noqa: E402
 
 REPO = Path(__file__).resolve().parent.parent
 BUILD = REPO / "out" / "MidiTutor-win32-x64"
-DEST = Path(os.environ["LOCALAPPDATA"]) / "MidiTutor Review"
+DEST = Path(os.environ.get("LOCALAPPDATA", "")) / "MidiTutor Review"
 EXE = DEST / "MidiTutor.exe"
 LIBRARY = str(Path(localcfg.get("library", "MIDITUTOR_LIBRARY") or Path.home() / "piano" / "library"))
 BACKUP = str(Path(localcfg.get("review_backup", "MIDITUTOR_REVIEW_BACKUP") or Path.home() / "miditutor-review-backup"))
@@ -43,16 +43,23 @@ def flags() -> str:
                      f'--review-pinocchio={PINOCCHIO}', "--start-review"])
 
 
+def is_open(exe: Path = EXE) -> bool:
+    """Is Review running? Its process is MidiTutor.exe, like the tutor's, so the name can't tell. Windows lets a
+    running exe be renamed, but not opened for writing. Nothing is written."""
+    if not exe.is_file():
+        return False
+    try:
+        with exe.open("r+b"):
+            return False
+    except PermissionError:
+        return True
+
+
 def main() -> int:
     if not (BUILD / "MidiTutor.exe").is_file():
         sys.exit(f"No packaged build in {BUILD} - run: npx electron-forge package")
-    if EXE.is_file():
-        # Windows won't rename a running exe: that is the "is it open" test.
-        try:
-            EXE.rename(EXE.with_suffix(".exe.chk"))
-            EXE.with_suffix(".exe.chk").rename(EXE)
-        except PermissionError:
-            sys.exit(f"{NAME} is open - close it first.")
+    if is_open():
+        sys.exit(f"{NAME} is open - close it first.")
     r = subprocess.run(["robocopy", str(BUILD), str(DEST), "/MIR", "/NFL", "/NDL", "/NJH", "/NJS", "/NP"])
     if r.returncode >= 8:
         sys.exit(f"robocopy failed ({r.returncode})")
