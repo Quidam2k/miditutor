@@ -2,6 +2,8 @@
 import hashlib
 import http.client
 import json
+import re
+import subprocess
 import sys
 import threading
 import time
@@ -161,6 +163,94 @@ def test_many_scores_come_a_few_at_a_time(home):
     have |= {p["piece"]: p["tag"] for p in first["pieces"]}
     second = home.sync(have=have)
     assert (len(first["pieces"]), first["more"], len(second["pieces"]), second["more"]) == (10, True, 3, False)
+
+
+def test_one_manifest_that_cannot_be_read_holds_up_no_other_piece(home, capsys):
+    (home.root / "master").mkdir()
+    for piece in "abc":
+        data = PLAIN + piece.encode() if piece != "b" else b"\xff" + PLAIN
+        (home.root / f"{piece}.musicxml").write_bytes(data)
+        (home.root / "master" / f"{piece}.{hashlib.sha256(data).hexdigest()[:16]}.json").write_text('{"torn' if piece == "a" else "{}")
+    t = tap()
+    reply = home.sync([t], {p: "" for p in "abc"})
+    assert ([p["piece"] for p in reply["pieces"]], reply["more"], reply["kept"]) == (["c"], False, [t["id"]])
+    said = capsys.readouterr().out
+    assert "a can't be sent" in said and "b can't be sent" in said
+
+
+def test_solace_answers_a_question_with_nothing_in_it(home):
+    """What the page asks first, wherever it is: the signed answer says this is Solace (webEdits.ts, post)."""
+    text = json.dumps({"now": round(time.time() * 1000), "taps": [], "have": {}, "hello": str(uuid.uuid4())}).encode()
+    signed = tablet_edits.sign(KEY.encode(), b"tablet", text).encode()
+    status, body = home.post(signed + b"\n" + text)
+    proof, _, out = body.partition(b"\n")
+    assert status == 200 and proof == tablet_edits.sign(KEY.encode(), b"solace", signed, out).encode()
+    assert json.loads(out) == {"kept": [], "contact": None, "pieces": [], "more": False} and home.files() == []
+
+
+def test_the_beacon_starts_without_the_code_of_the_list(tmp_path):
+    """The updates and the log go on whatever is wrong with the list; the route itself is off then."""
+    code = ("import sys; sys.path.insert(0, sys.argv[1]); sys.modules['score_sync'] = sys.modules['score_master'] = None\n"
+            "import tablet_beacon as b\n"
+            "class H(b.Handler):\n"
+            "    def __init__(self): pass\n"
+            "    def _tablet_fail(self, kind, status): print(kind, status)\n"
+            "H()._tablet_sync()")
+    ran = subprocess.run([sys.executable, "-c", code, str(ROOT / "scripts")], capture_output=True, text=True)
+    assert (ran.returncode, ran.stdout.split()[-2:]) == (0, ["sync", "503"]), ran.stderr
+
+
+def test_a_key_holder_can_change_nothing_but_fingers_and_ties(home, tmp_path, monkeypatch):
+    """What Todd is told before this is switched on: "Nothing else on Solace can be changed this way"."""
+    pc, library, release = tmp_path / "pc", tmp_path / "library", tmp_path / "release"
+    for d in (pc, library, release):
+        d.mkdir()
+    for d in (pc, library):
+        (d / "p.musicxml").write_bytes(PLAIN)
+    (release / "current.txt").write_text("r1")
+    (tmp_path / "his.txt").write_text("his")
+    monkeypatch.setattr(tablet_beacon.Handler, "RELEASE_ROOT", release)
+    master = opened(tmp_path / "list.db")
+    master.start("p", PLAIN, "pc")
+    sync = Sync(master, [Folder("pc", pc), Folder("library", library, read_only=True), Tablet("tablet", home.root)], lambda line: None)
+    sync.round()
+
+    def everything():
+        return {p.relative_to(tmp_path).as_posix(): p.read_bytes() for p in tmp_path.rglob("*") if p.is_file() and "list.db" not in p.name}
+    before, notes = everything(), master.head("p")
+    walks = ["../his", "..\\his", "/his", "\\his", str(tmp_path / "his"), "C:his", "p:x", "edits/../../his", "%2e%2e/his", "p\x00", "CON", "."]
+    hostile = [tap(**{field: walk}) for walk in walks for field in ("id", "piece", "device", "master", "notes")]
+    for walk in walks:
+        for field in ("id", "kind", "value"):
+            hostile.append(tap())
+            hostile[-1]["marks"][0][field] = walk
+    hostile += [tap(musicxml="<x/>"), tap(marks=[PLAIN.decode()]), PLAIN.decode(), {"file": "p.musicxml", "data": PLAIN.decode()}, tap(counter=-1), [tap()]]
+    kept = []
+    for i in range(0, len(hostile), 25):
+        kept += home.sync(hostile[i:i + 25], {walk: "" for walk in walks})["kept"]
+    old = tap("3")
+    assert home.sync([old])["kept"] == home.sync([old])["kept"] == [old["id"]]  # sent once more by someone who overheard it
+    assert home.post(b"x" * 100)[0] == 401
+    after = everything()
+    for name in before.keys() | after.keys():
+        if before.get(name) != after.get(name):
+            assert re.fullmatch(r"tablet/(edits/[0-9]+-[0-9a-f-]{36}\.json|clock\.json)", name), name
+    # Those that were kept name a piece or a list nobody has: words, not a way.
+    assert all(json.loads(v)["id"] in {*kept, old["id"]} for name, v in after.items() if re.search(r"/edits/[0-9]", name))
+    assert home.post(b"x" * (tablet_edits.MOST_BYTES + 1))[0] == 413
+
+    sync.round()
+    end = everything()
+    assert master.pieces() == ["p"] and master.head("p") == notes
+    changed = {name for name in after.keys() | end.keys() if after.get(name) != end.get(name)}
+    for name in changed:
+        assert re.match(r"(pc|library|tablet)/(p\.musicxml$|master/|edits/contact\.json$)", name), name
+    for d in (pc, library, home.root):
+        data = (d / "p.musicxml").read_bytes()
+        assert notes_hash(data) == notes and list(marks(data).values()) == ["3"]
+    assert end["his.txt"] == b"his" and end["release/current.txt"] == b"r1"
+    (library / "p.musicxml").chmod(0o666)
+    master.db.close()
 
 
 def test_the_tablets_own_clock_is_known_to_the_sync(home):

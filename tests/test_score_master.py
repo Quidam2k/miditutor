@@ -1,6 +1,7 @@
 """#8543: no finger or tie of his is ever lost, moved to another note, or put back after he took it away."""
 import json
 import random
+import re
 import sqlite3
 import sys
 import uuid
@@ -54,7 +55,7 @@ def marks(data: bytes) -> dict:
 
 
 def opened(file: Path) -> Master:
-    m = Master(file)
+    m = Master(file, new=not Path(file).exists())
     m.db.execute("PRAGMA synchronous=OFF")  # these tests end programs, not the computer: no wait for the disk
     return m
 
@@ -89,6 +90,35 @@ A1, A2 = "1/1/0/69", "1/1/1/69"
 
 
 # --- the start ---
+
+@pytest.mark.parametrize("harm", ["empty", "not one", "another program's", "gone"])
+def test_only_import_starts_a_list(tmp_path, capsys, harm):
+    """An empty file passes for an empty database, and all his marks would be gone from it without a word."""
+    db, folder = tmp_path / "list.db", tmp_path / "scores"
+    folder.mkdir()
+    (folder / "p.musicxml").write_bytes(score("A4q1"))
+    if harm == "another program's":
+        other = sqlite3.connect(db)
+        other.execute("CREATE TABLE t (a)")
+        other.close()
+    elif harm != "gone":
+        db.write_bytes(b"" if harm == "empty" else b"no list at all" * 100)
+    was = db.read_bytes() if db.exists() else None
+    with pytest.raises(ValueError):
+        Master(db)
+    for command in (["status"], ["get", "p", str(tmp_path / "work.musicxml")], ["restored"], ["import", str(folder)][:0 if harm == "gone" else 2]):
+        if command:
+            try:
+                assert main(["--db", str(db), *command]) == 2
+            except SystemExit as stop:
+                assert stop.code == 2
+    assert (db.read_bytes() if db.exists() else None) == was
+    assert "Traceback" not in capsys.readouterr().err
+    if harm == "gone":
+        assert main(["--db", str(db), "import", str(folder)]) == 0
+        assert main(["--db", str(db), "status"]) == 0
+
+
 
 def test_what_is_in_the_file_is_in_the_list_and_the_file_comes_back_byte_for_byte(master):
     data = score("A4q1 A4q2 ~C5h", "E3h5/2 G3h")
@@ -926,3 +956,30 @@ def test_the_commands(tmp_path, capsys):
     assert "REFUSED" in capsys.readouterr().err
     assert marks((tmp_path / "out" / "a.musicxml").read_bytes()) == {f"{A1} finger": "1"}
     assert b"mt-" not in (tmp_path / "out" / "a.musicxml").read_bytes()
+
+
+def test_numbers_without_the_notes_they_were_given_on_are_refused(master):
+    """A tool that drops the root's own attribute but keeps the numbers: nothing says how old they are."""
+    master.start("p", score("A4q1 B4q C5h"), "mac")
+    old = master.get("p")
+    master.put("p", old.replace(b"<step>B</step>", b"<step>D</step>"), "tool")
+    lost = old.replace(b' mt-from="' + notes_hash(score("A4q1 B4q C5h")).encode() + b'"', b"")
+    assert lost != old
+    with pytest.raises(Refused, match="which notes"):
+        master.put("p", lost, "tool")
+    with pytest.raises(Refused, match="which notes"):  # the bars alone will do
+        master.put("p", re.sub(rb' mt-note="[0-9]+"', b"", lost), "tool")
+    with pytest.raises(Refused, match="which notes"):  # and so will the notes
+        master.put("p", re.sub(rb' mt-bar="[0-9]+"', b"", lost), "tool")
+
+
+@pytest.mark.parametrize("name", ["klingon", "UTF-7", "idna"])
+def test_an_encoding_nobody_knows_is_a_score_we_cannot_read(master, name):
+    bad = score("A4q").replace(b'"UTF-8"', f'"{name}"'.encode())
+    with pytest.raises(ValueError):
+        Sheet(bad)
+    with pytest.raises(ValueError):
+        notes_hash(bad)
+    master.start("p", score("A4q"), "mac")
+    with pytest.raises(Refused):
+        master.put("p", bad, "tool")

@@ -69,6 +69,10 @@ def keep(dest: Path, changed: int, what: str) -> dict:
         committed = r.returncode == 0
         if not committed and "nothing" not in r.stdout + r.stderr:
             return {"ok": False, "changed": changed, "error": (r.stderr or r.stdout).strip()[-300:]}
+        # Asked again: `add` may have failed for some, and a copy without them is no copy.
+        still = git(repo, "status", "--porcelain", "--untracked-files=all", "--", rel)
+        if still.returncode or still.stdout.strip():
+            return {"ok": False, "changed": changed, "error": f"not all of it is in git: {(still.stdout or still.stderr).strip()[:300]}"}
     ahead = git(repo, "rev-list", "--count", "@{u}..HEAD")
     pushed = None if ahead.returncode == 0 else False
     if ahead.returncode == 0 and ahead.stdout.strip() not in ("", "0"):

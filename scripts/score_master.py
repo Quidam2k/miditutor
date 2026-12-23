@@ -5,7 +5,9 @@
     score_master.py [--db FILE] get PIECE WORK.musicxml       a working copy for one of our tools
     score_master.py [--db FILE] put PIECE WORK.musicxml --by TOOL [--place OLD=NEW ...] [--dry-run]
     score_master.py [--db FILE] build FOLDER           every score, as the list says it should be
-    score_master.py [--db FILE] restored               ALWAYS after a backup of the list was put back
+    score_master.py [--db FILE] restored [--other ID]  ALWAYS after a backup of the list was put back; ID: another
+                                                       list whose scores are still about, as score_sync.py names it
+    score_master.py [--db FILE] seen-to PIECE          the new versions of it that waited for us are dealt with
 
 Two things only ever grow: the edits (a finger or tie set or taken away) and the versions of the notes. Nothing
 reads his marks out of a corrected score: they are laid on again from the list. `put` refuses a corrected score
@@ -31,7 +33,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import localcfg  # noqa: E402
-from score_notes import BASE_TAG, FINGER, TIE, Sheet, match, notes_hash, tagged, untagged, with_marks  # noqa: E402
+from score_notes import BAR_TAG, BASE_TAG, FINGER, TIE, Sheet, match, notes_hash, tagged, untagged, with_marks  # noqa: E402
 
 MOST = 2 ** 62  # what the database can hold, with room to add
 VALUES = {FINGER: {"", "1", "2", "3", "4", "5"}, TIE: {"", "hold"}}
@@ -39,6 +41,7 @@ VALUES = {FINGER: {"", "1", "2", "3", "4", "5"}, TIE: {"", "hold"}}
 HIS, BEFORE, TOOL = "his", "before", "tool"
 
 SCHEMA = """
+-- since 0: another list, of which we know that it isn't this one.
 CREATE TABLE IF NOT EXISTS masters (id TEXT PRIMARY KEY, since INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS versions (piece TEXT, notes TEXT, data BLOB NOT NULL, source TEXT NOT NULL, at INTEGER NOT NULL,
     PRIMARY KEY (piece, notes));
@@ -52,10 +55,12 @@ CREATE TABLE IF NOT EXISTS edits (n INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT U
 CREATE INDEX IF NOT EXISTS edits_of_piece ON edits (piece);
 CREATE TABLE IF NOT EXISTS files (piece TEXT, device TEXT, notes TEXT NOT NULL, marks TEXT NOT NULL, PRIMARY KEY (piece, device));
 CREATE TABLE IF NOT EXISTS refused (at INTEGER NOT NULL, id TEXT, raw TEXT NOT NULL, why TEXT NOT NULL);
--- For score_sync.py. Every score we put (or took over) somewhere: anything else there isn't ours to replace.
-CREATE TABLE IF NOT EXISTS placed (box TEXT, piece TEXT, score TEXT, PRIMARY KEY (box, piece, score));
+-- For score_sync.py. Every score we put (or took over: built 0) somewhere: anything else there isn't ours to replace.
+CREATE TABLE IF NOT EXISTS placed (box TEXT, piece TEXT, score TEXT, built INTEGER NOT NULL, PRIMARY KEY (box, piece, score));
 -- Every incoming version taken: one that couldn't be removed there is not taken again, over a repair of ours.
 CREATE TABLE IF NOT EXISTS arrived (file TEXT PRIMARY KEY);
+-- Those of them that couldn't be taken, until we have looked (seen-to).
+CREATE TABLE IF NOT EXISTS held (file TEXT PRIMARY KEY, piece TEXT NOT NULL, why TEXT NOT NULL, at INTEGER NOT NULL);
 """
 
 
@@ -84,12 +89,25 @@ def _spot(key: str) -> list:
 
 
 class Master:
-    def __init__(self, path: Path | str):
+    def __init__(self, path: Path | str, new: bool = False):
+        """`new`: start one. Else ValueError unless one is there: an empty file passes for an empty database."""
+        if not new and not Path(path).is_file():
+            raise ValueError(f"no list at {path}")
         self.db = sqlite3.connect(path, isolation_level=None, timeout=30)
         self.db.row_factory = sqlite3.Row
-        self.db.execute("PRAGMA synchronous=FULL")  # "stored" is only said once it is on the disk
-        self.db.executescript(SCHEMA)
-        if not self.db.execute("SELECT 1 FROM masters").fetchone():
+        try:
+            if not new:
+                there = self.db.execute("SELECT 1 FROM sqlite_master WHERE name = 'masters'").fetchone()
+                if not there or not self.db.execute("SELECT 1 FROM masters").fetchone():
+                    raise ValueError(f"there is nothing of a list in {path}. Nothing was done: put the backup back (score_backup.py restore)")
+            self.db.execute("PRAGMA synchronous=FULL")  # "stored" is only said once it is on the disk
+            self.db.executescript(SCHEMA)
+        except (ValueError, sqlite3.DatabaseError) as err:
+            self.db.close()
+            if isinstance(err, (ValueError, sqlite3.OperationalError)):  # the latter: in use, or no disk
+                raise
+            raise ValueError(f"{path} can't be read as a list ({err}). Nothing was done") from err
+        if new:
             self.renew()
         self._sheets: dict[tuple[str, str], Sheet] = {}
 
@@ -126,15 +144,22 @@ class Master:
 
     # --- who we are ---
 
-    def renew(self) -> str:
-        """A new master id: after a restore, the numbers given out since the backup mean nothing any more."""
+    def renew(self, others: list[str] | tuple = ()) -> str:
+        """A new master id: after a restore, the numbers given out since the backup mean nothing any more. `others`:
+        lists whose scores may still be about, and that we have looked at."""
+        for other in others:
+            self.db.execute("INSERT OR IGNORE INTO masters VALUES (?, 0)", (other,))
         new = uuid.uuid4().hex
         self.db.execute("INSERT INTO masters VALUES (?, ?)", (new, now_ms()))
         return new
 
     @property
     def ids(self) -> list[str]:
-        return [r["id"] for r in self.db.execute("SELECT id FROM masters ORDER BY rowid")]
+        return [r["id"] for r in self.db.execute("SELECT id FROM masters WHERE since > 0 ORDER BY rowid")]
+
+    @property
+    def others(self) -> list[str]:
+        return [r["id"] for r in self.db.execute("SELECT id FROM masters WHERE since = 0")]
 
     def pieces(self) -> list[str]:
         return [r["piece"] for r in self.db.execute("SELECT piece FROM heads ORDER BY piece")]
@@ -194,6 +219,13 @@ class Master:
             self._keep(piece, notes, data, source)
             self._link(piece, notes, head, match(Sheet(data), self.sheet(piece, head)), source)
         return True
+
+    def held(self, piece: str = "") -> list[sqlite3.Row]:
+        """New versions that wait for us, of one piece or of all."""
+        return self.db.execute("SELECT * FROM held WHERE ? IN ('', piece) ORDER BY at, file", (piece,)).fetchall()
+
+    def seen_to(self, piece: str) -> int:
+        return self.db.execute("DELETE FROM held WHERE piece = ?", (piece,)).rowcount
 
     def was_head(self, piece: str, notes: str) -> bool:
         """Whether these were the list's own notes, now or earlier: not only a copy it knows of."""
@@ -386,6 +418,8 @@ class Master:
         except (ValueError, ET.ParseError) as err:
             raise Refused(f"this score can't be used: {err}") from err
         base = new.root.get(BASE_TAG)
+        if base is None and (any(bar.get(BAR_TAG) is not None for bar in new.bars) or any(n.kept for n in new.notes)):
+            raise Refused(f"its notes carry our numbers, but not on which notes they were given ({BASE_TAG}): take a new copy")
         if base is not None and base != head:
             raise Refused("the notes were corrected by someone else since this copy was taken: take a new one")
         notes, old = notes_hash(clean), self.sheet(piece, head)
@@ -469,7 +503,8 @@ def main(argv=None) -> int:
     sub.add_parser("import").add_argument("folder", type=Path)
     sub.add_parser("status").add_argument("piece", nargs="?")
     sub.add_parser("build").add_argument("folder", type=Path)
-    sub.add_parser("restored")
+    sub.add_parser("restored").add_argument("--other", action="append", default=[], metavar="ID")
+    sub.add_parser("seen-to").add_argument("piece")
     for name in ("get", "put"):
         p = sub.add_parser(name)
         p.add_argument("piece")
@@ -481,17 +516,17 @@ def main(argv=None) -> int:
     args = ap.parse_args(argv)
     if args.db is None:
         ap.error("--db, or score_master in scripts/local_config.json")
-    if args.what != "import" and not Path(args.db).is_file():
-        ap.error(f"no list at {args.db}")
-    master = Master(args.db)
     try:
+        master = Master(args.db, new=args.what == "import" and not Path(args.db).exists())
         if args.what == "import":
             for piece, path in scores_in(args.folder).items():
                 master.start(piece, path.read_bytes(), str(path))
             print(f"{len(master.pieces())} pieces in the list")
         elif args.what == "restored":
-            master.renew()
+            master.renew(args.other)
             print("the list has a new id: numbers given out since that backup no longer count")
+        elif args.what == "seen-to":
+            print(f"{master.seen_to(args.piece)} version(s) of {args.piece} no longer wait for us")
         elif args.what == "get":
             args.work.write_bytes(master.get(args.piece))
             print(f"{args.work}: a working copy. Hand it back with: put {args.piece} {args.work} --by TOOL")
@@ -511,6 +546,8 @@ def main(argv=None) -> int:
                 print(f"{piece}: {len(s.marks)} marks, {len(s.waiting)} waiting, {len(s.replaced)} replaced, up to number {s.number}")
                 for id, why in s.waiting.items():
                     print(f"  waiting {id}: {why}")
+                for v in master.held(piece):
+                    print(f"  a new version that couldn't be taken, from {v['file'].split(' ')[0]}: {v['why']}")
     except (ValueError, KeyError) as err:
         print(f"REFUSED: {err.args[0]}", file=sys.stderr)
         return 2

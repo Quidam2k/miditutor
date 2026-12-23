@@ -36,7 +36,7 @@ def one_piece(piece: str, file: Path, older: list[Path]) -> tuple[Counter, list[
     sheet, notes = Sheet(data), notes_hash(data)
     marks = sheet.marks()
     count["notes before"], count["marks before"] = len(sheet.notes), len(marks)
-    master = Master(":memory:")
+    master = Master(":memory:", new=True)
     master.start(piece, data, "proof")
 
     # a. The same bytes; and with every mark taken out, the list alone brings each one back.

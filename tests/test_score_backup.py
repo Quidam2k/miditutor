@@ -8,6 +8,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path[:0] = [str(ROOT / "scripts"), str(ROOT / "tests")]
+import backup_review  # noqa: E402
 from score_backup import TABLES, as_files, check, main, restore, write  # noqa: E402
 from score_notes import FINGER, TIE  # noqa: E402
 from test_score_master import A1, A2, Device, marks, opened, score  # noqa: E402
@@ -24,7 +25,8 @@ def full(tmp_path):
     m.receive(tablet.tap(A1, "2", made=1000))
     m.receive(mac.tap(A2, "", TIE))
     m.receive({"id": "\ud800", "piece": "p"})
-    m.db.execute("INSERT INTO placed VALUES ('mac', 'p', 'aa')")
+    m.db.execute("INSERT INTO placed VALUES ('mac', 'p', 'aa', 1)")
+    m.db.execute("INSERT INTO held VALUES ('mac incoming/p.1.musicxml aa', 'p', 'no', 1)")
     m.db.execute("INSERT INTO arrived VALUES ('mac incoming/p.1.musicxml aa')")
     m.register("p", score("A4q ~A4q D5h"), "tablet")
     m.put("p", m.get("p").replace(b"<step>C</step>", b"<step>B</step>"), "tool")
@@ -130,6 +132,67 @@ def test_ok_is_only_said_of_a_copy_that_is_committed_and_pushed(full, tmp_path, 
     assert not (tmp_path / "repo" / ".gitattributes").exists() and (tmp_path / "repo" / "someone" / "draft.md").read_text() == "not ready"
 
 
+def a_repo(folder: Path):
+    git = lambda *a: subprocess.run(["git", "-C", str(folder), *map(str, a)], check=True, capture_output=True, text=True).stdout  # noqa: E731
+    subprocess.run(["git", "init", "-q", "--bare", str(folder) + ".far"], check=True, capture_output=True)
+    folder.mkdir()
+    for a in (("init", "-q"), ("config", "user.name", "t"), ("config", "user.email", "t@example.invalid"), ("remote", "add", "origin", f"{folder}.far"),
+              ("commit", "-qm", "start", "--allow-empty"), ("push", "-q", "-u", "origin", "HEAD")):
+        git(*a)
+    return git
+
+
+@pytest.mark.parametrize("harm", ["empty", "a new one", "an older one"])
+def test_a_list_that_lost_something_never_takes_the_place_of_a_good_copy(full, tmp_path, capsys, harm):
+    git, dest = a_repo(tmp_path / "repo"), tmp_path / "repo" / "list"
+    db = full.db.execute("PRAGMA database_list").fetchone()["file"]
+    older = opened(tmp_path / "older.db")
+    full.db.backup(older.db)
+    full.receive(Device(full, "late").tap(A1, "5", made=9000))
+    assert main(["--db", db, "save", str(dest)]) == 0
+    copy, head = {p: p.read_bytes() for p in dest.rglob("*") if p.is_file()}, git("rev-parse", "HEAD")
+    if harm == "an older one":
+        now = tmp_path / "older.db"
+    else:
+        now = tmp_path / "now.db"
+        if harm == "empty":
+            now.write_bytes(b"")
+        else:
+            m = opened(now)
+            m.start("p", score("A4q1 ~A4q2 C5h"), "mac")
+            m.db.close()
+    capsys.readouterr()
+    assert main(["--db", str(now), "save", str(dest)]) == 2
+    assert "REFUSED" in capsys.readouterr().err
+    assert {p: p.read_bytes() for p in dest.rglob("*") if p.is_file()} == copy and git("rev-parse", "HEAD") == head
+    if harm == "an older one":  # put back on purpose: git still has the later one
+        assert main(["--db", str(now), "save", str(dest), "--fewer"]) == 0 and check(older, dest) == []
+    older.db.close()
+
+
+def test_a_copy_cut_off_halfway_is_made_whole_by_the_next_save(full, tmp_path):
+    a_repo(tmp_path / "repo")
+    dest, db = tmp_path / "repo" / "list", full.db.execute("PRAGMA database_list").fetchone()["file"]
+    assert main(["--db", db, "save", str(dest)]) == 0
+    edits = dest / "edits.jsonl"
+    edits.write_bytes(edits.read_bytes()[:-30])
+    assert main(["--db", db, "save", str(dest)]) == 0 and check(full, dest) == []
+
+
+def test_ok_is_not_said_when_git_left_a_file_out(full, tmp_path, monkeypatch, capsys):
+    a_repo(tmp_path / "repo")
+    dest, db = tmp_path / "repo" / "list", full.db.execute("PRAGMA database_list").fetchone()["file"]
+    assert main(["--db", db, "save", str(dest)]) == 0
+    real = backup_review.git
+    monkeypatch.setattr(backup_review, "git", lambda repo, *a: subprocess.CompletedProcess(a, 128, "", "fatal: no space") if a[0] == "add" else real(repo, *a))
+    full.start("new", score("C5q"), "mac")
+    capsys.readouterr()
+    assert main(["--db", db, "save", str(dest)]) == 1
+    assert json.loads(capsys.readouterr().out)["ok"] is False
+    monkeypatch.setattr(backup_review, "git", real)
+    assert main(["--db", db, "save", str(dest)]) == 0
+
+
 def test_through_git_on_a_computer_that_changes_line_ends(full, tmp_path, capsys, monkeypatch):
     """Commit and push only our folder; a clone gives the very same bytes, and from it the same scores."""
     git = lambda *a: subprocess.run(["git", *map(str, a)], check=True, capture_output=True, text=True).stdout  # noqa: E731
@@ -153,11 +216,20 @@ def test_through_git_on_a_computer_that_changes_line_ends(full, tmp_path, capsys
     clone = tmp_path / "clone"
     git("clone", "-q", "-c", "core.autocrlf=true", tmp_path / "far.git", clone)
     there = clone / "miditutor" / "score-list"
-    assert run("check", there) == 0
+    capsys.readouterr()
+    assert run("check", there) == run("check", dest) == 0
     assert main(["restore", str(there), str(tmp_path / "new.db")]) == 0
     assert main(["restore", str(there), str(tmp_path / "new.db")]) == 2
     back = opened(tmp_path / "new.db")
     assert marks(back.build("p")) == marks(full.build("p"))
     back.db.close()
+    # It is the other disk's copy that is looked at: this one's says nothing about that.
+    full.receive(Device(full, "late").tap(A1, "5", made=9000))
+    write(as_files(full), dest)
+    assert check(full, dest) == [] and run("check", dest) == 1
+    assert run("save", dest) == run("check", dest) == 0
+    (tmp_path / "far.git").rename(tmp_path / "away.git")
+    assert run("check", dest) == 2 and "REFUSED" in capsys.readouterr().err
+    (tmp_path / "away.git").rename(tmp_path / "far.git")
     monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path.parent))  # the test folder may itself be inside some repo
     assert run("save", tmp_path / "nowhere") == 2 and not (tmp_path / "nowhere").exists()

@@ -638,7 +638,11 @@ def _fix_in_list(library, slug, score_path, edits):
     db = localcfg.get("score_master", "MIDITUTOR_SCORE_MASTER")
     if not db or not Path(db).is_file():
         raise QueueError(2, "Nothing was changed: the list of your fingers and ties wasn't found. This one needs us.")
-    master = Master(db)
+    try:
+        master = Master(db)
+    except ValueError as error:
+        print(f"list: {error}", file=sys.stderr)
+        raise QueueError(2, "Nothing was changed: the list of your fingers and ties can't be read. This one needs us.")
     try:
         if slug not in master.pieces():
             raise QueueError(2, "Nothing was changed: this piece isn't in the list of scores yet. Try again in a minute.")

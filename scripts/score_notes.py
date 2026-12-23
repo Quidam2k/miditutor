@@ -55,7 +55,7 @@ def notes_hash(data: bytes) -> str:
     parser.CharacterDataHandler = text
     try:
         parser.Parse(data, True)
-    except expat.ExpatError as err:
+    except (expat.ExpatError, LookupError) as err:
         raise ValueError(f"not a whole score: {err}") from err
 
     def quoted(value):
@@ -119,11 +119,11 @@ class Sheet:
     """One score, read once: its bars, its pitched notes in print order, and each address."""
 
     def __init__(self, data: bytes):
-        found = DOCTYPE_RE.search(_document_text(data))
-        self.doctype = found.group(0) if found else None
         try:
+            found = DOCTYPE_RE.search(_document_text(data))
+            self.doctype = found.group(0) if found else None
             self.root = ET.fromstring(data, ET.XMLParser(target=ET.TreeBuilder(insert_comments=True, insert_pis=True)))
-        except ET.ParseError as err:
+        except (ET.ParseError, LookupError) as err:  # LookupError: an encoding nobody knows
             raise ValueError(f"not a whole score: {err}") from err
         if _name(self.root) != "score-partwise":
             raise ValueError("expected score-partwise")

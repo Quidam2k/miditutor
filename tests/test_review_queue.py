@@ -435,7 +435,7 @@ def listed(lib, tmp_path_factory, monkeypatch):
     db = tmp_path_factory.mktemp("list") / "list.db"
     monkeypatch.setenv("MIDITUTOR_SCORE_MASTER", str(db))
     score = lib / f"{SLUG}.musicxml"
-    master = Master(db)
+    master = Master(db, new=True)
     master.start(SLUG, score.read_bytes(), "library")
     sync = Sync(master, [Folder("library", lib, read_only=True)], lambda line: None)
     sync.hand_over(sync.boxes[0], sync.boxes[0].look(), True)

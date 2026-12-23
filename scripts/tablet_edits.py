@@ -85,7 +85,10 @@ def news(box: Folder, have: dict) -> tuple[list[dict], bool]:
             continue
         if len(out) == PIECES_AT_ONCE:
             return out, True
-        out.append({"piece": piece, "tag": now, "manifest": json.loads(manifest), "musicxml": score.decode("utf-8")})
+        try:
+            out.append({"piece": piece, "tag": now, "manifest": json.loads(manifest), "musicxml": score.decode("utf-8")})
+        except ValueError as err:  # the others go on
+            print(f"tablet sync: {ascii(piece)[1:-1]} can't be sent: {err}", flush=True)
     return out, False
 
 

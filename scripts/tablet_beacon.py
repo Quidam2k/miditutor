@@ -42,7 +42,6 @@ from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import tablet_edits  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 MAX_BODY = 64 * 1024
@@ -163,6 +162,11 @@ class Handler(BaseHTTPRequestHandler):
     # ---- his fingers and ties from the tablet (#8543) ---------------------
 
     def _tablet_sync(self):
+        try:
+            import tablet_edits  # only here: whatever is wrong with the list's code, the updates and the log go on
+        except Exception as err:
+            print(f"tablet sync is off: {err!r}", flush=True)
+            return self._tablet_fail("sync", 503)
         key = tablet_edits.read_key(Path(self.EDITS_KEY_FILE))
         if key is None or not Path(self.TABLET_BOX).is_dir():
             return self._tablet_fail("sync", 503)

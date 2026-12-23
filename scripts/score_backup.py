@@ -1,7 +1,9 @@
 """#8543: the list of his fingers and ties as plain text in a private git repo, and the way back from that alone.
 
-    score_backup.py [--db FILE] save DEST          write what changed into DEST, commit only that, push
-    score_backup.py [--db FILE] check DEST         put it back into a scratch file and compare with the list now
+    score_backup.py [--db FILE] save DEST [--fewer]   write what changed into DEST, commit only that, push. Refused when
+                                                   the copy has edits this list lacks; --fewer: yes, an older one was put back
+    score_backup.py [--db FILE] check DEST         fetch what was pushed (the other disk), put it back into a scratch file
+                                                   and compare with the list now
     score_backup.py restore DEST NEW.db            a new list file from DEST; never over one that is there
 
 One line per edit, so git keeps every step; the notes of each version as an ordinary score. sums.json is written
@@ -12,17 +14,20 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import io
 import json
+import subprocess
 import sys
+import tarfile
 import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import localcfg  # noqa: E402
-from backup_review import keep, repo_of  # noqa: E402
+from backup_review import git, keep, repo_of  # noqa: E402
 from score_master import Master  # noqa: E402
 
-TABLES = ("masters", "versions", "heads", "maps", "edits", "files", "refused", "placed", "arrived")
+TABLES = ("masters", "versions", "heads", "maps", "edits", "files", "refused", "placed", "arrived", "held")
 ATTRIBUTES = b"* -text\n"  # git must hand back the very bytes: a score is known by its sum
 
 
@@ -52,6 +57,34 @@ def own_folder(dest: Path) -> None:
     repo_of(dest)
 
 
+def lacks(master: Master, dest: Path) -> int:
+    """How many edits the copy has that the list has not. They only ever grow, so then this is not the list it was."""
+    copy, ids = dest / "edits.jsonl", set()
+    for line in copy.read_text(encoding="utf-8").splitlines() if copy.is_file() else ():
+        try:
+            ids.add(json.loads(line)["id"])
+        except ValueError:  # a save that was cut off: the rest of it says enough, and this one makes it whole
+            pass
+    return len(ids - {r["id"] for r in master.db.execute("SELECT id FROM edits")})
+
+
+def pushed(dest: Path, to: Path) -> Path:
+    """DEST as it is where it was pushed to, unpacked in `to`: what is on this disk says nothing about that one."""
+    repo = repo_of(dest)
+    branch = git(repo, "rev-parse", "--abbrev-ref", "@{u}").stdout.strip()
+    remote, _, name = branch.partition("/")
+    url = git(repo, "remote", "get-url", remote).stdout.strip() if name else ""
+    if not url:
+        raise ValueError(f"{repo} is pushed nowhere")
+    rel = dest.relative_to(repo).as_posix()
+    got = subprocess.run(["git", "-C", str(repo), "archive", "--format=tar", f"--remote={url}", name, "--", rel], capture_output=True)
+    if got.returncode:
+        raise ValueError(f"the copy at {url} can't be read: {got.stderr.decode(errors='replace').strip()[-300:]}")
+    with tarfile.open(fileobj=io.BytesIO(got.stdout)) as tar:
+        tar.extractall(to, filter="data")
+    return to / rel
+
+
 def write(files: dict[str, bytes], dest: Path) -> int:
     sums = {name: hashlib.sha256(data).hexdigest() for name, data in files.items()}
     files = files | {"sums.json": (json.dumps(sums, indent=0, sort_keys=True) + "\n").encode()}
@@ -79,7 +112,7 @@ def restore(dest: Path, new: Path) -> Master:
         raise ValueError(f"not a whole copy: no {', '.join(sorted(missing))}")
     with new.open("xb"):
         pass
-    master = Master(new)
+    master = Master(new, new=True)
     try:
         with master.writing():
             for table in TABLES:
@@ -121,6 +154,8 @@ def main(argv=None) -> int:
         p.add_argument("dest", type=Path)
         if name == "restore":
             p.add_argument("new", type=Path)
+        if name == "save":
+            p.add_argument("--fewer", action="store_true")
     a = ap.parse_args(argv)
     dest = a.dest.resolve()
     try:
@@ -133,10 +168,13 @@ def main(argv=None) -> int:
             ap.error("no list: --db, or score_master in scripts/local_config.json")
         master = Master(a.db)
         if a.what == "check":
-            wrong = check(master, dest)
+            with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as far:
+                wrong = check(master, pushed(dest, Path(far)))
             print("\n".join(wrong) or f"a restore gives the same {len(master.pieces())} scores")
             return 1 if wrong else 0
         own_folder(dest)  # before anything is written there
+        if (n := lacks(master, dest)) and not a.fewer:
+            raise ValueError(f"the copy has {n} edit(s) this list lacks, so it was left as it is. Is this the right list?")
         done = keep(dest, write(as_files(master), dest), "miditutor score list")
         done["ok"] = done["ok"] and done["pushed"] is not False  # only on this disk is no backup
         print(json.dumps(done))

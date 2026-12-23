@@ -90,7 +90,7 @@ def main() -> int:
         # An edit the old way of saving left waiting.
         (home / "ud" / "unsaved-edits.json").write_text(json.dumps([{"stem": "other", "measure": 1, "staff": 1, "onset": 0, "midi": 60, "digit": "4",
                                                                       "at": int(time.time() * 1000), "mtimeMs": (pieces / "other.musicxml").stat().st_mtime_ns / 1e6, "tries": 0}]))
-        master = Master(home / "list.db")
+        master = Master(home / "list.db", new=True)
         apps = [App(exe, home)]
         try:
             os.environ.update(MIDITUTOR_URL=f"http://127.0.0.1:{PORT}", MIDITUTOR_TOKEN_FILE=str(apps[0].token))

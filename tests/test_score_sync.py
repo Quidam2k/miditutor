@@ -223,6 +223,17 @@ def test_a_connection_that_dies_is_away_and_the_next_call_connects_again(tmp_pat
         s.end()
 
 
+def test_an_encoding_nobody_knows_holds_nothing_up(f):
+    f.sync.round()
+    bad = PLAIN.replace(b'"UTF-8"', b'"klingon"')
+    (f.mac_dir / "a.musicxml").write_bytes(bad)
+    incoming(f, bad)
+    f.on_mac.tap(A1, "1")
+    assert all(f.sync.round().values())
+    assert f.on_pc.sees() == {f"{A1} finger": "1"}
+    assert any("a can't be taken in" in line for line in f.said)
+
+
 def test_a_torn_tap_file_is_named_and_holds_nothing_up(f):
     f.sync.round()
     f.on_mac.tap(A1, "1")
@@ -481,17 +492,26 @@ def test_a_restore_knows_what_was_brought_and_taken(f, tmp_path):
     assert not any("isn't one we built" in line for line in f.said)
 
 
-def test_scores_from_a_list_we_know_nothing_of_are_named(f, tmp_path):
+def test_scores_from_a_list_we_know_nothing_of_stop_everything(f, tmp_path):
+    """The real list may be gone and this one be new: what waits for its note, and what he took away, is only in there."""
     f.sync.round()
     f.on_mac.tap(A1, "2")
     other = opened(tmp_path / "other.db")
     other.start("p", PLAIN, "mac")
+    theirs = f.master.ids[-1]
     f.master.db.close()
     f.master = other
     f.restart()
-    assert all(f.sync.round().values())
-    assert sum("a list this one knows nothing of" in line for line in f.said) == 3  # each box
+    before = {p: p.read_bytes() for p in tmp_path.rglob("*.*") if p.suffix in (".musicxml", ".json")}
+    assert f.sync.round() == f.sync.round() == {"mac": False, "pc": False, "library": False}
+    assert sum("another list" in line and theirs in line for line in f.said) == 1
+    assert any(theirs in line for line in f.sync.stuck())
+    assert {p: p.read_bytes() for p in before} == before and not other.settle("p").marks
+    # We looked, and this one is right.
+    other.renew([theirs])
+    assert theirs not in other.ids and all(f.sync.round().values())
     assert other.settle("p").marks == {(A1, FINGER): "2"}
+    assert len(f.sync.stuck()) == 3 and all("isn't one we built" in line for line in f.sync.stuck())  # so they are left alone
 
 
 def test_one_file_that_cannot_be_read_is_left_out_over_ssh_too(tmp_path):
@@ -675,7 +695,9 @@ def test_the_heartbeat_says_who_was_reached_and_since_when_it_runs(tmp_path, mon
     (home / "MidiTutor Pieces").mkdir(parents=True)
     library.mkdir()
     db = tmp_path / "list.db"
-    score_sync.Master(db).db.close()
+    started = opened(db)
+    started.start("p", PLAIN, "mac")
+    started.db.close()
     monkeypatch.setattr(score_sync.Path, "home", lambda: home)
     monkeypatch.setattr(score_sync, "mac", lambda host: Folder("mac", tmp_path / "away"))
     for name, value in {"PINOCCHIO_HOST": "nowhere", "MIDITUTOR_LIBRARY": str(library), "APPDATA": str(tmp_path)}.items():
@@ -685,3 +707,86 @@ def test_the_heartbeat_says_who_was_reached_and_since_when_it_runs(tmp_path, mon
     beat = json.loads(db.with_suffix(".beat.json").read_text())
     assert before <= beat["started"] <= beat["reached"]["pc"] <= beat["at"] <= time.time()
     assert beat["reached"].keys() == {"pc", "library"}
+    assert len(beat["stuck"]) == 1 and beat["stuck"][0].startswith("mac: not reached")
+    assert [p.name for p in tmp_path.glob("list*beat*")] == ["list.beat.json"]
+
+
+def test_the_heartbeat_never_stops_the_sync(tmp_path, monkeypatch, capsys):
+    beat = tmp_path / "list.beat.json"
+    score_sync.write_beat(beat, {"at": 1})
+    real = os.replace
+    monkeypatch.setattr(os, "replace", lambda *a: (_ for _ in ()).throw(PermissionError(13, "in use")))
+    score_sync.write_beat(beat, {"at": 2})
+    assert json.loads(beat.read_text()) == {"at": 1} and list(tmp_path.iterdir()) == [beat]  # whole, and nothing beside it
+    monkeypatch.setattr(os, "replace", real)
+    monkeypatch.setattr(Path, "open", lambda *a, **k: (_ for _ in ()).throw(OSError(28, "no space left")))
+    score_sync.write_beat(beat, {"at": 3})
+    assert "heartbeat" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("harm", ["empty", "no pieces"])
+def test_a_list_with_nothing_in_it_is_not_run(tmp_path, monkeypatch, harm):
+    home, db = tmp_path / "home", tmp_path / "list.db"
+    (home / "MidiTutor Pieces").mkdir(parents=True)
+    (home / "MidiTutor Pieces" / "p.musicxml").write_bytes(PLAIN)
+    db.write_bytes(b"") if harm == "empty" else opened(db).db.close()
+    monkeypatch.setattr(score_sync.Path, "home", lambda: home)
+    monkeypatch.setattr(score_sync, "mac", lambda host: Folder("mac", tmp_path / "away"))
+    for name, value in {"PINOCCHIO_HOST": "nowhere", "MIDITUTOR_LIBRARY": str(home), "APPDATA": str(tmp_path)}.items():
+        monkeypatch.setenv(name, value)
+    with pytest.raises(SystemExit) as stop:
+        score_sync.main(["--db", str(db), "once"])
+    assert "nothing" in str(stop.value.code).lower()
+    assert [p.name for p in (home / "MidiTutor Pieces").iterdir()] == ["p.musicxml"]
+
+
+def test_what_is_stuck_is_named_until_it_is_solved(f):
+    """For a watcher outside: all boxes are reached, and still one piece goes nowhere."""
+    f.sync.round()
+    assert f.sync.stuck() == []
+    was = (f.lib_dir / "p.musicxml").read_bytes()
+    (f.lib_dir / "p.musicxml").chmod(stat.S_IREAD | stat.S_IWRITE)
+    (f.lib_dir / "p.musicxml").write_bytes(with_marks(PLAIN, {(A2, FINGER): "5"}))
+    f.master.start("q", score("C5q1"), "mac")
+    f.on_mac.tap(A1, "3")
+    f.sync.round()
+    incoming(f, score("E5q"))
+    for _ in range(3):  # each round, and after a restart too
+        f.restart()
+        f.sync.round()
+        lines = f.sync.stuck()
+        assert len(lines) == 2 and "isn't one we built" in lines[0] and "a new version of p" in lines[1], lines
+    (f.lib_dir / "p.musicxml").write_bytes(was)
+    f.sync.round()
+    assert len(f.sync.stuck()) == 1
+    f.master.seen_to("p")
+    f.sync.round()
+    assert f.sync.stuck() == []
+
+
+def test_of_our_own_scores_one_a_day_is_kept_and_of_others_each(s):
+    """A finger changes a whole score: each of them kept, on every computer, would fill the disks."""
+    s.sync.round()
+    built = []
+    for value in "1234":
+        s.on_mac.tap(A1, value)
+        s.sync.round()
+        built.append(s.on_pc.on_screen()[0])
+    for root in (s.mac_dir, s.pc_dir, s.lib_dir):
+        # The one from before the list, which only came from here byte for byte, and no more than the day's first of ours.
+        assert kept(root) == [PLAIN], root
+    # One that can't be replaced now takes none of them away.
+    with pytest.raises(score_sync.Changed):
+        s.mac.swap("p.musicxml", PLAIN, b"what was there a moment ago", True)
+    pc = s.boxes[1]
+    write, pc.write = pc.write, lambda rel, data: (_ for _ in ()).throw(PermissionError(13, "in use"))
+    with pytest.raises(PermissionError):
+        pc.swap("p.musicxml", PLAIN, built[-1], True)
+    pc.write = write
+    assert kept(s.mac_dir) == kept(s.pc_dir) == [PLAIN] and s.on_mac.on_screen()[0] == built[-1]
+    for i, theirs in enumerate((with_marks(PLAIN, {(A2, FINGER): "5"}), with_marks(PLAIN, {(A2, FINGER): "4"}))):
+        (s.mac_dir / "p.musicxml").write_bytes(theirs)
+        s.sync.take_over("mac", ("p",))
+        s.sync.round()
+        assert s.on_mac.on_screen()[0] == built[-1]
+        assert theirs in kept(s.mac_dir) and len(kept(s.mac_dir)) == i + 2

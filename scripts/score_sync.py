@@ -60,8 +60,9 @@ def sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def kept_name(rel: str) -> str:
-    return f"master/before/{Path(rel).stem}.{datetime.now():%Y-%m-%d-%H%M%S}-{uuid.uuid4().hex[:4]}.musicxml"
+def kept_name(rel: str, ours: bool) -> str:
+    """Where a score goes that is replaced. One we built can be built again, so of those only the day's first is kept."""
+    return f"master/before/{Path(rel).stem}.{datetime.now():%Y-%m-%d}{'' if ours else f'-{datetime.now():%H%M%S}-{uuid.uuid4().hex[:4]}'}.musicxml"
 
 
 def since(state: dict) -> float | None:
@@ -116,20 +117,23 @@ class Folder:
         for rel in rels:
             (self.root / rel).unlink(missing_ok=True)
 
-    def swap(self, rel: str, data: bytes, was: bytes | None) -> None:
-        """`data` in place of `was` (None: nothing there), which is kept first; Changed if it is no longer that."""
+    def swap(self, rel: str, data: bytes, was: bytes | None, ours: bool = False) -> None:
+        """`data` in place of `was` (None: nothing there), which is kept first; Changed if it is no longer that.
+        `ours`: we built `was`."""
         path = self.root / rel
         if (path.read_bytes() if path.exists() else None) != was:
             raise Changed(rel)
-        kept = kept_name(rel)
+        kept = kept_name(rel, ours)
+        keep = was is not None and not (self.root / kept).exists()
         try:
-            if was is not None:
+            if keep:
                 self.write(kept, was)
                 if path.read_bytes() != was:
                     raise Changed(rel)
             self.write(rel, data)
         except (Changed, OSError):
-            self.remove([kept])  # nothing was replaced, and each round would leave one more
+            if keep:
+                self.remove([kept])  # nothing was replaced, and each round would leave one more
             raise
         if self.read_only:
             path.chmod(stat.S_IREAD)
@@ -262,15 +266,17 @@ class Mac:
         if rels:
             self._run("rm -f " + " ".join(shlex.quote("./" + r) for r in rels))
 
-    def swap(self, rel: str, data: bytes, was: bytes | None) -> None:
+    def swap(self, rel: str, data: bytes, was: bytes | None, ours: bool = False) -> None:
         bring, name = self._bring(data)
-        kept = shlex.quote(kept_name(rel))
-        file, stop = shlex.quote("./" + rel), f"{{ rm -f {name} {kept}; echo {shlex.quote(rel)}; exit 91; }}"
+        kept = shlex.quote(kept_name(rel, ours))
+        file, stop = shlex.quote("./" + rel), f'{{ rm -f {name} ${{made:+"$made"}}; echo {shlex.quote(rel)}; exit 91; }}'
         if was is None:
-            check = f"[ ! -e {file} ] || {stop}\n"
+            check = f"made=\n[ ! -e {file} ] || {stop}\n"
         else:
             old = hashlib.md5(was).hexdigest()
-            check = f'cp -p {file} {kept} && [ "$(md5 -q {kept})" = {old} ] && [ "$(md5 -q {file})" = {old} ] || {stop}\n'
+            check = (f'made={kept}\n[ ! -e {kept} ] || made=\n'
+                     f'if [ -n "$made" ]; then cp -p {file} {kept} && [ "$(md5 -q {kept})" = {old} ] || {stop}; fi\n'
+                     f'[ "$(md5 -q {file})" = {old} ] || {stop}\n')
         self._run(f"{bring}{check}mv {name} {file}", 300)
 
     def clock_ahead(self) -> int:
@@ -298,6 +304,7 @@ class Sync:
         self.contact: dict[str, float] = {}
         self.built: dict[str, tuple[tuple, bytes, dict]] = {}
         self.told: dict[tuple[str, str], str] = {}
+        self.now: dict[tuple[str, str], str] = {}                            # what was wrong in this round
         self.failed: dict[tuple[str, str], int] = {}                         # (box, piece) -> rounds in a row
         self.known: set[str] = set()                                         # boxes whose manifests fit this list
         self.numbers: dict[tuple[str, str], tuple[str, str, str, int]] = {}  # (box, manifest) -> its look, piece, list, number
@@ -305,9 +312,19 @@ class Sync:
     def tell(self, box, what: str, line: str) -> None:
         """Said once, and again only when it changes."""
         name = getattr(box, "name", box)
+        self.now[name, what] = line
         if self.told.get((name, what)) != line:
             self.told[name, what] = line
             self.note(name, line)
+
+    def stuck(self) -> list[str]:
+        """What goes nowhere until we look, for the heartbeat: with every box reached, all would seem well."""
+        try:
+            held = [f"{v['file'].split(' ')[0]}: a new version of {v['piece']} is kept, and waits for us: {v['why']} (then: score_master.py seen-to {v['piece']})"
+                    for v in self.master.held()]
+        except sqlite3.Error:  # the round has said so
+            held = []
+        return [f"{name}: {line}" for (name, _), line in self.now.items()] + held
 
     def note(self, box, line: str) -> None:
         self.say(f"{datetime.now():%Y-%m-%d %H:%M:%S} {getattr(box, 'name', box)}: {line}")
@@ -377,6 +394,7 @@ class Sync:
                     with self.master.writing():
                         self.master.register(piece, data, source)
                         db.execute("INSERT INTO arrived VALUES (?)", (file,))
+                        db.execute("INSERT INTO held VALUES (?, ?, ?, ?)", (file, piece, str(err), int(time.time() * 1000)))
                 except (ValueError, KeyError):
                     self.tell(box, rel, f"{rel} can't be read: {err}")
                     return
@@ -397,12 +415,14 @@ class Sync:
             self.there[box.name, rel] = (look[rel], found[rel])
         return self.there[box.name, rel][1]
 
-    def ours(self, box, piece: str, data: bytes) -> bool:
-        return self.master.db.execute("SELECT 1 FROM placed WHERE box = ? AND piece = ? AND score = ?", (box.name, piece, sha(data))).fetchone() is not None
+    def ours(self, box, piece: str, data: bytes) -> bool | None:
+        """Whether this list built a score that may be replaced; None = it may not."""
+        row = self.master.db.execute("SELECT built FROM placed WHERE box = ? AND piece = ? AND score = ?", (box.name, piece, sha(data))).fetchone()
+        return row and bool(row[0])
 
-    def claim(self, box, piece: str, score: str) -> None:
+    def claim(self, box, piece: str, score: str, built: bool) -> None:
         with self.master.writing():
-            self.master.db.execute("INSERT OR IGNORE INTO placed VALUES (?, ?, ?)", (box.name, piece, score))
+            self.master.db.execute("INSERT OR IGNORE INTO placed VALUES (?, ?, ?, ?)", (box.name, piece, score, built))
 
     def new_pieces(self, box, look: dict[str, str]) -> None:
         """A score the list has never heard of is a new piece, unless it is a mix: that is that computer's own."""
@@ -416,7 +436,7 @@ class Sync:
                 data = self.file_there(box, scores[piece], look)
                 with self.master.writing():
                     self.master.start(piece, data, f"{box.name} new", box.name)
-                    self.claim(box, piece, sha(data))  # all of it is in the list, so ours may take its place
+                    self.claim(box, piece, sha(data), False)  # all of it is in the list, so ours may take its place
                 self.note(box, f"a new piece, {piece}")
             except (ValueError, OSError) as err:
                 self.tell(box, piece, f"{piece} can't be taken in: {err}")
@@ -441,7 +461,8 @@ class Sync:
         rel, text = f"{piece}.musicxml", json.dumps(manifest, sort_keys=True)
         name = f"master/{piece}.{manifest['score'][:16]}.json"
         was = self.file_there(box, rel, look)
-        if was is not None and was != data and not self.ours(box, piece, was):
+        built = None if was is None else self.ours(box, piece, was)
+        if was is not None and was != data and built is None:
             self.tell(box, piece, f"{piece}: the score there isn't one we built. It was left alone and needs a look (then: take-over {box.name}).")
             return still
         if was == data and name in look and self.handed.get((box.name, piece)) == text:
@@ -450,11 +471,11 @@ class Sync:
             return False  # the next pause is time enough
         # The manifest first: whichever score the app reads next, it can tell which of his taps are in it.
         box.write(name, text.encode())
-        self.claim(box, piece, manifest["score"])
+        self.claim(box, piece, manifest["score"], True)
         if box.read_only and was is not None:
             self.vouch(box, piece, was, data)  # before the swap: a stop in between would lose it
         if was != data:
-            box.swap(rel, data, was)
+            box.swap(rel, data, was, bool(built))
         self.told.pop((box.name, piece), None)
         self.handed[box.name, piece] = text
         # The score before this one may still be on a screen, so its manifest stays; older ones go.
@@ -489,11 +510,12 @@ class Sync:
 
     # --- a round ---
 
-    def from_before(self, box, look: dict[str, str]) -> bool:
-        """Whether that box has a later score of ours than this list knows of: an older copy of the list was put
-        back, and nobody said so. Its numbers would be given out twice."""
+    def from_before(self, box, look: dict[str, str]) -> str:
+        """Why nothing may move, or "". That box has a later score of ours than this list knows of: an older copy of the
+        list was put back, and nobody said so. Its numbers would be given out twice. Or it has scores of another list,
+        which may be the real one: what waits for its note there, and what he took away, isn't in this one."""
         if box.name in self.known:
-            return False
+            return ""
         new = [r for r in look if MANIFEST.fullmatch(r) and self.numbers.get((box.name, r), ("",))[0] != look[r]]
         for rel, raw in box.read(new).items():
             try:
@@ -502,17 +524,19 @@ class Sync:
             except (ValueError, KeyError, TypeError):
                 self.numbers[box.name, rel] = (look[rel], "", "", 0)
         ids = self.master.ids
-        if any(name == box.name and master and master not in ids for (name, _), (_, _, master, _) in self.numbers.items()):
-            # Nothing is lost by going on: his taps are taken in again, and scores this list didn't build are left alone.
-            self.tell(box, "unknown", f"it has scores from a list this one knows nothing of: was an older copy put back?")
+        unknown = {master for (name, _), (_, _, master, _) in self.numbers.items() if name == box.name and master} - {*ids, *self.master.others}
+        if unknown:
+            return (f"{box.name} has scores from another list than this one. Nothing moves until we know which is right; if it is this one: "
+                    f"score_master.py restored " + " ".join(f"--other {id}" for id in sorted(unknown)))
         mine, last = ids[-1], dict(self.master.db.execute("SELECT piece, max(n) FROM edits GROUP BY piece").fetchall())
         if any(name == box.name and master == mine and number > last.get(piece, 0) for (name, _), (_, piece, master, number) in self.numbers.items()):
-            return True
+            return f"an older copy of the list was put back: {box.name} has later scores. Nothing moves until: score_master.py restored"
         self.known.add(box.name)
-        return False
+        return ""
 
     def round(self) -> dict[str, bool]:
         """One look at each box; which of them were reached."""
+        self.now = {}
         try:
             done = self._round()
             self.told.pop(("list", "error"), None)
@@ -526,8 +550,8 @@ class Sync:
         for box in self.boxes:
             try:
                 looks[box.name] = box.look()
-                if self.from_before(box, looks[box.name]):
-                    self.tell("list", "before", f"an older copy of the list was put back: {box.name} has later scores. Nothing moves until: score_master.py restored")
+                if why := self.from_before(box, looks[box.name]):
+                    self.tell("list", "before", why)
                     return {b.name: False for b in self.boxes}
             except (Away, OSError) as err:
                 looks[box.name] = None
@@ -567,7 +591,7 @@ class Sync:
                 self.note(box, f"{piece} was left alone: {err}")
                 continue
             data, manifest = self.build(piece)
-            if was is None or was == data or self.ours(box, piece, was):
+            if was is None or was == data or self.ours(box, piece, was) is not None:
                 continue
             why = []
             try:
@@ -585,7 +609,7 @@ class Sync:
             if why and piece not in anyway:
                 self.note(box, f"{piece} was left alone: {'; '.join(why)}")
                 continue
-            self.claim(box, piece, sha(was))
+            self.claim(box, piece, sha(was), False)
             count += 1
             self.note(box, f"{piece} will be replaced; the file there is kept" + "".join(f" ({w})" for w in why))
         return count
@@ -645,6 +669,21 @@ def only_one(path: Path):
     return handle
 
 
+def write_beat(path: Path, beat: dict) -> None:
+    """What a watcher outside this process looks at: always a whole one. Never a reason to stop: a stale one says it all."""
+    tmp = path.with_name(f"{path.name}.tmp")
+    try:
+        with tmp.open("w", encoding="utf-8") as f:
+            f.write(json.dumps(beat))
+        os.replace(tmp, path)
+    except OSError as err:
+        print(f"{datetime.now():%Y-%m-%d %H:%M:%S} the heartbeat can't be written: {err}", flush=True)
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--db", type=Path, default=localcfg.get("score_master", "MIDITUTOR_SCORE_MASTER"))
@@ -661,10 +700,13 @@ def main(argv=None) -> int:
     if args.db is None or not host or not library:
         ap.error("score_master (or --db), pinocchio_host and library belong in scripts/local_config.json")
     db = Path(args.db)
-    if args.what != "shadow" and not db.is_file():
-        ap.error(f"no list at {db}: start it with score_master.py import")
     _lock = only_one(db.with_suffix(".lock"))
-    master = Master(db)
+    try:
+        master = Master(db, new=args.what == "shadow" and not db.exists())
+        if args.what != "shadow" and not master.pieces():
+            raise ValueError(f"there is nothing in the list at {db}: start it with score_master.py import")
+    except ValueError as err:
+        sys.exit(f"REFUSED: {err}")
     if args.what == "shadow":
         return shadow(master, mac(host), args.out)
     token = Path(os.environ.get("APPDATA", "")) / "MidiTutor" / "api-token"
@@ -675,13 +717,12 @@ def main(argv=None) -> int:
     if args.what == "take-over":
         sync.take_over(args.box, tuple(args.anyway))
         return 0
-    beat = db.with_suffix(".beat.json")  # what a watcher outside this process looks at
     started, reached_at = time.time(), {}  # `started`: a box not reached yet is only news some time after it
     while True:
         began = time.time()
         reached = sync.round()
         reached_at |= {name: began for name, ok in reached.items() if ok}
-        beat.write_text(json.dumps({"started": started, "at": time.time(), "reached": reached_at}))
+        write_beat(db.with_suffix(".beat.json"), {"started": started, "at": time.time(), "reached": reached_at, "stuck": sync.stuck()})
         if args.what == "once":
             return 0 if all(reached.values()) else 1
         time.sleep(max(0.5, ROUND_S - (time.time() - began)))
