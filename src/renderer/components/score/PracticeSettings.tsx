@@ -107,7 +107,7 @@ export function PracticeSettings({ btn, piece, swingMark }: { btn: string; piece
               className="rounded bg-gray-800 px-1 text-gray-100"
               data-testid="swingMode"
             >
-              <option value="auto">{swingMark ? 'Auto: swing' : 'Auto: even'}</option>
+              <option value="auto">{swingMark ? 'Auto: swing' : 'Auto: straight'}</option>
               <option value="swing">Swing</option>
               <option value="straight">Straight</option>
             </select>
