@@ -1,0 +1,140 @@
+"""#8543: the list of his fingers and ties as plain text in a private git repo, and the way back from that alone.
+
+    score_backup.py [--db FILE] save DEST          write what changed into DEST, commit only that, push
+    score_backup.py [--db FILE] check DEST         put it back into a scratch file and compare with the list now
+    score_backup.py restore DEST NEW.db            a new list file from DEST; never over one that is there
+
+One line per edit, so git keeps every step; the notes of each version as an ordinary score. sums.json is written
+last: a copy cut off halfway, or changed by hand, is refused. Never copy the .db file itself while it is in use.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import sys
+import tempfile
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import localcfg  # noqa: E402
+from backup_review import keep, repo_of  # noqa: E402
+from score_master import Master  # noqa: E402
+
+TABLES = ("masters", "versions", "heads", "maps", "edits", "history", "files", "refused")
+ATTRIBUTES = b"* -text\n"  # git must hand back the very bytes: a score is known by its sum
+
+
+def as_files(master: Master) -> dict[str, bytes]:
+    """The whole list at one moment: name in DEST -> bytes."""
+    out = {".gitattributes": ATTRIBUTES}
+    with master.reading():
+        for table in TABLES:
+            lines = []
+            for row in master.db.execute(f"SELECT * FROM {table} ORDER BY rowid"):
+                row = dict(row)
+                if table == "versions":
+                    data = row.pop("data")
+                    # Named by its sum, not by the piece: a piece's name need not be a good file name everywhere.
+                    row["file"] = f"scores/{hashlib.sha256(data).hexdigest()}.musicxml"
+                    out[row["file"]] = data
+                lines.append(json.dumps(row) + "\n")
+            out[f"{table}.jsonl"] = "".join(lines).encode()
+    return out
+
+
+def write(files: dict[str, bytes], dest: Path) -> int:
+    sums = {name: hashlib.sha256(data).hexdigest() for name, data in files.items()}
+    files = files | {"sums.json": (json.dumps(sums, indent=0, sort_keys=True) + "\n").encode()}
+    changed = 0
+    for name, data in files.items():
+        path = dest / name
+        if path.is_file() and path.read_bytes() == data:
+            continue
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        changed += 1
+    return changed
+
+
+def restore(dest: Path, new: Path) -> Master:
+    """Raises ValueError, leaving no file, when anything in DEST isn't as it was written."""
+    sums = json.loads((dest / "sums.json").read_bytes())
+    files = {}
+    for name, was in sums.items():
+        path = dest / name
+        files[name] = path.read_bytes() if path.is_file() else b""
+        if hashlib.sha256(files[name]).hexdigest() != was:
+            raise ValueError(f"{name} is not as it was saved: take another commit of this folder")
+    if missing := {f"{t}.jsonl" for t in TABLES} - sums.keys():
+        raise ValueError(f"not a whole copy: no {', '.join(sorted(missing))}")
+    with new.open("xb"):
+        pass
+    master = Master(new)
+    try:
+        with master.writing():
+            for table in TABLES:
+                master.db.execute(f"DELETE FROM {table}")
+                for line in files[f"{table}.jsonl"].decode().splitlines():
+                    row = json.loads(line)
+                    if table == "versions":
+                        row["data"] = files[row.pop("file")]
+                    master.db.execute(f"INSERT INTO {table} ({', '.join(row)}) VALUES ({', '.join('?' * len(row))})", list(row.values()))
+        master.renew()  # numbers given out after this copy was made mean nothing any more
+    except BaseException:
+        master.db.close()
+        new.unlink()
+        raise
+    return master
+
+
+def check(master: Master, dest: Path) -> list[str]:
+    """What a restore from DEST would lack. Whatever came in after the last save is named too."""
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        back = restore(dest, Path(tmp) / "list.db")
+        try:
+            wrong = [f"{p}: not in the copy" for p in sorted(set(master.pieces()) - set(back.pieces()))]
+            for piece in back.pieces():
+                if master.build(piece) != back.build(piece):
+                    wrong.append(f"{piece}: another score")
+            now, then = as_files(master), as_files(back)
+            return wrong + [f"{n}: differs" for n in now if n != "masters.jsonl" and now[n] != then.get(n)]
+        finally:
+            back.db.close()
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--db", type=Path, default=localcfg.get("score_master", "MIDITUTOR_SCORE_MASTER"))
+    sub = ap.add_subparsers(dest="what", required=True)
+    for name in ("save", "check", "restore"):
+        p = sub.add_parser(name)
+        p.add_argument("dest", type=Path)
+        if name == "restore":
+            p.add_argument("new", type=Path)
+    a = ap.parse_args(argv)
+    dest = a.dest.resolve()
+    try:
+        if a.what == "restore":
+            master = restore(dest, a.new)
+            edits = master.db.execute("SELECT count(*) FROM edits").fetchone()[0]
+            print(f"{a.new}: {len(master.pieces())} pieces, {edits} edits, with a new id")
+            return 0
+        if a.db is None or not Path(a.db).is_file():
+            ap.error("no list: --db, or score_master in scripts/local_config.json")
+        master = Master(a.db)
+        if a.what == "check":
+            wrong = check(master, dest)
+            print("\n".join(wrong) or f"a restore gives the same {len(master.pieces())} scores")
+            return 1 if wrong else 0
+        repo_of(dest)  # before anything is written there
+        done = keep(dest, write(as_files(master), dest), "miditutor score list")
+        print(json.dumps(done))
+        return 0 if done["ok"] else 1
+    except (ValueError, OSError) as err:
+        print(f"REFUSED: {err}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

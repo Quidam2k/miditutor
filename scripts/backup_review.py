@@ -51,34 +51,45 @@ def git(repo: Path, *args: str) -> subprocess.CompletedProcess:
     return r
 
 
+def keep(dest: Path, changed: int, what: str) -> dict:
+    """Commit only `dest` if something in it changed, and push what isn't pushed yet."""
+    repo = repo_of(dest)
+    committed = False
+    if changed:
+        rel = str(dest.relative_to(repo))
+        git(repo, "add", "--", rel)
+        r = git(repo, "commit", "-m", f"{what}: {changed} file(s)", "--", rel)
+        committed = r.returncode == 0
+        if not committed and "nothing" not in r.stdout + r.stderr:
+            return {"ok": False, "changed": changed, "error": (r.stderr or r.stdout).strip()[-300:]}
+    ahead = git(repo, "rev-list", "--count", "@{u}..HEAD")
+    pushed = None
+    if ahead.returncode == 0 and ahead.stdout.strip() not in ("", "0"):
+        pushed = git(repo, "push", "--quiet").returncode == 0
+    return {"ok": True, "changed": changed, "committed": committed, "pushed": pushed}
+
+
+def repo_of(dest: Path) -> Path:
+    near = next(p for p in (dest, *dest.parents) if p.is_dir())
+    top = subprocess.run(["git", "-C", str(near), "rev-parse", "--show-toplevel"], capture_output=True, text=True)
+    if top.returncode != 0:
+        raise ValueError(f"{dest} is not inside a git repo")
+    return Path(top.stdout.strip())
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--library", type=Path, required=True)
     ap.add_argument("--dest", type=Path, required=True)
     a = ap.parse_args(argv)
     dest = a.dest.resolve()
-    near = next(p for p in (dest, *dest.parents) if p.is_dir())
-    top = subprocess.run(["git", "-C", str(near), "rev-parse", "--show-toplevel"], capture_output=True, text=True)
-    if top.returncode != 0:
-        print(json.dumps({"ok": False, "error": f"{dest} is not inside a git repo"}))
-        return 1
-    repo = Path(top.stdout.strip())
-    changed = copy_changed(a.library, dest)
-    committed = False
-    if changed:
-        rel = str(dest.relative_to(repo))
-        git(repo, "add", "--", rel)
-        r = git(repo, "commit", "-m", f"miditutor review backup: {changed} file(s)", "--", rel)
-        committed = r.returncode == 0
-        if not committed and "nothing" not in r.stdout + r.stderr:
-            print(json.dumps({"ok": False, "changed": changed, "error": (r.stderr or r.stdout).strip()[-300:]}))
-            return 1
-    ahead = git(repo, "rev-list", "--count", "@{u}..HEAD")
-    pushed = None
-    if ahead.returncode == 0 and ahead.stdout.strip() not in ("", "0"):
-        pushed = git(repo, "push", "--quiet").returncode == 0
-    print(json.dumps({"ok": True, "changed": changed, "committed": committed, "pushed": pushed}))
-    return 0
+    try:
+        repo_of(dest)  # before anything is written there
+        done = keep(dest, copy_changed(a.library, dest), "miditutor review backup")
+    except ValueError as err:
+        done = {"ok": False, "error": str(err)}
+    print(json.dumps(done))
+    return 0 if done["ok"] else 1
 
 
 if __name__ == "__main__":
