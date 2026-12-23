@@ -180,13 +180,14 @@ describe('what he sees', () => {
 
   it('a tap written only after the list took a newer one is not laid over that', async () => {
     await put(PLAIN);
+    const late = [tapMark({ ...C, onset: C.onset + 1e-9 }, '3'), tapMark(E, '1')]; // the same beat, worked out another way
     const as = { id: '0a1b2c3d-0000-4000-8000-000000000000', made: Date.now() };
     const spy = vi.spyOn(fs, 'rename').mockRejectedValueOnce(new Error('busy'));
-    await expect(edits.add('tiny', on, [tapMark(C, '3'), tapMark(E, '1')], as)).rejects.toThrow('busy');
+    await expect(edits.add('tiny', on, late, as)).rejects.toThrow('busy');
     spy.mockRestore();
     const taken = [await edits.add('tiny', on, [tapMark(C, '4')]), await edits.add('tiny', on, [tapMark(C, null)])];
     await put(PLAIN, { got: taken.flatMap((t) => t.marks.map((m) => m.id)), number: 6 }); // he took it away in the end
-    await edits.add('tiny', on, [tapMark(C, '3'), tapMark(E, '1')], as);
+    await edits.add('tiny', on, late, as);
     expect(marks((await seen()).musicxml)).toEqual(['64 1']); // only what nothing newer replaced
     await edits.add('tiny', on, [tapMark(C, '5')]);
     expect(marks((await seen()).musicxml)).toEqual(['60 5', '64 1']);

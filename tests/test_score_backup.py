@@ -28,6 +28,7 @@ def full(tmp_path):
     m.db.execute("INSERT INTO placed VALUES ('mac', 'p', 'aa', 1)")
     m.db.execute("INSERT INTO held VALUES ('mac incoming/p.1.musicxml aa', 'p', 'no', 1)")
     m.db.execute("INSERT INTO arrived VALUES ('mac incoming/p.1.musicxml aa')")
+    m.db.execute("INSERT INTO found VALUES ('x', 'p', 'aa', '1/1/0/69', 1)")
     m.register("p", score("A4q ~A4q D5h"), "tablet")
     m.put("p", m.get("p").replace(b"<step>C</step>", b"<step>B</step>"), "tool")
     yield m

@@ -8,6 +8,8 @@
     score_master.py [--db FILE] restored [--other ID]  ALWAYS after a backup of the list was put back; ID: another
                                                        list whose scores are still about, as score_sync.py names it
     score_master.py [--db FILE] seen-to PIECE          the new versions of it that waited for us are dealt with
+    score_master.py [--db FILE] place PIECE EDIT NOTE  a mark of his whose note we couldn't tell belongs on this one
+                                                       (EDIT as `status` names it, NOTE an address in the score now)
 
 Two things only ever grow: the edits (a finger or tie set or taken away) and the versions of the notes. Nothing
 reads his marks out of a corrected score: they are laid on again from the list. `put` refuses a corrected score
@@ -61,6 +63,8 @@ CREATE TABLE IF NOT EXISTS placed (box TEXT, piece TEXT, score TEXT, built INTEG
 CREATE TABLE IF NOT EXISTS arrived (file TEXT PRIMARY KEY);
 -- Those of them that couldn't be taken, until we have looked (seen-to).
 CREATE TABLE IF NOT EXISTS held (file TEXT PRIMARY KEY, piece TEXT NOT NULL, why TEXT NOT NULL, at INTEGER NOT NULL);
+-- Where an edit belongs whose note we couldn't tell: we looked (place). The edit itself stays as he made it.
+CREATE TABLE IF NOT EXISTS found (edit TEXT PRIMARY KEY, piece TEXT NOT NULL, notes TEXT NOT NULL, key TEXT NOT NULL, at INTEGER NOT NULL);
 """
 
 
@@ -227,6 +231,21 @@ class Master:
     def seen_to(self, piece: str) -> int:
         return self.db.execute("DELETE FROM held WHERE piece = ?", (piece,)).rowcount
 
+    def place(self, piece: str, edit: str, key: str) -> str:
+        """Puts a waiting edit on the note it was made for; a newer one of his there still counts. Says what came of it."""
+        with self.writing():
+            head = self.head(piece)
+            ours = self.db.execute("SELECT 1 FROM found WHERE piece = ? AND edit = ?", (piece, edit)).fetchone()
+            if not ours and edit not in self.settle(piece).waiting:  # ours: put right what we placed wrong
+                raise Refused(f"{edit} is not waiting in {piece}")
+            sheet = self.sheet(piece, head)
+            if sheet.only(key) is None:
+                bar = [n.key for n in sheet.notes if n.key.split("/")[0] == key.split("/")[0] and sheet.only(n.key)]
+                raise Refused(f"no single note at {key}; in that bar: {', '.join(bar) or 'none'}")
+            self.db.execute("INSERT OR REPLACE INTO found VALUES (?, ?, ?, ?, ?)", (edit, piece, head, key, now_ms()))
+            after = self.settle(piece)
+        return "in the score" if edit not in after.replaced else "not in the score: a newer one of his is on that note"
+
     def was_head(self, piece: str, notes: str) -> bool:
         """Whether these were the list's own notes, now or earlier: not only a copy it knows of."""
         return notes == self.head(piece) or self.db.execute("SELECT 1 FROM maps WHERE piece = ? AND new = ?", (piece, notes)).fetchone() is not None
@@ -351,13 +370,16 @@ class Master:
         head, out = self.head(piece), Settled()
         sheet = self.sheet(piece, head)
         maps = self._maps(piece)
+        found = {r["edit"]: r for r in self.db.execute("SELECT * FROM found WHERE piece = ?", (piece,))}
         groups: dict[tuple[str, str], list] = {}
         for e in self.db.execute("SELECT * FROM edits WHERE piece = ? ORDER BY n", (piece,)):
             out.number = e["n"]
-            key, why = e["key"], ""
-            if key is None:
+            notes, key, why = e["notes"], e["key"], ""
+            if e["id"] in found:
+                notes, key = found[e["id"]]["notes"], found[e["id"]]["key"]
+            elif key is None:
                 key, why = self._find(piece, e["notes"], json.loads(e["spot"]))
-            at = key and self._carry(piece, e["notes"], key, head, maps)
+            at = key and self._carry(piece, notes, key, head, maps)
             if at is None or sheet.only(at) is None:
                 out.waiting[e["id"]] = why or "its note was corrected, and we can't tell where it went"
                 continue
@@ -505,6 +527,9 @@ def main(argv=None) -> int:
     sub.add_parser("build").add_argument("folder", type=Path)
     sub.add_parser("restored").add_argument("--other", action="append", default=[], metavar="ID")
     sub.add_parser("seen-to").add_argument("piece")
+    where = sub.add_parser("place")
+    for name in ("piece", "edit", "note"):
+        where.add_argument(name)
     for name in ("get", "put"):
         p = sub.add_parser(name)
         p.add_argument("piece")
@@ -527,6 +552,8 @@ def main(argv=None) -> int:
             print("the list has a new id: numbers given out since that backup no longer count")
         elif args.what == "seen-to":
             print(f"{master.seen_to(args.piece)} version(s) of {args.piece} no longer wait for us")
+        elif args.what == "place":
+            print(master.place(args.piece, args.edit, args.note))
         elif args.what == "get":
             args.work.write_bytes(master.get(args.piece))
             print(f"{args.work}: a working copy. Hand it back with: put {args.piece} {args.work} --by TOOL")

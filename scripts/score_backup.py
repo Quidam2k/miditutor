@@ -27,7 +27,7 @@ import localcfg  # noqa: E402
 from backup_review import git, keep, repo_of  # noqa: E402
 from score_master import Master  # noqa: E402
 
-TABLES = ("masters", "versions", "heads", "maps", "edits", "files", "refused", "placed", "arrived", "held")
+TABLES = ("masters", "versions", "heads", "maps", "edits", "files", "refused", "placed", "arrived", "held", "found")
 ATTRIBUTES = b"* -text\n"  # git must hand back the very bytes: a score is known by its sum
 
 

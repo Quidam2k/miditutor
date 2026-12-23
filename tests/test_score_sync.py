@@ -764,13 +764,32 @@ def test_what_is_stuck_is_named_until_it_is_solved(f):
     assert f.sync.stuck() == []
 
 
+def test_a_mac_that_answers_without_its_folder_is_not_one_that_sleeps(f):
+    class Says:
+        def __init__(self, code):
+            self.code = code
+
+        def run(self, script, timeout=60):
+            if self.code is None:
+                raise Away("no answer")
+            return self.code, b""
+    for code, named in ((None, 0), (90, 1)):
+        sync = Sync(f.master, [Mac("mac", Says(code))], lambda line: None)
+        assert sync.round() == {"mac": False}
+        assert len(sync.stuck()) == named
+
+
 def test_a_mark_that_waits_for_its_note_is_named(f):
     f.sync.round()
     f.on_mac.tap(A1, "3")
     tap = next((f.mac_dir / "edits").glob("0*.json"))
     tap.write_text(tap.read_text().replace(notes_hash(PLAIN), "notes nobody has"))
     f.sync.round()
-    assert f.sync.waiting() == ["p: bar 1 finger 3"] and f.sync.stuck() == []
+    line, id = f.sync.waiting()[0], next(iter(f.master.settle("p").waiting))
+    assert line.startswith("p: bar 1 finger 3") and f"place p {id} " in line and f.sync.stuck() == []
+    f.master.place("p", id, A1)
+    f.sync.round()
+    assert f.sync.waiting() == [] and f.on_mac.on_screen()[1]["waiting"] == [] and f.on_mac.sees()[f"{A1} finger"] == "3"
 
 
 def test_the_tablets_folder_can_be_taken_over_too(tmp_path, monkeypatch, capsys):

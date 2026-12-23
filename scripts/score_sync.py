@@ -59,6 +59,10 @@ class Away(Exception):
     """The box can't be reached now."""
 
 
+class NoFolder(Away):
+    """It answers, but has no scores folder: unlike one that sleeps, that is for us to look at."""
+
+
 def sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
@@ -230,7 +234,7 @@ class Mac:
         if code == 91:
             raise Changed(out.decode("utf-8", "replace").strip())
         if code == 90:
-            raise Away("no folder there")
+            raise NoFolder("no folder there")
         if code:
             raise OSError(f"exit {code}")
         return out
@@ -332,7 +336,7 @@ class Sync:
 
     def waiting(self) -> list[str]:
         """Marks of his that are kept, but whose note we can't tell: he was told that we put them in."""
-        return [f"{piece}: bar {w['measure']} {w['kind']} {w['value'] or 'taken away'}" for piece, (_, _, m) in sorted(self.built.items()) for w in m["waiting"]]
+        return [f"{piece}: bar {w['measure']} {w['kind']} {w['value'] or 'taken away'} (then: score_master.py place {piece} {w['id']} NOTE)" for piece, (_, _, m) in sorted(self.built.items()) for w in m["waiting"]]
 
     def note(self, box, line: str) -> None:
         self.say(f"{datetime.now():%Y-%m-%d %H:%M:%S} {getattr(box, 'name', box)}: {line}")
@@ -341,7 +345,8 @@ class Sync:
         """The score and its manifest; made again only when something about the piece changed."""
         db = self.master.db
         key = (self.master.head(piece), self.master.ids[-1], *db.execute("SELECT max(n) FROM edits WHERE piece = ?", (piece,)).fetchone(),
-               *db.execute("SELECT count(*), max(at) FROM maps WHERE piece = ?", (piece,)).fetchone())
+               *db.execute("SELECT count(*), max(at) FROM maps WHERE piece = ?", (piece,)).fetchone(),
+               *db.execute("SELECT edit, key, at FROM found WHERE piece = ? ORDER BY edit", (piece,)))
         if self.built.get(piece, (None,))[0] != key:
             self.built[piece] = (key, *self.master.publish(piece))
         return self.built[piece][1:]
@@ -563,14 +568,15 @@ class Sync:
                     return {b.name: False for b in self.boxes}
             except (Away, OSError) as err:
                 looks[box.name] = None
-                self.tell(box, "away", f"not reached ({err})")
+                self.tell(box, "folder" if isinstance(err, NoFolder) else "away", f"not reached ({err})")
         for box in self.boxes:  # every box's taps first, so what is handed over has them all
             if looks[box.name] is None:
                 continue
             try:
                 self.new_pieces(box, looks[box.name])  # first: a corrected version of one may be waiting beside it
                 self.take_in(box, looks[box.name])
-                self.told.pop((box.name, "away"), None)
+                for what in ("away", "folder"):
+                    self.told.pop((box.name, what), None)
             except (Away, OSError) as err:
                 looks[box.name] = None
                 self.tell(box, "away", f"not reached ({err})")

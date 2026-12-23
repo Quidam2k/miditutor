@@ -180,6 +180,50 @@ def test_two_voices_on_one_note_wait_and_are_named(master):
     assert list(master.settle("p").waiting.values()) == ["two notes share this spot"]
 
 
+def a_waiting_one(master, value: str = "3") -> str:
+    away = Device(master, "tablet")
+    away.notes = "notes nobody has"
+    master.receive(away.tap(A2, value))
+    return next(iter(master.settle("p").waiting))
+
+
+def test_a_waiting_mark_is_put_on_its_note_by_us_and_stays_on_it(master):
+    master.start("p", score("A4q1 A4q2 C5h"), "mac")
+    id = a_waiting_one(master)
+    before = [tuple(r) for r in master.db.execute("SELECT * FROM edits")]
+    assert master.place("p", id, A1) == "in the score"
+    assert master.place("p", id, A2) == "in the score"  # the first was the wrong note
+    assert marks(master.build("p")) == {f"{A1} finger": "1", f"{A2} finger": "3"} and not master.settle("p").waiting
+    assert [tuple(r) for r in master.db.execute("SELECT * FROM edits")] == before
+    master.put("p", master.get("p").replace(b"<step>C</step>", b"<step>D</step>"), "tool")
+    assert marks(master.build("p")) == {f"{A1} finger": "1", f"{A2} finger": "3"}
+
+
+@pytest.mark.parametrize("newer", ["4", "", "3"])
+def test_a_waiting_mark_never_beats_what_he_did_since(master, newer):
+    master.start("p", score("A4q1 A4q2 C5h"), "mac")
+    id = a_waiting_one(master)
+    mac = Device(master, "mac")
+    master.receive(mac.tap(A2, newer, made=2000))
+    assert "newer" in master.place("p", id, A2)
+    s = master.settle("p")
+    assert s.marks.get((A2, FINGER), "") == newer and id in s.replaced and not s.waiting
+
+
+def test_only_a_waiting_mark_is_placed_and_only_on_one_note(master, tmp_path, capsys):
+    master.start("p", score("A4q A4q2 C5h | A4h"), "mac")
+    id = a_waiting_one(master)
+    before = master.build("p")
+    cli = lambda *a: main(["--db", str(tmp_path / "list.db"), "place", "p", *a])  # noqa: E731
+    standing = master.db.execute("SELECT id FROM edits WHERE key = ?", (A2,)).fetchone()["id"]
+    assert cli(standing, A2) == cli("nobody", A2) == 2
+    assert cli(id, A1) == 2 and A2 in capsys.readouterr().err  # two voices there; what there is instead is named
+    assert cli(id, "9/1/0/69") == 2
+    assert master.build("p") == before and list(master.settle("p").waiting) == [id]
+    assert cli(id, A2) == 0 and "in the score" in capsys.readouterr().out
+    assert marks(master.build("p"))[f"{A2} finger"] == "3"
+
+
 def test_an_edit_on_notes_we_never_saw_waits_until_we_have_them(master):
     master.start("p", score("A4q A4q"), "mac")
     tablet = Device(master, "tablet")
