@@ -52,8 +52,10 @@ const seen = async () => (await listPiecesIn(dir, undefined, edits))[0];
 describe('one tap, one file', () => {
   it('is on the disk with what was on screen, and the score file is left alone', async () => {
     await put(PLAIN);
+    const before = Date.now();
     const tap = await edits.add('tiny', on, [tapMark(C, '3'), tapMark(E, 'hold')]);
-    expect(tap).toMatchObject({ piece: 'tiny', counter: 1, master: 'm1', seen: 4, notes: on.notes });
+    expect(tap.counter).toBeGreaterThanOrEqual(before);
+    expect(tap).toMatchObject({ piece: 'tiny', master: 'm1', seen: 4, notes: on.notes });
     expect(tap.device).toMatch(/^mac-[0-9a-f]{8}$/);
     const [file] = (await fs.readdir(path.join(dir, 'edits'))).filter((n) => n !== 'device.json');
     expect(parseTap(await fs.readFile(path.join(dir, 'edits', file), 'utf8'))).toEqual(tap);
@@ -62,12 +64,32 @@ describe('one tap, one file', () => {
   });
 
   it('counts on, after a restart too, and many at once each get their own number', async () => {
-    await Promise.all([1, 2, 3].map(() => edits.add('tiny', on, [tapMark(C, '3')])));
+    const first = await Promise.all([1, 2, 3].map(() => edits.add('tiny', on, [tapMark(C, '3')])));
     const again = new ScoreEdits(() => dir, 'mac');
     const last = await again.add('tiny', on, [tapMark(C, null)]);
-    expect((await again.taps()).taps.map((t) => t.counter).sort()).toEqual([1, 2, 3, 4]);
-    expect(new Set((await again.taps()).taps.map((t) => t.device)).size).toBe(1);
-    expect(last.counter).toBe(4);
+    const { taps } = await again.taps();
+    expect(new Set(taps.map((t) => t.counter)).size).toBe(4);
+    expect(new Set(taps.map((t) => t.device)).size).toBe(1);
+    expect(last.counter).toBeGreaterThan(Math.max(...first.map((t) => t.counter)));
+  });
+
+  it('counts on from the highest when the clock was set back, and from the clock when old taps are gone', async () => {
+    const clock = vi.spyOn(Date, 'now');
+    try {
+      clock.mockReturnValue(2_000_000_000_000);
+      const ahead = await edits.add('tiny', on, [tapMark(C, '1')]);
+      clock.mockReturnValue(1_900_000_000_000);
+      const second = await edits.add('tiny', on, [tapMark(C, '2')]);
+      expect(second.counter).toBe(ahead.counter + 1);
+      // The folder came back from a backup taken before those two.
+      for (const f of await fs.readdir(path.join(dir, 'edits'))) if (f !== 'device.json') await fs.rm(path.join(dir, 'edits', f));
+      clock.mockReturnValue(2_000_000_100_000);
+      const later = await new ScoreEdits(() => dir, 'mac').add('tiny', on, [tapMark(C, '3')]);
+      expect(later.device).toBe(ahead.device);
+      expect(later.counter).toBeGreaterThan(second.counter);
+    } finally {
+      clock.mockRestore();
+    }
   });
 
   it('says no when it could not be written, and leaves nothing half done', async () => {

@@ -282,8 +282,7 @@ class Sync:
         key = (self.master.head(piece), self.master.ids[-1], *db.execute("SELECT max(n) FROM edits WHERE piece = ?", (piece,)).fetchone(),
                *db.execute("SELECT count(*), max(at) FROM maps WHERE piece = ?", (piece,)).fetchone())
         if self.built.get(piece, (None,))[0] != key:
-            data = self.master.build(piece)
-            self.built[piece] = (key, data, self.master.manifest(piece, data))
+            self.built[piece] = (key, *self.master.publish(piece))
         return self.built[piece][1:]
 
     def playing(self) -> bool:
@@ -299,7 +298,7 @@ class Sync:
 
     def take_in(self, box, look: dict[str, str]) -> None:
         taken = self.taken[box.name]
-        taps = [r for r in look if re.fullmatch(r"edits/\d{8}-.+\.json", r) and taken.get(r) != look[r]]
+        taps = [r for r in look if re.fullmatch(r"edits/\d{8,}-.+\.json", r) and taken.get(r) != look[r]]
         ahead = box.clock_ahead() if taps else 0
         for rel, raw in sorted(box.read(taps).items()):
             try:

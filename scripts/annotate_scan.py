@@ -385,15 +385,17 @@ def _fingering_text(value):
     return None
 
 
+def _finger_there(note):
+    return [
+        fingering.text
+        for notations in _children(note, "notations")
+        for technical in _children(notations, "technical")
+        for fingering in _children(technical, "fingering")
+    ]
+
+
 def _add_fingering(note, text):
     notations_elements = _children(note, "notations")
-    for notations in notations_elements:
-        for technical in _children(notations, "technical"):
-            if any(
-                fingering.text == text
-                for fingering in _children(technical, "fingering")
-            ):
-                return False
 
     if notations_elements:
         notations = notations_elements[0]
@@ -407,7 +409,6 @@ def _add_fingering(note, text):
     if technical is None:
         technical = _subelement(notations, "technical")
     _subelement(technical, "fingering", text)
-    return True
 
 
 def _tie_end(note, kind):
@@ -722,7 +723,12 @@ def annotate(score_path, reads_paths, output_path, report_path=None,
                                 matches.append(candidates[nth - 1])
                     if len(matches) != 1:
                         reject(page, item, kind, "no-note")
-                    elif _add_fingering(matches[0], digit):
+                    elif there := _finger_there(matches[0]):
+                        # The finger there may be one he set himself.
+                        if digit not in there:
+                            reject(page, item, kind, "other-finger-there")
+                    else:
+                        _add_fingering(matches[0], digit)
                         report["placed"][plural] += 1
                 elif kind == "expression":
                     expression_kind = item.get("kind")

@@ -116,3 +116,19 @@ def test_ties_go_in_after_fingerings_so_nth_does_not_shift(tmp_path):
         {"measure": 1, "staff": 1, "pitch": "E4", "nth": 2, "digit": 3, "confidence": 0.9}]}), encoding="utf-8")
     result = an.annotate(score, [first, second], tmp_path / "out.musicxml")
     assert result["placed"] == {"fingerings": 1, "chords": 0, "expressions": 0, "ties": 1}
+
+
+def test_a_note_with_a_finger_is_left_alone(tmp_path):
+    """#8543: the finger there may be his own, and a second one makes the score unusable."""
+    score = _score(tmp_path, _note("E", 4) + _note("F", 4))
+    reads = tmp_path / "f.json"
+
+    def run(digit_e, digit_f):
+        reads.write_text(json.dumps({"page": "01.png", "fingerings": [
+            {"measure": 1, "staff": 1, "pitch": p, "digit": d, "confidence": 0.95} for p, d in (("E4", digit_e), ("F4", digit_f))]}), encoding="utf-8")
+        return an.annotate(score, [reads], score, tmp_path / "rep.json")
+    assert run(3, 3)["placed"]["fingerings"] == 2
+    result = run(3, 5)
+    assert result["placed"]["fingerings"] == 0 and [u["reason"] for u in result["unmatched"]] == ["other-finger-there"]
+    assert score.read_text(encoding="utf-8").count("<fingering>3</fingering>") == 2
+    assert "<fingering>5" not in score.read_text(encoding="utf-8")

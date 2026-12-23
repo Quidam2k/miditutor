@@ -59,7 +59,7 @@ export class ScoreEdits {
     });
     const taps: Tap[] = [];
     const bad: string[] = [];
-    for (const name of names.filter((n) => /^\d{8}-.*\.json$/.test(n))) {
+    for (const name of names.filter((n) => /^\d{8,}-.*\.json$/.test(n))) {
       const tap = this.read.get(name) ?? parseTap(await fs.readFile(path.join(this.dir(), name), 'utf8').catch(() => ''));
       if (tap) {
         this.read.set(name, tap);
@@ -93,7 +93,8 @@ export class ScoreEdits {
       const id = randomUUID();
       const tap: Tap = {
         id, piece, device,
-        counter: Math.max(0, ...taps.filter((t) => t.device === device).map((t) => t.counter)) + 1,
+        // At least the time now: were this folder put back from a backup, the next tap still counts as the newest.
+        counter: Math.max(Date.now(), ...taps.filter((t) => t.device === device).map((t) => t.counter + 1)),
         made, master: on.master, seen: on.number, notes: on.notes,
         marks: marks.map((m, i) => ({ id: `${id}/${i}`, kind: m.kind, value: m.value, measure: m.measure, staff: m.staff, onset: m.onset, midi: m.midi })),
       };

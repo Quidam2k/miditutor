@@ -239,7 +239,8 @@ def _same_lane(old: list[Note], new: list[Note]) -> list[tuple[Note, Note]]:
     """Notes of one staff, in a bar written anew: only the pairs there is no doubt about.
 
     A pitch pairs up in order when it comes equally often in both and each one's neighbours are the same pitches.
-    A single note whose pitch was corrected pairs with the one now on its beat, if nothing else changed."""
+    A single note whose pitch was corrected pairs with the one now on its beat, if nothing else changed and it has as
+    many notes before it as it had: a chord's lower note rebuilt as its top note is another note."""
     def spot(note):
         return note.bar, note.onset, note.midi
 
@@ -248,7 +249,7 @@ def _same_lane(old: list[Note], new: list[Note]) -> list[tuple[Note, Note]]:
     was, now = ({(n.bar - first, n.onset, n.midi): n for n in lane} for lane, first in ((old, first_old), (new, first_new)))
     gone, come = was.keys() - now.keys(), now.keys() - was.keys()
     if len(was) == len(old) and len(now) == len(new) and len(gone) == len(come) <= 1:
-        if not gone or min(gone)[:2] == min(come)[:2]:
+        if not gone or (min(gone)[:2] == min(come)[:2] and old.index(was[min(gone)]) == new.index(now[min(come)])):
             pairs = [(was[k], now[k]) for k in was.keys() & now.keys()]
             return pairs + ([(was[min(gone)], now[min(come)])] if gone else [])
 
@@ -305,8 +306,15 @@ def _by_bar(old: Sheet, new: Sheet) -> list[tuple[Note, Note]]:
     was, now = _in_bars(old), _in_bars(new)
     print_of = [[tuple((n.staff, n.onset, n.midi, n.length) for n in bar) for bar in side] for side in (was, now)]
     changed = [i for i, (a, b) in enumerate(zip(*print_of)) if a != b]
-    moved = {print_of[0][i] for i in changed} & {print_of[1][i] for i in changed}
-    if any(moved):  # a bar that changed here stands somewhere else now: they were moved, not corrected
+
+    def alike(i, j):
+        return sum((Counter(print_of[0][i]) & Counter(print_of[1][j])).values())
+
+    # A bar that looks as much like another as like its own was moved, not corrected, or nobody can tell. Better one
+    # refusal too many than a finger on another bar's note.
+    if any(j != i and alike(i, j) >= max(alike(i, i), 1) for i in changed for j in changed):
+        return []
+    if any(alike(j, i) > alike(i, i) for i in changed for j in (i - 1, i + 1) if 0 <= j < len(was)):
         return []
     return [pair for a, b in zip(was, now) for pair in _by_staff(a, b)]
 

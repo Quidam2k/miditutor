@@ -5,6 +5,7 @@
     score_master.py [--db FILE] get PIECE WORK.musicxml       a working copy for one of our tools
     score_master.py [--db FILE] put PIECE WORK.musicxml --by TOOL [--place OLD=NEW ...] [--dry-run]
     score_master.py [--db FILE] build FOLDER           every score, as the list says it should be
+    score_master.py [--db FILE] restored               ALWAYS after a backup of the list was put back
 
 Two things only ever grow: the edits (a finger or tie set or taken away) and the versions of the notes. Nothing
 reads his marks out of a corrected score: they are laid on again from the list. `put` refuses a corrected score
@@ -17,10 +18,12 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import sqlite3
 import sys
 import time
 import uuid
+import xml.etree.ElementTree as ET
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from fractions import Fraction
@@ -30,6 +33,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import localcfg  # noqa: E402
 from score_notes import BASE_TAG, FINGER, TIE, Sheet, match, notes_hash, tagged, untagged, with_marks  # noqa: E402
 
+MOST = 2 ** 62  # what the database can hold, with room to add
 VALUES = {FINGER: {"", "1", "2", "3", "4", "5"}, TIE: {"", "hold"}}
 # Whose word counts: what he set himself, then what was in the file before the list, then what a tool added.
 HIS, BEFORE, TOOL = "his", "before", "tool"
@@ -47,6 +51,7 @@ CREATE TABLE IF NOT EXISTS edits (n INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT U
     numbered_by TEXT NOT NULL, master TEXT NOT NULL, seen INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS edits_of_piece ON edits (piece);
 CREATE TABLE IF NOT EXISTS history (id TEXT PRIMARY KEY, piece TEXT, raw TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS files (piece TEXT, device TEXT, notes TEXT NOT NULL, marks TEXT NOT NULL, PRIMARY KEY (piece, device));
 CREATE TABLE IF NOT EXISTS refused (at INTEGER NOT NULL, id TEXT, raw TEXT NOT NULL, why TEXT NOT NULL);
 """
 
@@ -90,10 +95,20 @@ class Master:
         self.db.execute("BEGIN IMMEDIATE")
         try:
             yield
-        except BaseException:
-            self.db.execute("ROLLBACK")
+            self.db.execute("COMMIT")
+        except BaseException:  # a COMMIT that found the list in use as well: nothing may stay half open
+            if self.db.in_transaction:
+                self.db.execute("ROLLBACK")
             raise
-        self.db.execute("COMMIT")
+
+    @contextmanager
+    def reading(self):
+        """Everything read inside is the list at one moment, whatever else writes to it."""
+        self.db.execute("BEGIN")
+        try:
+            yield
+        finally:
+            self.db.execute("COMMIT")
 
     # --- who we are ---
 
@@ -154,6 +169,7 @@ class Master:
             self.db.execute("INSERT INTO heads VALUES (?, ?)", (piece, notes))
             for (key, kind), value in sheet.marks().items():
                 self._add(piece, BEFORE, kind, value, notes, key)
+            self._saw(piece, "", notes, sheet.marks())
 
     def register(self, piece: str, data: bytes, source: str) -> bool:
         """Another copy of a piece (a tablet's, a waiting repair): never shown, but an edit made on it finds its note."""
@@ -173,7 +189,7 @@ class Master:
         """One tap from a device, as the app wrote it. Says "stored", "known" or "refused"; safe to send again.
 
         `clock_ahead`: how far that device's clock is ahead of ours, in ms."""
-        raw = json.dumps(tap, sort_keys=True, ensure_ascii=False)
+        raw = json.dumps(tap, sort_keys=True)
         try:
             piece, notes = str(tap["piece"]), str(tap["notes"])
             common = dict(device=str(tap["device"]), counter=int(tap["counter"]), made=int(tap["made"]) - clock_ahead,
@@ -182,12 +198,15 @@ class Master:
                           spot=[int(m["measure"]), int(m["staff"]), float(m["onset"]), float(m["midi"])]) for m in tap["marks"]]
             if not marks or not common["device"] or any(m["value"] not in VALUES[m["kind"]] for m in marks):
                 raise ValueError("not a finger or a tie")
+            if not all(abs(common[n]) < MOST for n in ("counter", "made", "seen")) or not all(math.isfinite(x) and abs(x) < MOST for m in marks for x in m["spot"]):
+                raise ValueError("a number out of range")
+            json.dumps(tap, ensure_ascii=False).encode()  # half a character can't be stored
             self.head(piece)
         except (KeyError, TypeError, ValueError, OverflowError) as err:
             with self.writing():
                 known = self.db.execute("SELECT 1 FROM refused WHERE raw = ?", (raw,)).fetchone()
                 if not known:
-                    self.db.execute("INSERT INTO refused VALUES (?, ?, ?, ?)", (now_ms(), str(tap.get("id")) if isinstance(tap, dict) else None, raw, str(err)))
+                    self.db.execute("INSERT INTO refused VALUES (?, ?, ?, ?)", (now_ms(), ascii(tap.get("id")) if isinstance(tap, dict) else None, raw, ascii(err)))
             return "refused"
         stored = False
         with self.writing():
@@ -207,20 +226,42 @@ class Master:
         except ValueError as err:
             return None, str(err)
 
+    def _saw(self, piece: str, device: str, notes: str, marks: dict) -> None:
+        self.db.execute("INSERT OR REPLACE INTO files VALUES (?, ?, ?, ?)", (piece, device, notes, json.dumps([[*at, v] for at, v in marks.items()])))
+
     def observe(self, piece: str, data: bytes, device: str) -> int:
-        """A score file an app wrote whole (the old way): each mark that differs from ours is an edit of his."""
-        notes = notes_hash(data)
-        if notes != self.head(piece):
-            self.put(piece, data, by=device)
-        here, there = self.settle(piece), Sheet(data).marks()
+        """A score file an app wrote whole (the old way). What changed in it since we last looked is his; the rest says
+        nothing: it may just not know of what came in from elsewhere since."""
+        notes, there = notes_hash(data), Sheet(data).marks()
+        last = self.db.execute("SELECT notes, marks FROM files WHERE piece = ? AND device IN (?, '') ORDER BY device DESC", (piece, device)).fetchone()
+        had = {(key, kind): v for key, kind, v in json.loads(last["marks"])}
+        if (last["notes"], had) == (notes, there):
+            return 0
+        if notes != last["notes"]:
+            if last["notes"] == self.head(piece):
+                self.put(piece, data, by=device)
+            elif self.data(piece, notes) is None:
+                raise Refused("its notes were corrected, and so were ours")
+            # Else notes we have: his edits are kept on those, and ours stay as they are.
+            maps, was = self._maps(piece), had
+            had = {(self._carry(piece, last["notes"], key, notes, maps), kind): v for (key, kind), v in was.items()}
+            if len(had) != len(was) or any(key is None for key, _ in had):
+                raise Refused("its notes were corrected, and we can't tell which marks he changed")
+        changed = sorted((at, there.get(at, "")) for at in had.keys() | there.keys() if had.get(at, "") != there.get(at, ""))
         with self.writing():
-            changed = [(at, there.get(at, "")) for at in here.marks.keys() | there.keys() if here.marks.get(at, "") != there.get(at, "")]
-            last = self.db.execute("SELECT coalesce(max(counter), 0) FROM edits WHERE device = ?", (device,)).fetchone()[0]
-            for i, ((key, kind), value) in enumerate(sorted(changed), 1):
-                self._add(piece, HIS, kind, value, notes, key, device=device, counter=last + i, made=now_ms(), seen=here.number)
+            first = self.db.execute("SELECT coalesce(max(counter), 0) + 1 FROM edits WHERE device = ?", (device,)).fetchone()[0]
+            for i, ((key, kind), value) in enumerate(changed):
+                self._add(piece, HIS, kind, value, notes, key, device=device, counter=first + i, made=now_ms())
+            self._saw(piece, device, notes, there)
         return len(changed)
 
     # --- what the list says ---
+
+    def _maps(self, piece: str) -> dict[str, dict]:
+        maps: dict[str, dict] = {}
+        for row in self.db.execute("SELECT old, new, pairs FROM maps WHERE piece = ?", (piece,)):
+            maps.setdefault(row["old"], {})[row["new"]] = json.loads(row["pairs"])
+        return maps
 
     def _carry(self, piece: str, notes: str, key: str, to: str, maps: dict) -> str | None:
         """Where a note of one version is in another, along the corrections made since. None = not known."""
@@ -248,10 +289,11 @@ class Master:
         order = {id: i for i, id in enumerate(self.ids)}
 
         def had_seen(later, earlier) -> bool:
-            if later["device"] == earlier["device"]:
-                return later["counter"] > earlier["counter"]
-            known = later["master"] in order and order[later["master"]] >= order[earlier["numbered_by"]]
-            return known and later["seen"] >= earlier["n"]
+            def on_screen(x, y):  # y was in the score that x was made on
+                return x["master"] in order and order[x["master"]] >= order[y["numbered_by"]] and x["seen"] >= y["n"]
+            if on_screen(later, earlier):
+                return True
+            return later["device"] == earlier["device"] and later["counter"] > earlier["counter"] and not on_screen(earlier, later)
 
         seen = {e["id"] for e in group if any(had_seen(x, e) for x in group if x is not e)}
         left = [e for e in group if e["id"] not in seen] or group
@@ -260,9 +302,7 @@ class Master:
     def settle(self, piece: str) -> Settled:
         head, out = self.head(piece), Settled()
         sheet = self.sheet(piece, head)
-        maps: dict[str, dict] = {}
-        for row in self.db.execute("SELECT old, new, pairs FROM maps WHERE piece = ?", (piece,)):
-            maps.setdefault(row["old"], {})[row["new"]] = json.loads(row["pairs"])
+        maps = self._maps(piece)
         groups: dict[tuple[str, str], list] = {}
         for e in self.db.execute("SELECT * FROM edits WHERE piece = ? ORDER BY n", (piece,)):
             out.number = e["n"]
@@ -290,9 +330,17 @@ class Master:
     def build(self, piece: str) -> bytes:
         return with_marks(self.data(piece, self.head(piece)), self.settle(piece).marks)
 
-    def manifest(self, piece: str, data: bytes) -> dict:
-        """What is in the score just built, for the apps (Manifest in src/shared/scoreEdits.ts)."""
-        s, sheet = self.settle(piece), self.sheet(piece, self.head(piece))
+    def publish(self, piece: str) -> tuple[bytes, dict]:
+        """The score, and what is in it: both from the list at one moment, or an edit that came in between would count
+        as in a score that lacks it."""
+        with self.reading():
+            settled = self.settle(piece)
+            data = with_marks(self.data(piece, self.head(piece)), settled.marks)
+            return data, self._manifest(piece, data, settled)
+
+    def _manifest(self, piece: str, data: bytes, s: Settled) -> dict:
+        """For the apps: Manifest in src/shared/scoreEdits.ts."""
+        sheet = self.sheet(piece, self.head(piece))
         rows = {e["id"]: e for e in self.db.execute("SELECT * FROM edits WHERE piece = ? AND source = ?", (piece, HIS))}
         standing = {e["id"]: key for (key, _kind), e in s.standing.items()}
 
@@ -316,8 +364,12 @@ class Master:
 
     def put(self, piece: str, data: bytes, by: str, place: dict[str, str] | None = None, dry_run: bool = False) -> list[str]:
         """Take a corrected score. Returns what in it was not taken; raises Refused, with the list as it was."""
-        head, new = self.head(piece), Sheet(data)
-        base, clean = new.root.get(BASE_TAG), untagged(data)
+        try:
+            head, new, clean = self.head(piece), Sheet(data), untagged(data)
+            theirs = new.marks()
+        except (ValueError, ET.ParseError) as err:
+            raise Refused(f"this score can't be used: {err}") from err
+        base = new.root.get(BASE_TAG)
         if base is not None and base != head:
             raise Refused("the notes were corrected by someone else since this copy was taken: take a new one")
         notes, old = notes_hash(clean), self.sheet(piece, head)
@@ -339,7 +391,7 @@ class Master:
         spoken_for = {(pairs[key], kind) for key, kind in before.standing}
         same_note = {b: a for a, b in pairs.items()}
         added, not_taken = {}, []
-        for (key, kind), value in new.marks().items():
+        for (key, kind), value in theirs.items():
             if wanted.get((key, kind)) == value:
                 continue
             if (key, kind) not in spoken_for and key in same_note and new.only(key).kept and value in VALUES[kind]:
@@ -355,14 +407,16 @@ class Master:
                     self._link(piece, head, notes, pairs, by)
                     self._link(piece, notes, head, same_note, by)  # an edit still on its way may be made on either
                     self.db.execute("UPDATE heads SET notes = ? WHERE piece = ?", (notes, piece))
+                # The edit behind each mark, not only the marks: a removal shows nothing, so on a wrong note it would go unnoticed.
+                right = {(pairs[key], kind): e["n"] for (key, kind), e in before.standing.items()}
                 for (key, kind), value in added.items():
-                    self._add(piece, TOOL, kind, value, notes, key, device=by)
+                    right[key, kind] = self._add(piece, TOOL, kind, value, notes, key, device=by)
                 after = self.settle(piece)
                 # Only an edit that was waiting for exactly these notes may make a difference.
                 found = before.waiting.keys() - after.waiting.keys()
-                theirs = {at for at, e in after.standing.items() if e["id"] in found}
-                rest = [{at: v for at, v in marks.items() if at not in theirs} for marks in (after.marks, wanted | added)]
-                if rest[0] != rest[1] or after.waiting.keys() - before.waiting.keys():
+                arrived = {at for at, e in after.standing.items() if e["id"] in found}
+                now = {at: e["n"] for at, e in after.standing.items()}
+                if any(now.get(at) != right.get(at) for at in (now.keys() | right.keys()) - arrived) or after.waiting.keys() - before.waiting.keys():
                     raise Refused("his marks came out different: this needs a look")
                 self.build(piece)
                 if dry_run:
@@ -388,6 +442,7 @@ def main(argv=None) -> int:
     sub.add_parser("import").add_argument("folder", type=Path)
     sub.add_parser("status").add_argument("piece", nargs="?")
     sub.add_parser("build").add_argument("folder", type=Path)
+    sub.add_parser("restored")
     for name in ("get", "put"):
         p = sub.add_parser(name)
         p.add_argument("piece")
@@ -407,6 +462,9 @@ def main(argv=None) -> int:
             for piece, path in scores_in(args.folder).items():
                 master.start(piece, path.read_bytes(), str(path))
             print(f"{len(master.pieces())} pieces in the list")
+        elif args.what == "restored":
+            master.renew()
+            print("the list has a new id: numbers given out since that backup no longer count")
         elif args.what == "get":
             args.work.write_bytes(master.get(args.piece))
             print(f"{args.work}: a working copy. Hand it back with: put {args.piece} {args.work} --by TOOL")
