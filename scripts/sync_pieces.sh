@@ -9,17 +9,18 @@
 # folders, partial/ pages and *.pre-annotate.musicxml backups are skipped.
 #
 # Newer wins (#6390): a file is copied only when the destination lacks it or has an
-# OLDER copy, and copies keep the library's time. So a fingering edit he saved on
-# either box (written into that box's folder, #9988) is never overwritten by an older
-# library file. --dry-run lists what would be copied and changes nothing.
-# Newer is not enough on the Mac (#8535): a library file repaired after his edit is newer and
-# lacks it. So a score there is replaced only when it is still a copy this box knows: the one
-# last sent (review/mac-base/, shared with the Review app) or one a repair started from
-# (<piece>.pre-*). Any other is listed and left alone; Review takes his edits in when it opens.
-# The replaced copy is kept in review/score-backups/ on the Mac, dated.
+# OLDER copy, and copies keep the library's time. --dry-run lists what would be copied and
+# changes nothing.
+# Newer is not enough for a score (#8535): a library file repaired after a fingering edit he saved
+# on either box (written into that box's folder, #9988) is newer and lacks it. So a score is
+# replaced only when it is still the copy last put there (review/mac-base/, shared with the Review
+# app and push_repair.py, and review/solace-base/); before there is one, a version a repair started
+# from (<piece>.pre-*) will do. Any other is listed and left alone; Review takes his edits on the
+# Mac in when it opens. The replaced copy is kept, dated: in review/score-backups/ on the Mac, in
+# score-backups/ here (a review folder here would turn this box's app into a Review mirror).
 # SOLACE_PIECES='' skips this box; PINOCCHIO_HOST='' skips the Mac.
 # Never call git/python3/cc on the Mac (no Xcode CLT: they pop an install dialog);
-# only ls, mkdir and BSD stat run there.
+# only ls, cp, mv, rm, mkdir, md5 and BSD stat run there.
 set -euo pipefail
 
 DRY=0
@@ -82,21 +83,81 @@ if [[ -n $PINOCCHIO_HOST ]]; then
   done
 fi
 
+word() { printf "'%s'" "${1//\'/\'\\\'\'}"; }  # one shell word for the Mac
+
+# Each box: run a command in its pieces folder (md5 -q FILE prints a hash), and put a file there.
+# scp speaks SFTP (OpenSSH 9+): the remote path is taken literally, no shell quoting.
+on_mac() { ssh "$PINOCCHIO_HOST" "cd \"\$HOME/$DEST\" && PATH=\"\$PATH:/sbin\" && $1" < /dev/null; }
+to_mac() { scp -p "$1" "${PINOCCHIO_HOST}:$DEST/$2"; }
+on_solace() { (cd "$SOLACE_PIECES" && md5() { md5sum < "$2" | cut -d' ' -f1; } && eval "$1"); }
+to_solace() { cp -p "$1" "$SOLACE_PIECES/$2"; }
+
+# known_copy <base folder> <name> <md5>: is that still the version last put there (or repaired from)?
+known_copy() {
+  local g from=("$1/$2")
+  [[ -f $1/$2 ]] || from=("$LIBRARY/${2%.*}".pre-*)
+  for g in "$LIBRARY/$2" "${from[@]}"; do
+    [[ -f $g && $(md5sum < "$g") == "$3 "* ]] && return 0
+  done
+  return 1
+}
+
+# remember <base folder> <library file>: that is what the box has now. Dated now, not with the
+# library's time: Review counts the edits that came in after it.
+remember() { mkdir -p "$1" && cp "$2" "$1/${2##*/}"; }
+
+stamp=$(date +%Y-%m-%d-%H%M%S)
+
+# copy_to <mac|solace> <what to call it> <hidden name for a file on its way> <backups folder>: copies the files in $list.
+copy_to() {
+  local box=$1 where=$2 next=$3$stamp-$$ backups=$4 base=$LIBRARY/review/$1-base
+  local f i name sum was there kept ready todo scores=() plain=() theirs=() changed=()
+  mapfile -t todo < "$list"
+  for f in "${todo[@]}"; do
+    name=${f##*/}
+    if [[ $name == *.json ]]; then plain+=("$f"); continue; fi
+    there=./$(word "$name")
+    sum=$("on_$box" "if [ -e $there ]; then md5 -q $there; else echo none; fi")
+    if [[ $sum == none ]] || known_copy "$base" "$name" "$sum"; then scores+=("$f"); theirs+=("$sum"); else changed+=("$name"); fi
+  done
+  echo "To $where: $(( ${#scores[@]} + ${#plain[@]} )) to copy"
+  for f in "${scores[@]}" "${plain[@]}"; do echo "  ${f##*/}"; done
+  if (( ${#changed[@]} )); then
+    echo "Not copied, changed on $where since we last sent it: ${#changed[@]}"
+    printf '  %s\n' "${changed[@]}"
+  fi
+  if (( DRY )); then return 0; fi
+  for f in "${plain[@]}"; do "to_$box" "$f" "${f##*/}"; done
+  for i in "${!scores[@]}"; do
+    f=${scores[i]} name=${scores[i]##*/} was=${theirs[i]}
+    there=./$(word "$name") kept=$backups/$(word "${name%.*}.$stamp.${name##*.}")
+    sum=$(md5sum < "$f")
+    # Looked at again right before the swap: he may have tapped a note meanwhile.
+    if [[ $was == none ]]; then ready="[ ! -e $there ]"
+    else ready="mkdir -p $backups && cp -p $there $kept && [ \"\$(md5 -q $there)\" = $was ]"; fi
+    if "to_$box" "$f" "$next" &&
+       "on_$box" "if [ \"\$(md5 -q $next)\" = ${sum%% *} ] && $ready; then mv $next $there; else rm -f $next; exit 45; fi"; then
+      remember "$base" "$f"
+    else
+      echo "Not copied, it changed on $where just now or the copy failed: $name" >&2
+    fi
+  done
+}
+
 if [[ -n $SOLACE_PIECES ]]; then
-  (( DRY )) || mkdir -p "$SOLACE_PIECES"
+  if (( DRY )) && [[ ! -d $SOLACE_PIECES ]]; then SOLACE_PIECES=$work; else mkdir -p "$SOLACE_PIECES"; fi
   : > "$times"
   for g in "$SOLACE_PIECES"/*; do
     [[ -f $g ]] || continue
     t=$(stat -c %Y "$g")
     echo "$t ${g##*/}" >> "$times"
   done
-  stale "$times" > "$list"
-  mapfile -t todo < "$list"
-  echo "Solace ($SOLACE_PIECES): ${#todo[@]} to copy"
-  for f in "${todo[@]}"; do
-    echo "  ${f##*/}"
-    if (( ! DRY )); then cp -p "$f" "$SOLACE_PIECES/"; fi
+  # A copy that is the library's now is one we put there: from here on, a difference is a change made there.
+  for f in "${files[@]}"; do
+    if (( ! DRY )) && [[ $f != *.json ]] && cmp -s "$f" "$SOLACE_PIECES/${f##*/}"; then remember "$LIBRARY/review/solace-base" "$f"; fi
   done
+  stale "$times" > "$list"
+  copy_to solace Solace .incoming- score-backups
 fi
 
 if [[ -n $PINOCCHIO_HOST ]]; then
@@ -105,48 +166,7 @@ if [[ -n $PINOCCHIO_HOST ]]; then
   ssh "$PINOCCHIO_HOST" "set -e; mkdir -p \"\$HOME/$DEST/review\"; cd \"\$HOME/$DEST\"; for g in *; do if [ -f \"\$g\" ]; then /usr/bin/stat -f '%m %N' \"./\$g\"; fi; done" > "$list"
   sed 's|^\([0-9]*\) \./|\1 |' "$list" > "$times"
   stale "$times" > "$list"
-  mapfile -t todo < "$list"
-  # known_copy <name> <md5>: is that a version of the score this box sent or repaired from?
-  known_copy() {
-    local g
-    for g in "$LIBRARY/$1" "$LIBRARY/review/mac-base/$1" "$LIBRARY/${1%.*}".pre-*; do
-      [[ -f $g && $(md5sum < "$g") == "$2 "* ]] && return 0
-    done
-    return 1
-  }
-  word() { printf "'%s'" "${1//\'/\'\\\'\'}"; }  # one shell word for the Mac
-  scores=() plain=() theirs=() changed=()
-  for f in "${todo[@]}"; do
-    name=${f##*/}
-    if [[ $name == *.json ]]; then plain+=("$f"); continue; fi
-    sum=$(ssh "$PINOCCHIO_HOST" "cd \"\$HOME/$DEST\" && PATH=\"\$PATH:/sbin\" && if [ -e ./$(word "$name") ]; then md5 -q ./$(word "$name"); else echo none; fi" < /dev/null)
-    if [[ $sum == none ]] || known_copy "$name" "$sum"; then scores+=("$f"); theirs+=("$sum"); else changed+=("$name"); fi
-  done
-  echo "Pinocchio ($PINOCCHIO_HOST): $(( ${#scores[@]} + ${#plain[@]} )) to copy"
-  for f in "${scores[@]}" "${plain[@]}"; do echo "  ${f##*/}"; done
-  if (( ${#changed[@]} )); then
-    echo "Not copied, changed on the Mac since we last sent it: ${#changed[@]}"
-    printf '  %s\n' "${changed[@]}"
-  fi
-  # scp speaks SFTP (OpenSSH 9+): the remote path is taken literally, no shell quoting.
-  if (( ! DRY && ${#plain[@]} )); then scp -p "${plain[@]}" "${PINOCCHIO_HOST}:$DEST/"; fi
-  if (( ! DRY )); then
-    stamp=$(date +%Y-%m-%d-%H%M%S)
-    for i in "${!scores[@]}"; do
-      f=${scores[i]} name=${scores[i]##*/} was=${theirs[i]}
-      scp -p "$f" "${PINOCCHIO_HOST}:$DEST/review/.incoming-sync"
-      there=./$(word "$name") kept=review/score-backups/$(word "${name%.*}.$stamp.${name##*.}")
-      # Looked at again right before the swap: he may have tapped a note meanwhile.
-      if [[ $was == none ]]; then ready="[ ! -e $there ]"
-      else ready="mkdir -p review/score-backups && cp -p $there $kept && [ \"\$(md5 -q $there)\" = $was ]"; fi
-      if ssh "$PINOCCHIO_HOST" "cd \"\$HOME/$DEST\" && PATH=\"\$PATH:/sbin\" && if $ready; then mv review/.incoming-sync $there; else rm -f review/.incoming-sync; exit 45; fi" < /dev/null; then
-        mkdir -p "$LIBRARY/review/mac-base"
-        cp -p "$f" "$LIBRARY/review/mac-base/$name"
-      else
-        echo "Not copied, it changed on the Mac just now or the copy failed: $name" >&2
-      fi
-    done
-  fi
+  copy_to mac "the Mac" review/.incoming- review/score-backups
   # Scan review (#9666): layouts, event logs, proposals and the system crops, so his
   # Review tab works on Pinocchio. Its review/outbox.jsonl is never overwritten
   # (the desk app pulls it); the desk's own pushes keep this current after that.

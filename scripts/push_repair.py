@@ -33,8 +33,9 @@ def md5(path: Path) -> str | None:
 
 
 class Folder:
-    def __init__(self, folder: Path):
+    def __init__(self, folder: Path, base: str | None = None):
         self.folder = folder
+        self.base = base
 
     def md5(self, name: str) -> str | None:
         return md5(self.folder / name)
@@ -48,6 +49,8 @@ class Folder:
 
 class Mac:
     """The piano Mac over ssh."""
+
+    base = "mac-base"
 
     def __init__(self, host: str):
         self.host = host
@@ -90,6 +93,14 @@ def plan(library: Path, tag: str, box, undo: bool = False) -> list[tuple[str, st
     return out
 
 
+def remember(library: Path, box, source: Path, name: str) -> None:
+    """What the box has now (#8535): Review and sync_pieces.sh take any other copy there for his own changes."""
+    if box.base:
+        base = library / "review" / box.base
+        base.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, base / name)
+
+
 def push(library: Path, tag: str, box, undo: bool = False) -> int:
     skipped = 0
     for name, what in plan(library, tag, box, undo):
@@ -101,6 +112,7 @@ def push(library: Path, tag: str, box, undo: bool = False) -> int:
             box.put(source, name)
             if box.md5(name) != md5(source):
                 raise SystemExit(f"{name}: the copy that landed does not match; {backup} on that box has the old one")
+            remember(library, box, source, name)
             layout = f"review/{name.replace('.musicxml', '.layout.json')}"
             kept = f"{layout}.pre-{tag}"
             if undo and box.md5(kept):
@@ -129,7 +141,7 @@ def main(argv=None) -> int:
         folder = Path.home() / REMOTE_DIR if args.to == "solace" else Path(args.to)
         if not folder.is_dir():
             ap.error(f"no such folder: {folder}")
-        box = Folder(folder)
+        box = Folder(folder, "solace-base" if args.to == "solace" else None)
     if args.go or args.undo:
         return push(library, args.tag, box, args.undo)
     rows = plan(library, args.tag, box)

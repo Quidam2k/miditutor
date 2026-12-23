@@ -69,3 +69,14 @@ def test_undo_puts_back_the_old_score_but_not_over_new_fingering(boxes):
     (box / "same.musicxml").write_bytes(b"new same + his fingering")
     run(boxes, "--undo")
     assert (box / "same.musicxml").read_bytes() == b"new same + his fingering"
+
+
+def test_what_was_put_there_is_remembered_for_review_and_sync(boxes):
+    library, folder = boxes
+    box = push_repair.Folder(folder, "mac-base")
+    push_repair.push(library, "8380", box)
+    base = library / "review/mac-base/same.musicxml"
+    assert base.read_bytes() == b"new same"
+    assert not (library / "review/mac-base/fingered.musicxml").exists()
+    push_repair.push(library, "8380", box, undo=True)
+    assert base.read_bytes() == b"old same"
