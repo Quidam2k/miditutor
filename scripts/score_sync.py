@@ -1,6 +1,7 @@
 """#8543: carries his edits to the list on Solace, and the scores built from it to each computer. No window.
 
     score_sync.py run                  every 5 seconds, until stopped (one at a time)
+                                       and saves the list to its copy (score_list_backup) after changes, checked nightly
     score_sync.py once                 one round, then what was done
     score_sync.py take-over BOX [--anyway PIECE ...]
                                        put our scores in place of files there that we never built, each kept first.
@@ -44,6 +45,8 @@ ROUND_S = 5
 CONTACT_S = 60
 PLAYING_S = 60  # a note this recently, on any computer: he is at the piano
 FAILED_ROUNDS = 5  # a score that couldn't be replaced this often in a row is worth a line; once is only a clash
+BACKUP_S = 600  # between two goes at the backup, and longer than either takes
+CHECK_HOUR = 4  # the first round after this reads the copy back
 MANIFEST = re.compile(r"master/.+\.[0-9a-f]{16}\.json")
 API = "http://127.0.0.1:47800/state"
 
@@ -674,6 +677,81 @@ def only_one(path: Path):
     return handle
 
 
+def log(line: str) -> None:
+    """Its log may be on a full disk: no reason to stop bringing his marks over."""
+    try:
+        print(line, flush=True)
+    except OSError:
+        pass
+
+
+class Backup:
+    """The copy of the list on the other disk: saved after changes, read back once a night, both by score_backup.py in a
+    process of its own. The rounds never wait for it."""
+
+    def __init__(self, master: Master, db: Path, dest: str | None, say=print):
+        self.master, self.say = master, say
+        self.command = lambda what: [sys.executable, str(Path(__file__).with_name("score_backup.py")), "--db", str(db), what, str(dest)]
+        self.saved = self.was = self.checked = self.thread = None  # saved, was: the list then, as `state`; checked: the day
+        self.what, self.answer, self.tried = "", "", 0.0
+        self.wrong: dict[str, str] = {}
+        self.dest = dest
+        if not dest:
+            self.tell("save", "this list is copied nowhere: score_list_backup belongs in scripts/local_config.json, for the score_master there")
+
+    def tell(self, what: str, line: str) -> None:
+        if line and self.wrong.get(what) != line:
+            self.say(f"{datetime.now():%Y-%m-%d %H:%M:%S} backup: {line}")
+        self.wrong[what] = line
+
+    def stuck(self) -> list[str]:
+        return [f"backup: {line}" for line in self.wrong.values() if line]
+
+    def state(self) -> tuple[int, int]:
+        """Another one after every change to the list, ours or another program's."""
+        return self.master.db.total_changes, self.master.db.execute("PRAGMA data_version").fetchone()[0]
+
+    def look(self) -> None:
+        """Once a round: what came of the last one, and whether the next is due."""
+        if not self.dest:
+            return
+        now, today = time.time(), datetime.now()
+        if self.thread and self.thread.is_alive():
+            if now - self.tried > BACKUP_S:
+                self.tell(self.what, f"{self.what} is still not done after {BACKUP_S // 60} minutes")
+            return
+        try:
+            state = self.state()
+        except sqlite3.Error:  # the round has said so
+            return
+        if self.thread:
+            self.thread = None
+            if self.what == "save" or state == self.was:  # a check says nothing about what came in meanwhile
+                self.tell(self.what, self.answer and f"{self.what} failed: {self.answer}")
+                if not self.answer and self.what == "save":
+                    self.saved = self.was
+                elif not self.answer:
+                    self.checked = today.date()
+        if now - self.tried < BACKUP_S:
+            return
+        if state != self.saved:
+            self.start("save", state)
+        elif self.checked != today.date() and today.hour >= CHECK_HOUR:
+            self.start("check", state)
+
+    def start(self, what: str, state: tuple[int, int]) -> None:
+        self.what, self.was, self.tried = what, state, time.time()
+        self.thread = threading.Thread(target=self.work, args=(self.command(what),), daemon=True)
+        self.thread.start()
+
+    def work(self, command: list[str]) -> None:
+        try:
+            r = subprocess.run(command, capture_output=True, text=True, errors="replace", creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            self.answer = "" if r.returncode == 0 else (r.stdout + r.stderr).strip()[-300:] or f"exit code {r.returncode}"
+        except OSError as err:
+            self.answer = str(err)
+
+
 def write_beat(path: Path, beat: dict) -> None:
     """What a watcher outside this process looks at: always a whole one. Never a reason to stop: a stale one says it all."""
     tmp = path.with_name(f"{path.name}.tmp")
@@ -682,7 +760,7 @@ def write_beat(path: Path, beat: dict) -> None:
             f.write(json.dumps(beat))
         os.replace(tmp, path)
     except OSError as err:
-        print(f"{datetime.now():%Y-%m-%d %H:%M:%S} the heartbeat can't be written: {err}", flush=True)
+        log(f"{datetime.now():%Y-%m-%d %H:%M:%S} the heartbeat can't be written: {err}")
         try:
             tmp.unlink(missing_ok=True)
         except OSError:
@@ -718,18 +796,26 @@ def main(argv=None) -> int:
     boxes = [mac(host), Folder("pc", Path.home() / "MidiTutor Pieces", token=token), Folder("library", Path(library), read_only=True)]
     if tablet := localcfg.get("tablet_box", "MIDITUTOR_TABLET_BOX"):
         boxes.append(Tablet("tablet", Path(tablet)))
-    sync = Sync(master, boxes, lambda line: print(line, flush=True))
+    sync = Sync(master, boxes, log)
     if args.what == "take-over":
         if args.box not in (b.name for b in boxes):
             ap.error("no tablet_box in scripts/local_config.json")
         sync.take_over(args.box, tuple(args.anyway))
         return 0
+    backup = None
+    if args.what == "run":  # only the real list goes to its copy, never one given with --db to try something
+        real = localcfg.get("score_master", "MIDITUTOR_SCORE_MASTER")
+        ours = real and Path(real).resolve() == db.resolve()
+        backup = Backup(master, db.resolve(), localcfg.get("score_list_backup", "MIDITUTOR_SCORE_LIST_BACKUP") if ours else None, log)
     started, reached_at = time.time(), {}  # `started`: a box not reached yet is only news some time after it
     while True:
         began = time.time()
         reached = sync.round()
         reached_at |= {name: began for name, ok in reached.items() if ok}
-        write_beat(db.with_suffix(".beat.json"), {"started": started, "at": time.time(), "reached": reached_at, "stuck": sync.stuck(), "waiting": sync.waiting()})
+        if backup:
+            backup.look()
+        stuck = sync.stuck() + (backup.stuck() if backup else [])
+        write_beat(db.with_suffix(".beat.json"), {"started": started, "at": time.time(), "reached": reached_at, "stuck": stuck, "waiting": sync.waiting()})
         if args.what == "once":
             return 0 if all(reached.values()) else 1
         time.sleep(max(0.5, ROUND_S - (time.time() - began)))
