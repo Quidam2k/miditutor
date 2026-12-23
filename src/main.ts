@@ -265,7 +265,7 @@ const listPieces = () => listPiecesIn(piecesDir(), (ev) => tutorApi?.onEvent(ev)
 
 // #8543: a new score or manifest lands by rename, which changes the folder's own time. The window looks when he pauses.
 const watchScores = () => {
-  let last: number | null = null;
+  let last: string | null = null;
   let adopted = false;
   const look = async () => {
     if (!scoreEdits.on()) return;
@@ -274,7 +274,8 @@ const watchScores = () => {
       await scoreEdits.adopt(unsaved(), await unsaved().stems());
       await scoreEdits.purge();
     }
-    const at = (await fs.stat(path.join(piecesDir(), 'master'))).mtimeMs;
+    // Both folders: the score lands a moment after its manifest, and a look in between must not be the last one.
+    const at = (await Promise.all([path.join(piecesDir(), 'master'), piecesDir()].map((d) => fs.stat(d)))).map((s) => s.mtimeMs).join();
     if (last !== null && at !== last) mainWindow?.webContents.send('tutor:command', { type: 'pieces-changed' });
     last = at;
   };
