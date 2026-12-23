@@ -22,10 +22,12 @@ def b(tmp_path, monkeypatch):
     a_repo(tmp_path / "repo")
     master = opened(tmp_path / "list.db")
     master.start("p", PLAIN, "mac")
-    backup = Backup(master, tmp_path / "list.db", str(tmp_path / "repo" / "list"), lambda line: None)
+    backup = Backup(tmp_path / "list.db", str(tmp_path / "repo" / "list"), lambda line: None)
+    backup.master = master
     yield backup
     if backup.thread:
         backup.thread.join()
+    backup.eye.close()
     master.db.close()
 
 
@@ -75,6 +77,21 @@ def test_rounds_in_which_nothing_happens_are_no_change(b, tmp_path):
     assert b.state() == state
 
 
+@pytest.mark.parametrize("file, bad", [("incoming/p.1.musicxml", PLAIN.replace(b"</score-partwise>", b"<part id='P2'/></score-partwise>")),
+                                       ("new.musicxml", score("A4q1 | A4h"))])
+def test_a_bad_file_that_comes_back_every_round_does_not_put_off_the_check(b, tmp_path, monkeypatch, file, bad):
+    (tmp_path / "pc" / "incoming").mkdir(parents=True)
+    (tmp_path / "pc" / file).write_bytes(bad)
+    sync = Sync(b.master, [Folder("pc", tmp_path / "pc")], lambda line: None)
+    sync.round()
+    sync.round()
+    assert turn(b) == "save"
+    monkeypatch.setattr(score_sync, "CHECK_HOUR", 0)
+    sync.round()
+    assert any("can't be" in line for line in sync.stuck()), sync.stuck()
+    assert turn(b) == "check" and b.good.keys() == {"save", "check"}
+
+
 def test_once_a_night_the_copy_on_the_other_disk_is_read_back(b, tmp_path, monkeypatch):
     turn(b)
     monkeypatch.setattr(score_sync, "CHECK_HOUR", 0)
@@ -83,7 +100,7 @@ def test_once_a_night_the_copy_on_the_other_disk_is_read_back(b, tmp_path, monke
     (tmp_path / "gone").rename(tmp_path / "repo.far")
     assert turn(b) == "check" and b.stuck() == []
     assert turn(b) == ""  # until tomorrow
-    b.checked = None
+    b.good["check"] -= 24 * 3600
     assert turn(b) == "check"
 
 
@@ -104,7 +121,7 @@ def test_a_change_during_the_check_is_no_fault_of_the_copy(b, tmp_path, monkeypa
     b.answer = "q: not in the copy"
     b.master.start("q", PLAIN, "mac")
     b.look()
-    assert b.stuck() == [] and b.checked is None
+    assert b.stuck() == [] and "check" not in b.good
     assert [turn(b), turn(b)] == ["save", "check"]
 
 
@@ -140,7 +157,9 @@ def test_run_copies_the_real_list_and_no_other(b, tmp_path, monkeypatch, dest, r
         monkeypatch.setenv(name, value)
     with pytest.raises(KeyboardInterrupt):
         score_sync.main(["--db", str(tmp_path / "list.db"), "run"])
-    stuck = json.loads((tmp_path / "list.beat.json").read_text())["stuck"]
+    beat = json.loads((tmp_path / "list.beat.json").read_text())
+    stuck = beat["stuck"]
+    assert beat["backup"] == {}  # nothing went well yet
     assert started == ([str(tmp_path / dest)] if copied else [])
     assert copied == (not any("copied nowhere" in line for line in stuck))
 

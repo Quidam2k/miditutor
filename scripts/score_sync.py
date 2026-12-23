@@ -695,13 +695,14 @@ class Backup:
     """The copy of the list on the other disk: saved after changes, read back once a night, both by score_backup.py in a
     process of its own. The rounds never wait for it."""
 
-    def __init__(self, master: Master, db: Path, dest: str | None, say=print):
-        self.master, self.say = master, say
+    def __init__(self, db: Path, dest: str | None, say=print):
+        self.dest, self.say = dest, say
+        self.eye = sqlite3.connect(db)  # its own, or changes that were taken back would count too
         self.command = lambda what: [sys.executable, str(Path(__file__).with_name("score_backup.py")), "--db", str(db), what, str(dest)]
-        self.saved = self.was = self.checked = self.thread = None  # saved, was: the list then, as `state`; checked: the day
+        self.saved = self.was = self.thread = None  # saved, was: the list then, as `state`
+        self.good: dict[str, float] = {}  # when each last went well, for the heartbeat
         self.what, self.answer, self.tried = "", "", 0.0
         self.wrong: dict[str, str] = {}
-        self.dest = dest
         if not dest:
             self.tell("save", "this list is copied nowhere: score_list_backup belongs in scripts/local_config.json, for the score_master there")
 
@@ -713,9 +714,9 @@ class Backup:
     def stuck(self) -> list[str]:
         return [f"backup: {line}" for line in self.wrong.values() if line]
 
-    def state(self) -> tuple[int, int]:
+    def state(self) -> int:
         """Another one after every change to the list, ours or another program's."""
-        return self.master.db.total_changes, self.master.db.execute("PRAGMA data_version").fetchone()[0]
+        return self.eye.execute("PRAGMA data_version").fetchone()[0]
 
     def look(self) -> None:
         """Once a round: what came of the last one, and whether the next is due."""
@@ -734,18 +735,17 @@ class Backup:
             self.thread = None
             if self.what == "save" or state == self.was:  # a check says nothing about what came in meanwhile
                 self.tell(self.what, self.answer and f"{self.what} failed: {self.answer}")
-                if not self.answer and self.what == "save":
-                    self.saved = self.was
-                elif not self.answer:
-                    self.checked = today.date()
+                if not self.answer:
+                    self.good[self.what] = now
+                    self.saved = self.was  # after a check too: nothing changed since that save
         if now - self.tried < BACKUP_S:
             return
         if state != self.saved:
             self.start("save", state)
-        elif self.checked != today.date() and today.hour >= CHECK_HOUR:
+        elif datetime.fromtimestamp(self.good.get("check", 0)).date() != today.date() and today.hour >= CHECK_HOUR:
             self.start("check", state)
 
-    def start(self, what: str, state: tuple[int, int]) -> None:
+    def start(self, what: str, state: int) -> None:
         self.what, self.was, self.tried = what, state, time.time()
         self.thread = threading.Thread(target=self.work, args=(self.command(what),), daemon=True)
         self.thread.start()
@@ -812,7 +812,7 @@ def main(argv=None) -> int:
     if args.what == "run":  # only the real list goes to its copy, never one given with --db to try something
         real = localcfg.get("score_master", "MIDITUTOR_SCORE_MASTER")
         ours = real and Path(real).resolve() == db.resolve()
-        backup = Backup(master, db.resolve(), localcfg.get("score_list_backup", "MIDITUTOR_SCORE_LIST_BACKUP") if ours else None, log)
+        backup = Backup(db.resolve(), localcfg.get("score_list_backup", "MIDITUTOR_SCORE_LIST_BACKUP") if ours else None, log)
     started, reached_at = time.time(), {}  # `started`: a box not reached yet is only news some time after it
     while True:
         began = time.time()
@@ -821,7 +821,8 @@ def main(argv=None) -> int:
         if backup:
             backup.look()
         stuck = sync.stuck() + (backup.stuck() if backup else [])
-        write_beat(db.with_suffix(".beat.json"), {"started": started, "at": time.time(), "reached": reached_at, "stuck": stuck, "waiting": sync.waiting()})
+        write_beat(db.with_suffix(".beat.json"), {"started": started, "at": time.time(), "reached": reached_at, "stuck": stuck, "waiting": sync.waiting(),
+                                                  "backup": backup.good if backup else {}})
         if args.what == "once":
             return 0 if all(reached.values()) else 1
         time.sleep(max(0.5, ROUND_S - (time.time() - began)))
