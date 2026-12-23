@@ -62,9 +62,9 @@ function placeOf(step: ScoreStep): { pulse: number; at: number } | null {
   const bar = step.bar;
   if (!bar || !(/\/4$/.test(bar.sig) || bar.sig === '2/2')) return null;
   let origin = bar.start;
-  if (bar.len < bar.beats - EPS) {
-    // The opening pickup counts back from its end, as the click does (lapClicks). A short bar further on may be
-    // the end of a phrase or a pickup: counted from the wrong side, long and short would change places.
+  if (bar.len < bar.beats - EPS && Math.abs(bar.len - Math.round(bar.len)) > EPS) {
+    // A short bar with half a beat in it. The opening pickup counts back from its end, as the click does (lapClicks).
+    // Further on it may be the end of a phrase or a pickup: counted from the wrong side, long and short would change places.
     if (bar.start > EPS) return null;
     origin = bar.len - Math.ceil(bar.len - EPS);
   }
@@ -76,13 +76,18 @@ function placeOf(step: ScoreStep): { pulse: number; at: number } | null {
 /** One beat: the steps on it and on its off-beat eighth. plain = no other division (16ths and written triplets stay as written). */
 interface Beat { on?: number; off?: number; plain: boolean }
 
-/** The beats by their start (in thousandths), in order. */
+/** A repeat plays the same beats again: each time through has its own. */
+const PASS = 1e9;
+
+/** The beats by their start (in thousandths), in the order they are played. */
 function beatsOf(steps: readonly ScoreStep[]): Map<number, Beat> {
   const beats = new Map<number, Beat>();
+  let pass = 0;
   steps.forEach((step, i) => {
+    if (i > 0 && step.beat < steps[i - 1].beat) pass++;
     const p = placeOf(step);
     if (!p) return;
-    const key = Math.round(p.pulse * 1000);
+    const key = pass * PASS + Math.round(p.pulse * 1000);
     const b = beats.get(key) ?? { plain: true };
     if (p.at < EPS) b.on = i;
     else if (Math.abs(p.at - 0.5) < EPS) b.off = i;

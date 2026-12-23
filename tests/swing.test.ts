@@ -82,6 +82,21 @@ describe('swingSteps', () => {
     expect(swung.filter((s) => s.measure === 3 || s.measure === 4)).toEqual(split.filter((s) => s.measure === 3 || s.measure === 4));
     expect(evenBars(split, measureSwing(split, play(split, 0.5)), 2 / 3, null)).toMatchObject({ firstBar: 5, lastBar: 6 });
   });
+  it('a short last bar of whole beats swings like the others', () => {
+    const steps = score([[0], EIGHTHS, [0, 0.5, 1, 1.5, 2]], '4/4', 1);
+    const last = steps.map((s) => (s.measure === 3 ? { ...s, bar: { ...s.bar!, len: 3 } } : s));
+    expect(at(last).slice(-5)).toEqual([5, 5.67, 6, 6.67, 7]);
+  });
+  it('a repeat swings, and is measured, each time through', () => {
+    const one = score([EIGHTHS, EIGHTHS, [0]]);
+    const twice = [...one.slice(0, 16), ...one]; // bars 1-2, back to bar 1
+    const swung = swingSteps(twice, 2 / 3);
+    expect(swung.slice(0, 16)).toEqual(swung.slice(16, 32));
+    expect(swung.filter((s) => s.swungBy)).toHaveLength(16);
+    const run = newSwingRun();
+    twice.forEach((s, i) => swingNote(run, i, (s.beat + (i >= 16 ? 8 : 0)) * 500, true));
+    expect(measureSwing(twice, run)).toHaveLength(7 + 8); // the beat into the repeat has no next beat to time
+  });
   it('a pickup counts back from its end', () => {
     expect(at(score([[0], [0, 0.5]], '4/4', 0.5))).toEqual([0.17, 0.5, 1.17]);
     expect(at(score([[0, 0.5, 1], [0]], '4/4', 1.5))).toEqual([0.17, 0.5, 1.17, 1.5]);
