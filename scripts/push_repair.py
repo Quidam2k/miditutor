@@ -97,8 +97,11 @@ def remember(library: Path, box, source: Path, name: str) -> None:
     """What the box has now (#8535): Review and sync_pieces.sh take any other copy there for his own changes."""
     if box.base:
         base = library / "review" / box.base
-        base.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(source, base / name)
+        (base / "sent").mkdir(parents=True, exist_ok=True)
+        had = base / name
+        if had.is_file() and md5(had) != md5(source):  # the Mac app can still have that one open: kept, with its time
+            had.replace(base / "sent" / f"{had.stem}.{md5(had)[:8]}{had.suffix}")
+        shutil.copyfile(source, had)
 
 
 def push(library: Path, tag: str, box, undo: bool = False) -> int:

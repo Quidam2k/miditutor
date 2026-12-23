@@ -345,6 +345,11 @@ export function nextSamePitch(xml: string, target: FingerTarget, impl?: XmlImpl)
   }
 }
 
+/** Is there a note at `target`? */
+export function hasNote(xml: string, target: FingerTarget, impl?: XmlImpl): boolean {
+  return editAt(xml, target, () => undefined, impl).ok;
+}
+
 /** Where each fingered or tied note sits, and its marks (#8535). */
 export type NoteMarks = Map<string, { at: FingerTarget; finger: string; tie: string }>;
 

@@ -279,6 +279,33 @@ describe.runIf(existsSync(PYTHON))('a score on the Mac is never replaced while i
       expect(await desk.notSent()).toEqual([]);
     });
 
+    // The Mac's first tap says the same as the newest edit, made here before Review had read either tap.
+    it.each([
+      ['a tie', ['hold', 'unhold', 'hold'], score(), /other-play/],
+      ['a finger', ['3', '2', '3'], score({ a4: finger('2') }), /fingering>3</],
+    ])('%s set and changed on the Mac, then set here: the newest edit stands', async (_what, [first, second, here], mac, newest) => {
+      const waiting = (id: string, digit: string, ago: number) =>
+        rawOutbox(`${JSON.stringify({ id, slug: 'tiny', origin: 'pinocchio', ts: Date.now() - ago, kind: 'fingering', ...a4, digit })}\n`);
+      await waiting('one', first, 21 * 60_000);
+      await waiting('two', second, 20 * 60_000);
+      await writeFile(macScore(), mac);
+      await desk.append('tiny', { kind: 'fingering', ...a4, digit: here });
+      await desk.pull();
+      await desk.pushDirty();
+      expect(await read(libScore())).toMatch(newest);
+      expect(await read(macScore())).toMatch(newest);
+      expect(await desk.notSent()).toEqual([]);
+    });
+
+    it('the same within a minute: held, and he is asked', async () => {
+      await macTap('3', -60_000, 'one');
+      await macTap('2', -40_000, 'two');
+      await desk.append('tiny', { kind: 'fingering', ...a4, digit: '3' });
+      await openAndExpectUntouched();
+      expect(await read(libScore())).toMatch(/fingering>3</);
+      expect(await why()).toMatch(/3 here, 2 on the Mac.*once more/);
+    });
+
     it('a Mac clock set back between two taps does not swap them', async () => {
       await macTap('2', 0, 'first');
       await macTap('3', -600_000, 'second');
@@ -303,6 +330,83 @@ describe.runIf(existsSync(PYTHON))('a score on the Mac is never replaced while i
     await desk.pushDirty();
     expect(await read(libScore())).toContain('other-play');
     expect(await desk.notSent()).toEqual([]);
+  });
+
+  describe('our own copy loses what he set, or changes under him', () => {
+    const mine = finger('4') + HOLD;
+    beforeEach(async () => {
+      await tapOnMac(score({ a4: finger('4') }), { digit: '4' });
+      await tapOnMac(score({ a4: mine }), { digit: 'hold' });
+      await desk.pull();
+      await desk.pushDirty();
+    });
+
+    it('a library score put back from an older copy does not take his marks off the Mac', async () => {
+      await writeFile(libScore(), score());
+      desk = openReview();
+      await openAndExpectUntouched();
+      expect(await why()).toMatch(/finger 4 on the A4 in bar 2, a tie on the A4 in bar 2.*once more on the Mac/);
+      // As the banner says: set again on the Mac, they are in both.
+      await tapOnMac(score({ a4: mine }), { digit: '4' });
+      await tapOnMac(score({ a4: mine }), { digit: 'hold' });
+      await desk.pull();
+      await desk.pushDirty();
+      expect(await read(libScore())).toMatch(/fingering>4<.*other-play/s);
+      expect(await desk.notSent()).toEqual([]);
+    });
+
+    it('nor put back a tie he took off', async () => {
+      await tapOnMac(score({ a4: finger('4') }), { digit: 'unhold' });
+      await desk.pull();
+      await desk.pushDirty();
+      await writeFile(libScore(), score({ a4: mine }));
+      desk = openReview();
+      await openAndExpectUntouched();
+      expect(await why()).toMatch(/a removed tie on the A4 in bar 2/);
+    });
+
+    it('a note corrected here, his marks still on it, goes through', async () => {
+      const fixed = score({ a4: mine }).replace('<step>A</step>', '<step>B</step>');
+      await writeFile(libScore(), fixed);
+      desk = openReview();
+      await desk.pull();
+      await desk.pushDirty();
+      expect(await read(macScore())).toBe(fixed);
+      expect(await desk.notSent()).toEqual([]);
+    });
+
+    const correct = async (g: string) => {
+      await writeFile(libScore(), (await read(libScore())).replace(/<step>[GFD]<\/step>/, `<step>${g}</step>`));
+      desk = openReview();
+      await desk.pull();
+      await desk.pushDirty();
+      expect(await read(macScore())).toContain(`<step>${g}</step>`);
+    };
+
+    it('the Mac app, open since before two corrections, saves the old notes with a new tap: both are kept', async () => {
+      await correct('F');
+      await correct('D');
+      await tapOnMac(score({ a4: mine, e4: finger('1') }), { digit: '1', measure: 1, midi: 64 });
+      await desk.pull();
+      await desk.pushDirty();
+      expect(await desk.notSent()).toEqual([]);
+      expect(await read(macScore())).toMatch(/fingering>1<.*<step>D<.*fingering>4<.*other-play/s);
+      expect(await read(macScore())).toBe(await read(libScore()));
+    });
+
+    it('but not when it has a change no message told us about', async () => {
+      await correct('F');
+      await tapOnMac(score({ a4: finger('4'), e4: finger('1') }), { digit: '1', measure: 1, midi: 64 });
+      await openAndExpectUntouched();
+      expect(await why()).toMatch(/a removed tie on the A4 in bar 2/);
+    });
+
+    it('notes from nowhere: the banner says it is ours to sort out', async () => {
+      await writeFile(macScore(), score({ a4: mine, g: 'C' }));
+      desk = openReview();
+      await openAndExpectUntouched();
+      expect(await why()).toMatch(/notes.*needs us/);
+    });
   });
 
   it('a log whose score is gone does not stop the other pieces', async () => {
@@ -491,6 +595,19 @@ chmod +x '${posix(bin)}/ssh' '${posix(bin)}/scp'`]);
     await utimes(file(), old, old);
     sync();
     expect(await read(file())).toBe(score({ g: 'D' }));
+  });
+
+  it('sync_pieces.sh leaves a score he has fingered to Review, which knows what he set', async () => {
+    const mine = score({ a4: HOLD });
+    await writeFile(file(), mine);
+    await mkdir(path.join(lib, 'review/mac-base'), { recursive: true });
+    await writeFile(path.join(lib, 'review/mac-base/tiny.musicxml'), mine); // sent by Review, then an older copy put back here
+    await writeFile(path.join(lib, 'review/tiny.events.jsonl'),
+      `${JSON.stringify({ id: 'tie', origin: 'pinocchio', ts: 5, kind: 'fingering', ...a4, digit: 'hold' })}\n`);
+    const old = new Date(Date.now() - 3600_000);
+    await utimes(file(), old, old);
+    expect(sync()).toMatch(/Review sends.*tiny\.musicxml/is);
+    expect(await read(file())).toBe(mine);
   });
 
   it('sync_pieces.sh does not replace a Mac score with a copy that arrived broken', async () => {

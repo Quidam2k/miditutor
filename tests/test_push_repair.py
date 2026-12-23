@@ -80,3 +80,4 @@ def test_what_was_put_there_is_remembered_for_review_and_sync(boxes):
     assert not (library / "review/mac-base/fingered.musicxml").exists()
     push_repair.push(library, "8380", box, undo=True)
     assert base.read_bytes() == b"old same"
+    assert [p.read_bytes() for p in (base.parent / "sent").iterdir()] == [b"new same"]

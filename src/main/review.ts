@@ -19,7 +19,7 @@ import { Layout, MarkCheck, MarkState, Proposal, ReviewEvent, ReviewState, foldR
 import { isNoteMark } from '../shared/fingering';
 import { pieceTitle } from '../shared/pieceFiles';
 import { contentSha256 } from './contentSha';
-import { FingeringEvent, notApplied, onlyOnMac, some, todo } from './keepEdits';
+import { FingeringEvent, Sent, notApplied, onlyOnMac, todo } from './keepEdits';
 import { isPieceStem } from './scoreFiles';
 
 export interface ReviewConfig {
@@ -541,7 +541,7 @@ export class Review {
         e = JSON.parse(line);
       } catch {
         // Whose edit it is can't be told: no score is replaced until it reads.
-        this.unread = 'One of the changes you made on the piano Mac could not be read.';
+        this.unread = 'One of the changes you made on the piano Mac could not be read: if this stays, it needs us.';
         console.warn('[review] pull: a damaged outbox line');
         continue;
       }
@@ -669,6 +669,8 @@ export class Review {
     this.pushTimer.unref();
   }
 
+  /** Copies the Mac had before its notes were corrected, `<slug>.<id>.musicxml`, each with the time it was the Mac's. */
+  private sentDir = () => path.join(this.reviewDir(), 'mac-base', 'sent');
   private macBase = (slug: string) => path.join(this.reviewDir(), 'mac-base', `${slug}.musicxml`);
 
   /**
@@ -677,7 +679,11 @@ export class Review {
    */
   private async rememberMac(slug: string, score: Buffer) {
     const file = this.macBase(slug);
-    await fs.mkdir(path.dirname(file), { recursive: true });
+    await fs.mkdir(this.sentDir(), { recursive: true });
+    const had = await fs.readFile(file, 'utf8').catch(() => null);
+    if (had !== null && contentSha256(had) !== contentSha256(score.toString('utf8'))) {
+      await fs.rename(file, path.join(this.sentDir(), `${slug}.${randomUUID().slice(0, 8)}.musicxml`)); // keeps its time
+    }
     await fs.writeFile(`${file}.tmp`, score);
     await fs.rename(`${file}.tmp`, file);
   }
@@ -692,12 +698,14 @@ export class Review {
     if (late.some((line) => mayBeFor(slug, line))) return JUST_CHANGED;
     const refused = notApplied(events);
     if (refused) return refused;
-    const base = await fs.readFile(this.macBase(slug), 'utf8').catch(() => null);
-    const names = base === null ? (await fs.readdir(this.cfg.library)).filter((n) => n.startsWith(`${slug}.pre-`) && n.endsWith('.musicxml')) : [];
-    const older = await Promise.all(names.map((n) => fs.readFile(path.join(this.cfg.library, n), 'utf8')));
-    const missing = onlyOnMac(was.toString('utf8'), score.toString('utf8'),
-      base === null ? null : { xml: base, at: (await fs.stat(this.macBase(slug))).mtimeMs }, older, events);
-    return missing.length ? `The Mac's copy has something this one doesn't: ${some(missing)}.` : { score, was };
+    const copies = async (dir: string, start: string): Promise<Sent[]> => {
+      const names = (await fs.readdir(dir).catch(() => [] as string[])).filter((n) => n.startsWith(start) && n.endsWith('.musicxml'));
+      return Promise.all(names.map((n) => path.join(dir, n)).map(async (f) => ({ xml: await fs.readFile(f, 'utf8'), at: (await fs.stat(f)).mtimeMs })));
+    };
+    const base = (await copies(path.dirname(this.macBase(slug)), `${slug}.`))[0] ?? null;
+    const older = base ? [] : await copies(this.cfg.library, `${slug}.pre-`);
+    return onlyOnMac(was.toString('utf8'), score.toString('utf8'), base, await copies(this.sentDir(), `${slug}.`), older.map((v) => v.xml), events)
+      ?? { score, was };
   }
 
   /** Scores not sent to the Mac because that could lose his edits there, in plain words for the screen (#8535). */

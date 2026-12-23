@@ -4,7 +4,7 @@
 // The Mac's copy should be what it was when the two last agreed (`base`) plus the edits it told us
 // about since. Anything else on it is his, and only there.
 import { DOMParser } from '@xmldom/xmldom';
-import { FingerTarget, NoteMarks, XmlImpl, marksOf } from '../shared/fingering';
+import { FingerTarget, NoteMarks, XmlImpl, hasNote, marksOf } from '../shared/fingering';
 import { ReviewEvent } from '../shared/review';
 import { contentSha256 } from './contentSha';
 
@@ -54,11 +54,11 @@ function marksInLog(events: ReviewEvent[]): Map<string, Mark> {
     }
     mark.edits.push(e);
     const was = mark.stands;
-    if (fromMac(e) && !fromMac(was) && valueOf(e) !== valueOf(was)) {
-      const readBetween = events.some((x) => fromMac(x) && arrived(x) > was.ts && arrived(x) < arrived(e));
-      if (!readBetween && e.ts < was.ts - CLOCK_SLACK_MS) continue;
-      if (!readBetween && e.ts <= was.ts + CLOCK_SLACK_MS) {
-        mark.clash = e;
+    // Asked even when both say the same: taken for the later one, it would let the Mac's next edit win too.
+    if (fromMac(e) && !fromMac(was) && !events.some((x) => fromMac(x) && arrived(x) > was.ts && arrived(x) < arrived(e))) {
+      if (e.ts < was.ts - CLOCK_SLACK_MS) continue;
+      if (e.ts <= was.ts + CLOCK_SLACK_MS) {
+        mark.clash = valueOf(e) === valueOf(was) ? null : e;
         continue;
       }
     }
@@ -95,29 +95,42 @@ export function notApplied(events: ReviewEvent[]): string | null {
     : 'Review tries again every 2 minutes. If this stays, it needs us.');
 }
 
-/**
- * What the Mac's score has that the desk's lacks, in plain words; [] = the desk's may replace it.
- * `base` is the Mac's copy when the two last agreed, and when that was. Only before there is one do
- * the desk's `older` versions count (a repair keeps the one it started from), and then only one that
- * the Mac's copy matches throughout.
- */
-export function onlyOnMac(mac: string, desk: string, base: { xml: string; at: number } | null, older: string[], events: ReviewEvent[]): string[] {
-  const log = marksInLog(events);
+/** The Mac's copy as it once was, and when. */
+export interface Sent {
+  xml: string;
+  at: number;
+}
 
-  const against = (from: string | null): string[] => {
-    const notes = contentSha256(mac);
-    if (!notes || ![from, desk].some((x) => x !== null && contentSha256(x) === notes)) return ['notes that match no version here'];
+/**
+ * Why the desk's score may not replace the Mac's, in plain words with what to do; null = it may.
+ * `base` is the Mac's copy when the two last agreed. `sent` are the ones before it whose notes we have
+ * corrected since: the Mac app keeps a score he has edited until it is closed, so his next tap can
+ * bring the old notes back. Only before there is a base do the desk's `older` versions count (a repair
+ * keeps the one it started from), and then only one that the Mac's copy matches throughout.
+ */
+export function onlyOnMac(mac: string, desk: string, base: Sent | null, sent: Sent[], older: string[], events: ReviewEvent[]): string | null {
+  const log = marksInLog(events);
+  const notes = contentSha256(mac);
+
+  const against = (from: string | null, since: number): string[] => {
     const [there, here, was] = [mac, desk, from].map((x) => (x === null ? null : marksOf(x, XML))) as [NoteMarks, NoteMarks, NoteMarks | null];
+    // His mark is on neither its note nor another in that bar: gone, not moved along with a corrected note.
+    const inBar = (m: NoteMarks, at: FingerTarget, kind: 'finger' | 'tie', v: string) =>
+      [...m.values()].filter((x) => x.at.measure === at.measure && x.at.staff === at.staff && x[kind] === v).length;
+    const dropped = (at: FingerTarget, kind: 'finger' | 'tie', v: string) =>
+      hasNote(desk, at, XML) || inBar(here, at, kind, v) < inBar(there, at, kind, v);
     const all = new Map([...here, ...there, ...(was ?? [])].map(([key, m]) => [key, m.at]));
     return [...all].flatMap(([key, at]) => (['finger', 'tie'] as const).flatMap((kind) => {
       const value = (m: NoteMarks | null) => m?.get(key)?.[kind] ?? '';
       const [onMac, onDesk] = [value(there), value(here)];
       const mark = log.get(`${key}/${kind}`);
-      const told = mark?.edits.filter((e) => fromMac(e) && (!base || arrived(e) > base.at)).pop();
+      const told = mark?.edits.filter((e) => fromMac(e) && arrived(e) > since).pop();
       const deskIsLast = !!mark && valueOf(mark.stands) === onDesk;
       const known = () => {
         // An old version must match the whole copy; the last agreed one only where the copies differ.
         if (onMac === onDesk) return !!base || !was || !!mark || onMac === value(was);
+        // What he last set is on the Mac and not here: ours lost it (an older copy put back), so it may not go there.
+        if (mark && onMac === valueOf(mark.stands)) return !dropped(at, kind, onMac);
         if (told && onMac === valueOf(told)) return deskIsLast;
         if (!told && was && onMac === value(was)) return true;
         // Never copied by this version: a mark the log has and the Mac lacks was wiped by an old one (12/17).
@@ -128,18 +141,23 @@ export function onlyOnMac(mac: string, desk: string, base: { xml: string; at: nu
       return [`${onMac ? 'a' : 'a removed'} ${what} on ${where(at)}`];
     }));
   };
-  let least: string[] = [];
-  for (const from of base ? [base.xml] : [null, ...older]) {
-    let found: string[];
-    try {
-      found = against(from);
-    } catch {
-      found = ['a score file that could not be read'];
+  const same = (xml: string | null) => xml !== null && contentSha256(xml) === notes;
+  const from: [string | null, number][] = !base ? [null, ...older].map((x) => [x, -Infinity])
+    : same(base.xml) ? [[base.xml, base.at]]
+      : [...sent.filter((v) => same(v.xml)).map((v): [string, number] => [v.xml, v.at]), ...(same(desk) ? [[base.xml, base.at] as [string, number]] : [])];
+  let least: string[] | null = null;
+  try {
+    for (const [xml, since] of from) {
+      if (!same(xml) && !same(desk)) continue;
+      const found = against(xml, since);
+      if (!found.length) return null;
+      if (!least || found.length < least.length) least = found; // the version it differs from least says it best
     }
-    if (!found.length) return [];
-    if (!least.length || found.length < least.length) least = found; // the version it differs from least says it best
+  } catch {
+    return "One of the two copies could not be read: this one needs us, to sort out by hand.";
   }
-  return least;
+  if (!notes || !least) return "The Mac's copy has notes that match no copy we sent there: this one needs us, to merge it by hand.";
+  return `The two copies differ in something you set: the Mac's has ${some(least)}. Set ${least.length > 1 ? 'each' : 'it'} once more on the Mac, the way you want it.`;
 }
 
 /** The first few of a list, for one line on screen. */

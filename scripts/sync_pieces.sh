@@ -104,20 +104,34 @@ known_copy() {
 
 # remember <base folder> <library file>: that is what the box has now. Dated now, not with the
 # library's time: Review counts the edits that came in after it.
-remember() { mkdir -p "$1" && cp "$2" "$1/${2##*/}"; }
+# The copy before it is kept in sent/, with its time: the Mac app can still have it open (keepEdits.ts).
+remember() {
+  local had=$1/${2##*/}
+  mkdir -p "$1/sent"
+  if [[ -f $had ]] && ! cmp -s "$had" "$2"; then
+    local name=${2##*/}
+    mv "$had" "$1/sent/${name%.*}.$(md5sum < "$had" | cut -c1-8).${name##*.}"
+  fi
+  cp "$2" "$had"
+}
+
+# his_marks <name>: has he set fingers or ties on it in the Mac app? Then Review sends it: it can tell when the
+# library's copy has lost one, and this script can't.
+his_marks() { grep -Eqs '"kind": *"fingering"' "$LIBRARY/review/${1%.*}.events.jsonl"; }
 
 stamp=$(date +%Y-%m-%d-%H%M%S)
 
 # copy_to <mac|solace> <what to call it> <hidden name for a file on its way> <backups folder>: copies the files in $list.
 copy_to() {
   local box=$1 where=$2 next=$3$stamp-$$ backups=$4 base=$LIBRARY/review/$1-base
-  local f i name sum was there kept ready todo scores=() plain=() theirs=() changed=()
+  local f i name sum was there kept ready todo scores=() plain=() theirs=() changed=() his=()
   mapfile -t todo < "$list"
   for f in "${todo[@]}"; do
     name=${f##*/}
     if [[ $name == *.json ]]; then plain+=("$f"); continue; fi
     there=./$(word "$name")
     sum=$("on_$box" "if [ -e $there ]; then md5 -q $there; else echo none; fi")
+    if [[ $box == mac && $sum != none ]] && his_marks "$name"; then his+=("$name"); continue; fi
     if [[ $sum == none ]] || known_copy "$base" "$name" "$sum"; then scores+=("$f"); theirs+=("$sum"); else changed+=("$name"); fi
   done
   echo "To $where: $(( ${#scores[@]} + ${#plain[@]} )) to copy"
@@ -125,6 +139,10 @@ copy_to() {
   if (( ${#changed[@]} )); then
     echo "Not copied, changed on $where since we last sent it: ${#changed[@]}"
     printf '  %s\n' "${changed[@]}"
+  fi
+  if (( ${#his[@]} )); then
+    echo "Not copied, he has set fingers or ties on it: Review sends it when it opens: ${#his[@]}"
+    printf '  %s\n' "${his[@]}"
   fi
   if (( DRY )); then return 0; fi
   for f in "${plain[@]}"; do "to_$box" "$f" "${f##*/}"; done
