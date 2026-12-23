@@ -105,8 +105,9 @@ describe.runIf(existsSync(PYTHON))('a score on the Mac is never replaced while i
     expect(await read(libScore())).toBe(score()); // both copies kept
   });
 
-  it('a removed finger that no message told us about', async () => {
+  it('a removed finger that no message told us about, though an old copy here never had it', async () => {
     await setup(score({ e4: finger('3') }), score({ e4: finger('3') }));
+    await writeFile(path.join(lib, 'tiny.pre-annotate.musicxml'), score());
     await desk.pull();
     await desk.pushDirty(); // the copies match: from here a difference is a change
     await tapOnMac(score(), null);
@@ -196,6 +197,136 @@ describe.runIf(existsSync(PYTHON))('a score on the Mac is never replaced while i
     await desk.pull();
     await desk.pushDirty();
     expect(await read(macScore())).toMatch(/fingering>4</);
+    expect(await desk.notSent()).toEqual([]);
+  });
+
+  it('before the first copy: an old version excuses only a Mac copy that is that version throughout', async () => {
+    // Fingered since .pre-annotate (the A), so the missing 3 on the E is a finger he took off, not an old copy.
+    await setup(score({ e4: finger('3'), a4: finger('5') }), score({ a4: finger('5') }));
+    await writeFile(path.join(lib, 'tiny.pre-annotate.musicxml'), score());
+    await openAndExpectUntouched();
+    expect(await why()).toMatch(/a removed finger on the E4 in bar 1/);
+  });
+
+  describe('tie on, off, on again', () => {
+    beforeEach(async () => {
+      await tapOnMac(score({ a4: HOLD }), { digit: 'hold' });
+      await desk.pull();
+      await desk.pushDirty();
+      await tapOnMac(score(), { digit: 'unhold' });
+      await desk.pull(); // the copy here has the tie off; the last tap lands before it is sent
+    });
+
+    it('the last tap is taken in, not wiped', async () => {
+      await tapOnMac(score({ a4: HOLD }), { digit: 'hold' });
+      const before = await readFile(macScore());
+      await desk.pushDirty();
+      expect((await readFile(macScore())).equals(before)).toBe(true);
+      expect(await why()).toMatch(/a moment ago/);
+      await desk.pull();
+      await desk.pushDirty();
+      expect(await read(macScore())).toContain('other-play');
+      expect(await read(libScore())).toContain('other-play');
+      expect(await desk.notSent()).toEqual([]);
+    });
+
+    it('nor when its message never comes', async () => {
+      await tapOnMac(score({ a4: HOLD }), null);
+      await openAndExpectUntouched();
+      expect(await why()).toMatch(/a tie on the A4 in bar 2/);
+    });
+  });
+
+  describe('the same note set on both boxes, their clocks not agreeing', () => {
+    const macTap = async (digit: string, clockOff: number, id = 'mac-tap') => {
+      await writeFile(macScore(), score({ a4: finger(digit) }));
+      await rawOutbox(`${JSON.stringify({ id, slug: 'tiny', origin: 'pinocchio', ts: Date.now() + clockOff, kind: 'fingering', ...a4, digit })}\n`);
+    };
+
+    it.each([['slow', -120_000], ['fast', 120_000]])('a %s Mac clock: neither is lost, and he is asked', async (_what, off) => {
+      await desk.append('tiny', { kind: 'fingering', ...a4, digit: '4' });
+      await macTap('2', off);
+      await openAndExpectUntouched();
+      expect(await read(libScore())).toMatch(/fingering>4</);
+      expect(await why()).toMatch(/A4 in bar 2.*4 here, 2 on the Mac.*once more/);
+      // It stays held when Review is opened again.
+      desk = openReview();
+      await openAndExpectUntouched();
+    });
+
+    it('setting it once more on this box settles it', async () => {
+      await desk.append('tiny', { kind: 'fingering', ...a4, digit: '4' });
+      await macTap('2', 120_000);
+      await desk.pull();
+      await desk.pushDirty();
+      await desk.append('tiny', { kind: 'fingering', ...a4, digit: '5' });
+      await desk.pull();
+      await desk.pushDirty();
+      expect(await read(macScore())).toMatch(/fingering>5</);
+      expect(await desk.notSent()).toEqual([]);
+    });
+
+    it('so does setting it once more on the Mac, its clock still slow', async () => {
+      await desk.append('tiny', { kind: 'fingering', ...a4, digit: '4' });
+      await macTap('2', -120_000);
+      await desk.pull();
+      await desk.pushDirty();
+      await macTap('1', -120_000, 'mac-again');
+      await desk.pull();
+      await desk.pushDirty();
+      expect(await read(macScore())).toMatch(/fingering>1</);
+      expect(await read(libScore())).toMatch(/fingering>1</);
+      expect(await desk.notSent()).toEqual([]);
+    });
+
+    it('a Mac clock set back between two taps does not swap them', async () => {
+      await macTap('2', 0, 'first');
+      await macTap('3', -600_000, 'second');
+      await desk.pull();
+      await desk.pushDirty();
+      expect(await read(macScore())).toMatch(/fingering>3</);
+      expect(await read(libScore())).toMatch(/fingering>3</);
+    });
+  });
+
+  it('an edit that failed once is tried again, and the piece is let go', async () => {
+    const script = path.join(lib, 'scripts/set_fingering.py');
+    const real = await read(script);
+    await writeFile(script, 'raise SystemExit("the disk was busy")');
+    await tapOnMac(score({ a4: HOLD }), { digit: 'hold' });
+    await openAndExpectUntouched();
+    expect(await why()).toMatch(/a tie on the A4 in bar 2.*tries again/);
+    await desk.pull(); // still failing: noted in the log once, not every 2 minutes
+    expect((await desk.piece('tiny')).events.filter((e) => e.kind === 'request_failed')).toHaveLength(1);
+    await writeFile(script, real);
+    await desk.pull(); // without closing Review
+    await desk.pushDirty();
+    expect(await read(libScore())).toContain('other-play');
+    expect(await desk.notSent()).toEqual([]);
+  });
+
+  it('a log whose score is gone does not stop the other pieces', async () => {
+    await writeFile(path.join(lib, 'review/gone.events.jsonl'), `${JSON.stringify({ id: 'g', origin: 'solace', ts: 1, kind: 'withdraw', mark: 'x' })}\n`);
+    await writeFile(libScore(), score({ e4: finger('1') }));
+    await writeFile(path.join(lib, 'tiny.pre-fix.musicxml'), score());
+    await tapOnMac(score({ a4: HOLD }), { digit: 'hold' });
+    await desk.pull();
+    await desk.pushDirty();
+    expect(await read(macScore())).toMatch(/fingering>1<.*other-play/s);
+    expect(await desk.notSent()).toEqual([]);
+  });
+
+  it('a copy that fails on the Mac says so until one goes through', async () => {
+    const folders = remote();
+    let full = true;
+    desk = new Review({ library: lib, python: PYTHON, scripts: path.join(lib, 'scripts') },
+      { ...folders, push: (rels) => (full ? Promise.reject(new Error('No space left on device')) : folders.push(rels)) });
+    await desk.pull();
+    await desk.pushDirty();
+    expect(await why()).toMatch(/did not finish.*No space left/);
+    full = false;
+    await desk.pull();
+    await desk.pushDirty();
     expect(await desk.notSent()).toEqual([]);
   });
 
@@ -306,7 +437,7 @@ describe.runIf(existsSync(BASH) && existsSync(PYTHON))('over ssh', { timeout: 60
   });
 
   /** The real script, with ssh and scp standing in for the Mac. */
-  const sync = () => {
+  const sync = (env: Record<string, string> = {}) => {
     const bin = path.join(home, 'bin');
     execFileSync(BASH, ['-c', `mkdir -p '${posix(bin)}'
 cat > '${posix(bin)}/ssh' <<'S'
@@ -321,11 +452,12 @@ cat > '${posix(bin)}/scp' <<'S'
 #!/usr/bin/env bash
 flags=() args=()
 for a in "$@"; do case $a in -o|-q|BatchMode*|ConnectTimeout*) ;; -*) flags+=("$a") ;; *) args+=("\${a/#test.invalid:/$HOME/}") ;; esac; done
-exec cp "\${flags[@]}" "\${args[@]}"
+cp "\${flags[@]}" "\${args[@]}"
+if [[ -n \${CUT_SHORT:-} && \${args[-1]} == *incoming* ]]; then head -c 40 "\${args[0]}" > "\${args[-1]}"; fi
 S
 chmod +x '${posix(bin)}/ssh' '${posix(bin)}/scp'`]);
     return execFileSync(BASH, ['-c', `PATH='${posix(bin)}':"$PATH" bash '${posix(path.resolve('scripts/sync_pieces.sh'))}'`], {
-      env: { ...process.env, HOME: posix(home), LIBRARY: posix(lib), PINOCCHIO_HOST: 'test.invalid', SOLACE_PIECES: '' },
+      env: { ...process.env, HOME: posix(home), LIBRARY: posix(lib), PINOCCHIO_HOST: 'test.invalid', SOLACE_PIECES: '', ...env },
       encoding: 'utf8',
     });
   };
@@ -359,5 +491,49 @@ chmod +x '${posix(bin)}/ssh' '${posix(bin)}/scp'`]);
     await utimes(file(), old, old);
     sync();
     expect(await read(file())).toBe(score({ g: 'D' }));
+  });
+
+  it('sync_pieces.sh does not replace a Mac score with a copy that arrived broken', async () => {
+    await writeFile(path.join(lib, 'tiny.pre-8380.musicxml'), score());
+    await writeFile(libScore(), score({ g: 'F' }));
+    const old = new Date(Date.now() - 3600_000);
+    await utimes(file(), old, old);
+    sync({ CUT_SHORT: '1' });
+    expect(await read(file())).toBe(score());
+    expect((await readdir(path.join(home, DIR, 'review'))).filter((n) => n.includes('incoming'))).toEqual([]);
+  });
+
+  describe('sync_pieces.sh and the copy on this box', () => {
+    let here: string;
+    const syncHere = () => sync({ PINOCCHIO_HOST: '', SOLACE_PIECES: posix(here) });
+    const old = new Date(Date.now() - 3600_000);
+    beforeEach(async () => {
+      here = path.join(home, 'Solace Pieces');
+      await mkdir(here);
+      syncHere(); // both copies the same from here on
+    });
+
+    it('keeps an edit saved there, though the library copy is newer', async () => {
+      const mine = path.join(here, 'tiny.musicxml');
+      await writeFile(mine, score({ a4: HOLD }));
+      await utimes(mine, old, old);
+      await writeFile(path.join(lib, 'tiny.pre-fix.musicxml'), score());
+      await writeFile(libScore(), score({ g: 'F' }));
+      expect(syncHere()).toMatch(/changed on Solace.*tiny\.musicxml/is);
+      expect(await read(mine)).toBe(score({ a4: HOLD }));
+    });
+
+    it('takes a repair over an untouched copy, which is kept, dated', async () => {
+      const mine = path.join(here, 'tiny.musicxml');
+      await utimes(mine, old, old);
+      await writeFile(libScore(), score({ g: 'F' }));
+      syncHere();
+      expect(await read(mine)).toBe(score({ g: 'F' }));
+      const kept = await readdir(path.join(here, 'score-backups'));
+      expect(kept).toHaveLength(1);
+      expect(await read(path.join(here, 'score-backups', kept[0]))).toBe(score());
+      // A review folder there would make the app on this box a Review mirror (mirrorConfig).
+      expect(existsSync(path.join(here, 'review'))).toBe(false);
+    });
   });
 });

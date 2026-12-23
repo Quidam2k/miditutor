@@ -15,11 +15,11 @@ import { existsSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { Layout, MarkCheck, MarkState, Proposal, ReviewEvent, ReviewState, foldReview, markCheck, orderEvents } from '../shared/review';
+import { Layout, MarkCheck, MarkState, Proposal, ReviewEvent, ReviewState, foldReview, markCheck } from '../shared/review';
 import { isNoteMark } from '../shared/fingering';
 import { pieceTitle } from '../shared/pieceFiles';
 import { contentSha256 } from './contentSha';
-import { notApplied, onlyOnMac, superseded } from './keepEdits';
+import { FingeringEvent, notApplied, onlyOnMac, some, todo } from './keepEdits';
 import { isPieceStem } from './scoreFiles';
 
 export interface ReviewConfig {
@@ -214,6 +214,9 @@ export class Review {
   /** Why his changes there can't be trusted to be here; null once a pull has read them all. */
   private unread: string | null = 'The changes you made on the piano Mac have not been read yet.';
   private pullFailed = false;
+  private pushFailed: string | null = null;
+  /** The outbox lines the last pull read: any other is an edit made since. */
+  private taken = new Set<string>();
   /** Pieces with an outbox line this build can't take in. */
   private unknown = new Set<string>();
   /** Held-back pieces and why, for the screen; the next pull tries them again. */
@@ -509,7 +512,8 @@ export class Review {
    * carry out his requests, and push the results back. One pull at a time.
    */
   pull(): Promise<void> {
-    if (!this.remote || this.mirror) return Promise.resolve();
+    // Not during a push: what it reads and what it copies must be one state of the Mac.
+    if (!this.remote || this.mirror || this.pushing) return Promise.resolve();
     this.pulling ??= this.pullOnce()
       .catch((err) => console.warn(`[review] pull: ${(err as Error).message}`))
       .finally(() => {
@@ -528,7 +532,9 @@ export class Review {
     this.pullFailed = false;
     this.unread = null;
     this.unknown.clear();
-    for (const line of outbox.split('\n')) {
+    this.taken = new Set(outbox.split('\n'));
+    const received = Date.now();
+    for (const line of this.taken) {
       if (!line.trim()) continue;
       let e: Record<string, unknown>;
       try {
@@ -553,7 +559,7 @@ export class Review {
         continue;
       }
       // `received` is the desk's clock: "Try again" is answered by a check that ran after it (the Mac's clock may differ).
-      incoming.set(slug, [...(incoming.get(slug) ?? []), { ...event, origin: 'pinocchio', received: Date.now() } as ReviewEvent]);
+      incoming.set(slug, [...(incoming.get(slug) ?? []), { ...event, origin: 'pinocchio', received } as ReviewEvent]);
     }
     const touched: string[] = [];
     for (const [slug, events] of incoming) {
@@ -573,25 +579,27 @@ export class Review {
         // A scan that won't line up is no reason to leave his edits out of the score (#8535).
         console.warn(`[review] pull ${slug}: ${(err as Error).message}`);
       }
-      await this.carryOut(slug).catch((err) => console.warn(`[review] pull ${slug}: ${(err as Error).message}`));
     }
     if (!this.pulledOnce) {
       // First pull since the desk app opened: finish requests a closed app left undone, and
       // re-push every reviewed piece, since a push it never finished is forgotten.
       this.pulledOnce = true;
-      for (const slug of await this.slugsWithEvents()) {
-        if (!touched.includes(slug)) await this.carryOut(slug).catch((err) => console.warn(`[review] pull ${slug}: ${(err as Error).message}`));
-        this.dirty.add(slug);
-      }
+      for (const slug of await this.slugsWithEvents()) this.dirty.add(slug);
     }
+    // A held-back piece may only be waiting for an edit that failed: try that again each time (#8535).
     for (const slug of this.heldBack.keys()) this.dirty.add(slug);
+    for (const slug of new Set([...touched, ...this.dirty])) {
+      await this.carryOut(slug).catch((err) => console.warn(`[review] pull ${slug}: ${(err as Error).message}`));
+    }
     // Also retries a push that failed (Pinocchio asleep).
     if (this.dirty.size) this.schedulePush();
   }
 
   private async slugsWithEvents() {
     const names = await fs.readdir(this.reviewDir()).catch(() => [] as string[]);
-    return names.filter((n) => n.endsWith('.events.jsonl')).map((n) => n.slice(0, -'.events.jsonl'.length)).filter((s) => isPieceStem(s));
+    return names.filter((n) => n.endsWith('.events.jsonl')).map((n) => n.slice(0, -'.events.jsonl'.length))
+      // A renamed or removed piece leaves its log behind: nothing to carry out or copy.
+      .filter((s) => isPieceStem(s) && existsSync(this.scorePath(s)));
   }
 
   /** His Pinocchio requests not yet carried out: accept the proposal he saw, or check a mark again. */
@@ -599,12 +607,10 @@ export class Review {
     const piece = await this.piece(slug);
     const latest = await this.latestProposals(slug);
     const failed = new Set(piece.events.flatMap((e) => (e.kind === 'request_failed' ? [e.request] : [])));
-    // #9988: his fingerings from Pinocchio, in order, each once.
+    // #9988: his fingerings from Pinocchio, each once; one that failed is tried again (#8535).
     const done = new Set(piece.events.flatMap((e) => (e.kind === 'fingered' ? [e.request] : [])));
-    for (const e of orderEvents(piece.events)) {
-      if (e.kind !== 'fingering' || done.has(e.id) || failed.has(e.id) || this.attempted.has(e.id)) continue;
-      this.attempted.add(e.id);
-      await this.applyFingering(slug, e, superseded(e, piece.events));
+    for (const e of piece.events) {
+      if (e.kind === 'fingering' && !done.has(e.id)) await this.applyFingering(slug, e);
     }
     for (const e of orderedRequests(piece.events)) {
       if (this.attempted.has(e.id) || failed.has(e.id)) continue;
@@ -626,22 +632,24 @@ export class Review {
   /**
    * #9988: write one of his fingerings into the library score (scripts/set_fingering.py).
    * Logged as `fingered` with the score's sha before and after, so his confirmed lines
-   * stand; a failure is logged as request_failed. The caller holds no lock.
-   * `settled`: a later edit of that mark is already in (#8535), so this one is only logged.
+   * stand; a failure is logged as request_failed, once. The caller holds no lock.
+   * An edit that a later one of that mark replaced (#8535) is only logged.
    */
-  private applyFingering(slug: string, e: Extract<ReviewEvent, { kind: 'fingering' }>, settled = false): Promise<ReviewPiece> {
+  private applyFingering(slug: string, e: FingeringEvent): Promise<ReviewPiece> {
     return this.serial(async () => {
-      const before = (await this.piece(slug)).sha;
+      const { sha: before, events } = await this.piece(slug);
+      const what = todo(e, events);
+      if (what === 'wait' || events.some((x) => x.kind === 'fingered' && x.request === e.id)) return this.piece(slug);
       const args = [this.scorePath(slug), e.measure, e.staff, e.onset, e.midi, e.digit ?? 'none'].map(String);
       try {
-        if (!settled) await this.python('set_fingering.py', args);
+        if (what === 'apply') await this.python('set_fingering.py', args);
         const after = createHash('sha256').update(await fs.readFile(this.scorePath(slug))).digest('hex');
         await this.writeEvents(slug, [{ kind: 'fingered', request: e.id, before, after, id: randomUUID(), origin: 'solace', ts: Date.now() }]);
       } catch (err) {
-        await this.writeEvents(slug, [{
-          kind: 'request_failed', mark: '', request: e.id, error: (err as Error).message,
-          id: randomUUID(), origin: 'solace', ts: Date.now(),
-        }]);
+        const error = (err as Error).message;
+        if (!events.some((x) => x.kind === 'request_failed' && x.request === e.id && x.error === error)) {
+          await this.writeEvents(slug, [{ kind: 'request_failed', mark: '', request: e.id, error, id: randomUUID(), origin: 'solace', ts: Date.now() }]);
+        }
       }
       return this.piece(slug);
     });
@@ -663,36 +671,40 @@ export class Review {
 
   private macBase = (slug: string) => path.join(this.reviewDir(), 'mac-base', `${slug}.musicxml`);
 
-  /** The Mac's copy as of now: whatever differs from it later was changed there (sync_pieces.sh reads these too). */
+  /**
+   * The Mac's copy as of now: whatever differs from it later was changed there (sync_pieces.sh and
+   * push_repair.py keep these too). The file's own time says since when, so it is written every time.
+   */
   private async rememberMac(slug: string, score: Buffer) {
     const file = this.macBase(slug);
-    if ((await fs.readFile(file).catch(() => null))?.equals(score)) return;
     await fs.mkdir(path.dirname(file), { recursive: true });
     await fs.writeFile(`${file}.tmp`, score);
     await fs.rename(`${file}.tmp`, file);
   }
 
-  /** The desk's score and the Mac's, once everything on the Mac's is in the desk's; else why not (#8535). */
-  private async readBoth(slug: string): Promise<{ score: Buffer; was: Buffer | null } | string> {
-    const was = await this.remote!.readScore(slug);
+  /** The desk's score, once everything on the Mac's copy (`was`) is in it; else why not (#8535). `late`: outbox lines no pull has read. */
+  private async readyFor(slug: string, was: Buffer | null, late: string[]): Promise<{ score: Buffer; was: Buffer | null } | string> {
     // Under the queue, so neither is caught halfway through an edit.
     const [score, events] = await this.serial(async () => [await fs.readFile(this.scorePath(slug)), await this.readEvents(slug)] as const);
     if (!was || was.equals(score)) return { score, was };
     if (this.unread) return `${this.unread} Nothing was sent there.`;
     if (this.unknown.has(slug)) return "It has a change from the Mac that this version of Review can't add. Review needs an update.";
+    if (late.some((line) => mayBeFor(slug, line))) return JUST_CHANGED;
     const refused = notApplied(events);
-    if (refused.length) return `A change you made on the Mac could not be added here: ${some(refused)}.`;
-    const names = (await fs.readdir(this.cfg.library)).filter((n) => n.startsWith(`${slug}.pre-`) && n.endsWith('.musicxml'));
-    const [base, ...older] = await Promise.all([this.macBase(slug), ...names.map((n) => path.join(this.cfg.library, n))]
-      .map((f) => fs.readFile(f, 'utf8').catch(() => null)));
-    const missing = onlyOnMac(was.toString('utf8'), score.toString('utf8'), base, older.filter((x) => x !== null), events);
+    if (refused) return refused;
+    const base = await fs.readFile(this.macBase(slug), 'utf8').catch(() => null);
+    const names = base === null ? (await fs.readdir(this.cfg.library)).filter((n) => n.startsWith(`${slug}.pre-`) && n.endsWith('.musicxml')) : [];
+    const older = await Promise.all(names.map((n) => fs.readFile(path.join(this.cfg.library, n), 'utf8')));
+    const missing = onlyOnMac(was.toString('utf8'), score.toString('utf8'),
+      base === null ? null : { xml: base, at: (await fs.stat(this.macBase(slug))).mtimeMs }, older, events);
     return missing.length ? `The Mac's copy has something this one doesn't: ${some(missing)}.` : { score, was };
   }
 
   /** Scores not sent to the Mac because that could lose his edits there, in plain words for the screen (#8535). */
   async notSent(): Promise<{ title: string | null; why: string }[]> {
     return [
-      ...(this.pullFailed ? [{ title: null, why: `${this.unread} Nothing was sent there; trying again every 2 minutes.` }] : []),
+      ...(this.pullFailed ? [{ title: null, why: `${this.unread} Nothing was sent there; trying again every 2 minutes.` }]
+        : this.pushFailed ? [{ title: null, why: `The last copy to the piano Mac did not finish; trying again every 2 minutes. (${this.pushFailed})` }] : []),
       ...await Promise.all([...this.heldBack].map(async ([slug, why]) =>
         ({ title: pieceTitle(await fs.readFile(this.scorePath(slug), 'utf8').catch(() => ''), slug), why }))),
     ];
@@ -712,7 +724,7 @@ export class Review {
     let ok = false;
     // Let an accept finish (score applied, layout rebuilt) before copying.
     await this.serial(async () => undefined);
-    const slugs = [...this.dirty];
+    const slugs = [...this.dirty].filter((s) => existsSync(this.scorePath(s))); // one may have been removed since
     this.dirty.clear();
     const push = async (rels: string[]) => {
       const here = rels.filter((r) => existsSync(path.join(this.cfg.library, r)));
@@ -723,9 +735,14 @@ export class Review {
       console.warn(`[review] push ${slug}: held back. ${why}`);
     };
     try {
+      const macs = new Map<string, Buffer | null>();
+      for (const slug of slugs) macs.set(slug, await this.remote.readScore(slug));
+      // After the scores: an edit in one of those has its line in the outbox by now. A later edit
+      // changes the file, and replaceScore sees that.
+      const late = (await this.remote.outbox()).split('\n').filter((line) => line.trim() && !this.taken.has(line));
       const ready = new Map<string, { score: Buffer; was: Buffer | null }>();
-      for (const slug of slugs) {
-        const both = await this.readBoth(slug);
+      for (const [slug, was] of macs) {
+        const both = await this.readyFor(slug, was, late);
         if (typeof both === 'string') hold(slug, both);
         else ready.set(slug, both);
       }
@@ -736,7 +753,7 @@ export class Review {
             await this.remote.replaceScore(slug, score, was);
           } catch (err) {
             if (!(err instanceof ScoreChanged)) throw err;
-            hold(slug, 'You changed it on the Mac a moment ago. Review takes that in first, then tries again.');
+            hold(slug, JUST_CHANGED);
             ready.delete(slug);
             continue;
           }
@@ -746,7 +763,9 @@ export class Review {
       }
       if (ready.size) await push([...[...ready.keys()].flatMap((s) => [`review/${s}.layout.json`, `review/${s}.events.jsonl`]), 'trust.json']);
       ok = true;
+      this.pushFailed = null;
     } catch (err) {
+      this.pushFailed = (err as Error).message;
       console.warn(`[review] push: ${(err as Error).message}`);
       slugs.forEach((s) => this.dirty.add(s));
     } finally {
@@ -985,8 +1004,16 @@ function isFingering(e: Record<string, unknown>) {
     e.onset >= 0 && isNoteMark(e.digit);
 }
 
-/** The first few of a list, for one line on screen. */
-const some = (items: string[]) => items.slice(0, 3).join(', ') + (items.length > 3 ? ` and ${items.length - 3} more` : '');
+const JUST_CHANGED = 'You changed it on the Mac a moment ago. Review takes that in first, then tries again.';
+
+/** Is this outbox line about that piece? A damaged one could be about any. */
+function mayBeFor(slug: string, line: string) {
+  try {
+    return JSON.parse(line).slug === slug;
+  } catch {
+    return true;
+  }
+}
 
 type Request = Extract<ReviewEvent, { kind: 'accept_request' | 'recheck' }>;
 
