@@ -83,18 +83,23 @@ export class ScoreEdits {
     return made;
   }
 
-  /** Keep one tap. Resolves once it is on the disk and has been read back. */
-  add(piece: string, on: BuiltFrom, marks: Omit<TapMark, 'id'>[], made = Date.now()): Promise<Tap> {
+  /**
+   * Keep one tap. Resolves once it is on the disk and has been read back. `old`: an edit from before, with an id
+   * and a place in the order of its own, so it never counts as newer than a tap made since.
+   */
+  add(piece: string, on: BuiltFrom, marks: Omit<TapMark, 'id'>[], made = Date.now(), old?: { id: string; counter: number }): Promise<Tap> {
     return this.run(async () => {
       checkPieceStem(piece);
       await fs.mkdir(this.dir(), { recursive: true });
       const device = await this.device();
       const { taps } = await this.taps();
-      const id = randomUUID();
+      const id = old?.id ?? randomUUID();
+      const known = taps.find((t) => t.id === id);
+      if (known) return known;
       const tap: Tap = {
         id, piece, device,
         // At least the time now: were this folder put back from a backup, the next tap still counts as the newest.
-        counter: Math.max(Date.now(), ...taps.filter((t) => t.device === device).map((t) => t.counter + 1)),
+        counter: old?.counter ?? Math.max(Date.now(), ...taps.filter((t) => t.device === device).map((t) => t.counter + 1)),
         made, master: on.master, seen: on.number, notes: on.notes,
         marks: marks.map((m, i) => ({ id: `${id}/${i}`, kind: m.kind, value: m.value, measure: m.measure, staff: m.staff, onset: m.onset, midi: m.midi })),
       };
@@ -114,7 +119,12 @@ export class ScoreEdits {
       const score = await fs.readFile(path.join(this.piecesDir(), `${stem}.musicxml`), 'utf8').catch(() => '');
       const notes = (score && contentSha256(score)) || '';
       for (const [list, on] of [[edits, notes], [stale, '']] as const) {
-        for (const e of list) await this.add(stem, { master: '', number: 0, notes: on }, [tapMark(e, e.digit as NoteMark)], e.at);
+        for (const [i, e] of list.entries()) {
+          // The same each time: were the app stopped before the queue is cleared, this finds the tap already here.
+          const id = `old-${sha256(Buffer.from(JSON.stringify([stem, e.at, e.measure, e.staff, e.onset, e.midi, e.digit]))).slice(0, 32)}`;
+          const counter = e.at + list.slice(0, i).filter((x) => x.at === e.at).length; // kept together, still in order
+          await this.add(stem, { master: '', number: 0, notes: on }, [tapMark(e, e.digit as NoteMark)], e.at, { id, counter });
+        }
       }
       await queue.clear(stem, null);
     }
@@ -135,15 +145,13 @@ export class ScoreEdits {
 
   /**
    * What was in the score with these bytes. The score is read first and its manifest found by what was read, so a
-   * score swapped in between never counts his taps as in a score that lacks them.
+   * score swapped in between never counts his taps as in a score that lacks them. Null for a file the list didn't
+   * build (put there by hand): nothing says what is in that one, so all his taps here are laid on it.
    */
   private async builtAs(piece: string, bytes: Buffer): Promise<Manifest | null> {
     const score = sha256(bytes);
     const own = await this.manifest(`${piece}.${score.slice(0, 16)}.json`);
-    if (own?.score === score) return own;
-    // Not a file the list built (put there by hand): the last word we had on this piece.
-    const all = await Promise.all((await this.manifestNames()).filter((n) => n.slice(0, -22) === piece).map((n) => this.manifest(n)));
-    return all.filter((m): m is Manifest => !!m).sort((a, b) => b.number - a.number)[0] ?? null;
+    return own?.score === score ? own : null;
   }
 
   /** The score he sees, from the bytes of its file. `taps`: every tap here, read after those bytes. */
@@ -151,7 +159,7 @@ export class ScoreEdits {
     const xml = bytes.toString('utf8');
     if (!isScoreXml(xml)) throw new Error('not a MusicXML score');
     const built = await this.builtAs(piece, bytes);
-    const notes = built?.score === sha256(bytes) ? built.notes : contentSha256(xml) ?? '';
+    const notes = built?.notes ?? contentSha256(xml) ?? '';
     return withOwnTaps(xml, notes, built, taps.filter((t) => t.piece === piece), XML);
   }
 

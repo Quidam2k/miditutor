@@ -451,6 +451,13 @@ def test_bars_that_changed_places_are_not_taken_for_corrected(bars):
     assert pairs(score("A4q C5q", "D5q2 E5q", "F5q3 G5q"), score(*bars)) == {}
 
 
+def test_bars_that_changed_places_in_one_hand_are_not_hidden_by_the_other():
+    was = ("C5q D5q | E3q1/2 G3q2/2", "E5q F5q | E3q4/2 F3q5/2")
+    assert pairs(score(*was), score("C5q D5q | E3q/2 F3q/2", "E5q F5q | E3q/2 G3q/2")) == {}
+    # One corrected note in that hand is still a correction.
+    assert pairs(score(*was), score("C5q D5q | E3q/2 A3q/2", "E5q F5q | E3q/2 F3q/2"))["1/2/1/55"] == "1/2/1/57"
+
+
 def test_a_bar_replaced_by_the_one_beside_it_is_not_paired():
     assert pairs(score("A4q1 C5q E5q", "A4q2 D5q F5q", "G5q"), score("A4q D5q F5q", "A4q D5q F5q", "G5q")) == {}
 
@@ -716,24 +723,24 @@ def test_we_can_place_one_by_hand(master):
 def test_a_score_file_written_by_the_old_app_gives_its_changes(master):
     data = score("A4q1 ~A4q2 C5q3")
     master.start("p", data, "mac")
-    assert master.observe("p", data, "mac file") == 0
+    assert master.observe("p", data, "mac") == 0
     his = with_marks(data, {(A1, FINGER): "4", (A2, FINGER): "2", ("1/1/2/72", FINGER): "3"})
-    assert master.observe("p", his, "mac file") == 2  # one changed, one tie taken away
+    assert master.observe("p", his, "mac") == 2  # one changed, one tie taken away
     assert marks(master.build("p")) == marks(his)
-    assert master.observe("p", his, "mac file") == 0
+    assert master.observe("p", his, "mac") == 0
 
 
 def test_a_file_that_never_knew_of_a_newer_edit_does_not_undo_it(master):
     data = score("A4q1 C5q2")
     master.start("p", data, "mac")
     master.receive(Device(master, "tablet").tap(A1, "4"))
-    assert master.observe("p", data, "mac file") == 0
+    assert master.observe("p", data, "mac") == 0
     assert marks(master.build("p")) == {f"{A1} finger": "4", "1/1/1/72 finger": "2"}
     # What he does change there goes in, and nothing else.
-    assert master.observe("p", with_marks(data, {(A1, FINGER): "1", ("1/1/1/72", FINGER): "5"}), "mac file") == 1
+    assert master.observe("p", with_marks(data, {(A1, FINGER): "1", ("1/1/1/72", FINGER): "5"}), "mac") == 1
     assert marks(master.build("p")) == {f"{A1} finger": "4", "1/1/1/72 finger": "5"}
     # On the same note without the 4 on screen: the newer stands, and he can be told.
-    assert master.observe("p", with_marks(data, {(A1, FINGER): "2", ("1/1/1/72", FINGER): "5"}), "mac file") == 1
+    assert master.observe("p", with_marks(data, {(A1, FINGER): "2", ("1/1/1/72", FINGER): "5"}), "mac") == 1
     s = master.settle("p")
     assert s.marks[A1, FINGER] == "2" and [lost["value"] for lost, _ in s.unseen] == ["4"]
 
@@ -743,15 +750,46 @@ def test_a_file_from_before_our_repair_does_not_undo_the_repair(master):
     master.start("p", data, "mac")
     master.put("p", master.get("p").replace(b"<step>C</step>", b"<step>D</step>"), "tool")
     head = master.head("p")
-    assert master.observe("p", data, "mac file") == 0
-    assert master.observe("p", with_marks(data, {(A1, FINGER): "1", ("1/1/1/72", FINGER): "4"}), "mac file") == 1
+    assert master.observe("p", data, "mac") == 0
+    assert master.observe("p", with_marks(data, {(A1, FINGER): "1", ("1/1/1/72", FINGER): "4"}), "mac") == 1
     assert master.head("p") == head and marks(master.build("p")) == {f"{A1} finger": "1", "1/1/1/74 finger": "4"}
     # When the repair reaches it, with his 4 on the corrected note, that is no edit.
-    assert master.observe("p", master.build("p"), "mac file") == 0
+    assert master.observe("p", master.build("p"), "mac") == 0
     # Notes corrected there from what we have: ours follow, his marks with them.
     his = with_marks(score("B4q D5q"), {("1/1/0/71", FINGER): "1", ("1/1/1/74", FINGER): "3"})
-    assert master.observe("p", his, "mac file") == 1
+    assert master.observe("p", his, "mac") == 1
     assert master.head("p") == notes_hash(his) and marks(master.build("p")) == marks(his)
+
+
+def test_a_file_from_a_computer_we_never_looked_at_is_not_compared_with_the_macs(master):
+    data = score("A4q1 ~A4q")
+    master.start("p", data, "mac")
+    with pytest.raises(Refused, match="we don't know what the file on pc was"):
+        master.observe("p", with_marks(data, {(A1, FINGER): "1"}), "pc")
+    assert marks(master.build("p")) == marks(data)
+
+
+def test_a_part_that_fails_leaves_the_rest_of_the_whole(master):
+    with master.writing():
+        master.remember("a", None, "{}")
+        with pytest.raises(ZeroDivisionError), master.writing():
+            master.remember("b", None, "{}")
+            1 / 0
+        with master.writing():
+            master.remember("c", None, "{}")
+    assert [r["id"] for r in master.db.execute("SELECT id FROM history ORDER BY id")] == ["a", "c"]
+
+
+def test_mixes_and_backups_are_no_pieces(tmp_path):
+    for name in ("p", "p-my-mix", "other", "p.pre-1"):
+        (tmp_path / f"{name}.musicxml").write_bytes(score("A4q1"))
+    (tmp_path / "mixes.json").write_text(json.dumps({"p": {"file": "other.musicxml"}}))
+    main(["--db", str(tmp_path / "l.db"), "import", str(tmp_path)])
+    m = opened(tmp_path / "l.db")
+    assert m.pieces() == ["p"]
+    m.db.close()
+    (tmp_path / "mixes.json").write_text("{")
+    assert main(["--db", str(tmp_path / "l2.db"), "import", str(tmp_path)]) == 2
 
 
 def test_a_file_corrected_while_ours_was_too_is_named_and_looked_at_again(master):
@@ -760,7 +798,7 @@ def test_a_file_corrected_while_ours_was_too_is_named_and_looked_at_again(master
     master.put("p", master.get("p").replace(b"<step>C</step>", b"<step>D</step>"), "tool")
     for _ in range(2):
         with pytest.raises(Refused, match="so were ours"):
-            master.observe("p", with_marks(score("A4q C5q E5q"), {(A1, FINGER): "3"}), "mac file")
+            master.observe("p", with_marks(score("A4q C5q E5q"), {(A1, FINGER): "3"}), "mac")
     assert marks(master.build("p")) == {f"{A1} finger": "1", "1/1/1/74 finger": "2"}
 
 
@@ -770,7 +808,7 @@ def test_a_file_with_other_notes_whose_marks_cannot_be_followed_is_named(master)
     master.register("p", other, "tablet")
     master.put("p", master.get("p").replace(b"<step>C</step>", b"<step>D</step>"), "tool")
     with pytest.raises(Refused, match="can't tell which marks"):
-        master.observe("p", with_marks(other, {("1/1/0/69", FINGER): "1"}), "mac file")
+        master.observe("p", with_marks(other, {("1/1/0/69", FINGER): "1"}), "mac")
     assert marks(master.build("p")) == {"1/1/0/69 finger": "1", "1/1/1/2/69 finger": "2", "1/1/1/74 finger": "3"}
 
 

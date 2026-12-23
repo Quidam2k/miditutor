@@ -92,6 +92,17 @@ class Master:
 
     @contextmanager
     def writing(self):
+        """All of it or nothing. Inside another one: a part of that."""
+        if self.db.in_transaction:
+            self.db.execute("SAVEPOINT part")
+            try:
+                yield
+            except BaseException:
+                self.db.execute("ROLLBACK TO part")
+                raise
+            finally:
+                self.db.execute("RELEASE part")
+            return
         self.db.execute("BEGIN IMMEDIATE")
         try:
             yield
@@ -159,8 +170,8 @@ class Master:
             (id or uuid.uuid4().hex, piece, source, kind, value, notes, key, json.dumps(spot or _spot(key)), device, counter, made, now_ms(),
              mine, master or mine, seen)).lastrowid
 
-    def start(self, piece: str, data: bytes, source: str) -> None:
-        """A piece the list has never seen: its file is version 1, and each mark in it gets a line."""
+    def start(self, piece: str, data: bytes, source: str, device: str = "mac") -> None:
+        """A piece the list has never seen: its file, from `device`, is version 1, and each mark in it gets a line."""
         sheet, notes = Sheet(data), notes_hash(data)
         with self.writing():
             if self.db.execute("SELECT 1 FROM heads WHERE piece = ?", (piece,)).fetchone():
@@ -169,7 +180,7 @@ class Master:
             self.db.execute("INSERT INTO heads VALUES (?, ?)", (piece, notes))
             for (key, kind), value in sheet.marks().items():
                 self._add(piece, BEFORE, kind, value, notes, key)
-            self._saw(piece, "", notes, sheet.marks())
+            self._saw(piece, device, notes, sheet.marks())
 
     def register(self, piece: str, data: bytes, source: str) -> bool:
         """Another copy of a piece (a tablet's, a waiting repair): never shown, but an edit made on it finds its note."""
@@ -233,7 +244,9 @@ class Master:
         """A score file an app wrote whole (the old way). What changed in it since we last looked is his; the rest says
         nothing: it may just not know of what came in from elsewhere since."""
         notes, there = notes_hash(data), Sheet(data).marks()
-        last = self.db.execute("SELECT notes, marks FROM files WHERE piece = ? AND device IN (?, '') ORDER BY device DESC", (piece, device)).fetchone()
+        last = self.db.execute("SELECT notes, marks FROM files WHERE piece = ? AND device = ?", (piece, device)).fetchone()
+        if last is None:  # against another computer's file, an old copy here would take his newer marks away
+            raise Refused(f"we don't know what the file on {device} was at the start")
         had = {(key, kind): v for key, kind, v in json.loads(last["marks"])}
         if (last["notes"], had) == (notes, there):
             return 0
@@ -430,9 +443,20 @@ class _DryRun(Exception):
     pass
 
 
+def pieces_of(names, mixes: bytes | None) -> dict[str, str]:
+    """Piece -> its file, of the names in a folder. Not the backups, and not the mixes (`mixes`: mixes.json there):
+    those are that computer's own. Raises ValueError when mixes.json can't be read."""
+    try:
+        mixed = {m["file"] for m in json.loads(mixes).values()} if mixes else set()
+    except (ValueError, KeyError, TypeError, AttributeError) as err:
+        raise ValueError("mixes.json can't be read, so we can't tell which scores are mixes") from err
+    return {n[:-len(".musicxml")]: n for n in sorted(names) if n.endswith(".musicxml") and "/" not in n and not n.startswith(".")
+            and ".pre-" not in n and not n.endswith("-my-mix.musicxml") and n not in mixed}
+
+
 def scores_in(folder: Path) -> dict[str, Path]:
-    """The scores in a folder by piece, backups left out."""
-    return {p.name[:-len(".musicxml")]: p for p in sorted(folder.glob("*.musicxml")) if ".pre-" not in p.name and not p.name.startswith(".")}
+    mixes = folder / "mixes.json"
+    return {piece: folder / name for piece, name in pieces_of((p.name for p in folder.iterdir()), mixes.read_bytes() if mixes.is_file() else None).items()}
 
 
 def main(argv=None) -> int:
@@ -484,7 +508,7 @@ def main(argv=None) -> int:
                 print(f"{piece}: {len(s.marks)} marks, {len(s.waiting)} waiting, {len(s.replaced)} replaced, up to number {s.number}")
                 for id, why in s.waiting.items():
                     print(f"  waiting {id}: {why}")
-    except (Refused, KeyError) as err:
+    except (ValueError, KeyError) as err:
         print(f"REFUSED: {err.args[0]}", file=sys.stderr)
         return 2
     return 0

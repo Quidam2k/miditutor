@@ -2,14 +2,16 @@
 
     score_sync.py run                  every 5 seconds, until stopped (one at a time)
     score_sync.py once                 one round, then what was done
-    score_sync.py take-over BOX        put our scores in place of files there that we never built, each kept first
+    score_sync.py take-over BOX [--anyway PIECE ...]
+                                       put our scores in place of files there that we never built, each kept first.
+                                       One with other marks is named and left alone, unless we looked and say so
     score_sync.py shadow OUT           read the Mac's scores, take in what changed, build into OUT and compare.
                                        Writes nothing on the Mac.
 
 A box is a folder of scores: `mac` (over the ssh Review uses, outgoing from here), `pc` (this computer's own
 Pieces folder) and `library`. In each round, per box: take in the taps, then any new or incoming piece, then hand
 over the manifest and the score. A file we didn't build is never replaced: it is named, and waits for us.
-No score moves anywhere while he plays.
+No score moves anywhere while he plays. One piece or file that can't be handled is named, and the rest goes on.
 """
 from __future__ import annotations
 
@@ -21,6 +23,7 @@ import os
 import queue
 import re
 import shlex
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -33,12 +36,14 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import localcfg  # noqa: E402
-from score_master import Master  # noqa: E402
-from score_notes import Sheet, notes_hash  # noqa: E402
+from score_master import Master, pieces_of  # noqa: E402
+from score_notes import Sheet, match, notes_hash  # noqa: E402
 
 ROUND_S = 5
 CONTACT_S = 60
 PLAYING_S = 60  # a note this recently, on any computer: he is at the piano
+CHANGED_ROUNDS = 5  # a score that is another one each time we want to replace it: worth a line
+MANIFEST = re.compile(r"master/.+\.[0-9a-f]{16}\.json")
 API = "http://127.0.0.1:47800/state"
 
 
@@ -108,9 +113,16 @@ class Folder:
         path = self.root / rel
         if (path.read_bytes() if path.exists() else None) != was:
             raise Changed(rel)
-        if was is not None:
-            self.write(kept_name(rel), was)
-        self.write(rel, data)
+        kept = kept_name(rel)
+        try:
+            if was is not None:
+                self.write(kept, was)
+                if path.read_bytes() != was:
+                    raise Changed(rel)
+            self.write(rel, data)
+        except (Changed, OSError):
+            self.remove([kept])  # nothing was replaced, and each round would leave one more
+            raise
         if self.read_only:
             path.chmod(stat.S_IREAD)
 
@@ -231,11 +243,12 @@ class Mac:
 
     def swap(self, rel: str, data: bytes, was: bytes | None) -> None:
         bring, name = self._bring(data)
-        file, stop = shlex.quote("./" + rel), f"{{ rm -f {name}; echo {shlex.quote(rel)}; exit 91; }}"
+        kept = shlex.quote(kept_name(rel))
+        file, stop = shlex.quote("./" + rel), f"{{ rm -f {name} {kept}; echo {shlex.quote(rel)}; exit 91; }}"
         if was is None:
             check = f"[ ! -e {file} ] || {stop}\n"
         else:
-            kept, old = shlex.quote(kept_name(rel)), hashlib.md5(was).hexdigest()
+            old = hashlib.md5(was).hexdigest()
             check = f'cp -p {file} {kept} && [ "$(md5 -q {kept})" = {old} ] && [ "$(md5 -q {file})" = {old} ] || {stop}\n'
         self._run(f"{bring}{check}mv {name} {file}", 300)
 
@@ -260,21 +273,27 @@ class Sync:
         self.master, self.boxes, self.say = master, boxes, say
         # Every score we put (or took over) somewhere: anything else there isn't ours to replace.
         master.db.execute("CREATE TABLE IF NOT EXISTS placed (box TEXT, piece TEXT, score TEXT, PRIMARY KEY (box, piece, score))")
+        # Every incoming version taken: one that couldn't be removed there is not taken again, over a repair of ours.
+        master.db.execute("CREATE TABLE IF NOT EXISTS arrived (file TEXT PRIMARY KEY)")
         self.taken: dict[str, dict[str, str]] = {b.name: {} for b in boxes}  # tap files taken in, by their look
         self.there: dict[tuple[str, str], tuple[str, bytes]] = {}            # (box, file) -> its look, its bytes
         self.handed: dict[tuple[str, str], str] = {}                         # (box, piece) -> the manifest there
         self.contact: dict[str, float] = {}
         self.built: dict[str, tuple[tuple, bytes, dict]] = {}
         self.told: dict[tuple[str, str], str] = {}
+        self.changed: dict[tuple[str, str], int] = {}                        # (box, piece) -> rounds in a row
+        self.known: set[str] = set()                                         # boxes whose manifests fit this list
+        self.numbers: dict[tuple[str, str], tuple[str, str, str, int]] = {}  # (box, manifest) -> its look, piece, list, number
 
     def tell(self, box, what: str, line: str) -> None:
         """Said once, and again only when it changes."""
-        if self.told.get((box.name, what)) != line:
-            self.told[box.name, what] = line
-            self.note(box, line)
+        name = getattr(box, "name", box)
+        if self.told.get((name, what)) != line:
+            self.told[name, what] = line
+            self.note(name, line)
 
     def note(self, box, line: str) -> None:
-        self.say(f"{datetime.now():%Y-%m-%d %H:%M:%S} {box.name}: {line}")
+        self.say(f"{datetime.now():%Y-%m-%d %H:%M:%S} {getattr(box, 'name', box)}: {line}")
 
     def build(self, piece: str) -> tuple[bytes, dict]:
         """The score and its manifest; made again only when something about the piece changed."""
@@ -303,7 +322,7 @@ class Sync:
         for rel, raw in sorted(box.read(taps).items()):
             try:
                 tap = json.loads(raw)
-            except ValueError:
+            except (ValueError, RecursionError):
                 tap = raw.decode("utf-8", "replace")
             answer = self.master.receive(tap, ahead)
             if answer == "refused":  # looked at again each round: it may be for a piece that is still to come
@@ -316,25 +335,29 @@ class Sync:
             self.new_version(box, rel, Path(rel).name.rsplit(".", 2)[0], box.read([rel])[rel])
 
     def new_version(self, box, rel: str, piece: str, data: bytes) -> None:
-        try:
-            if piece in self.master.pieces():
-                self.master.put(piece, data, f"{box.name} incoming")
-            else:
-                self.master.start(piece, data, f"{box.name} incoming")
-            self.note(box, f"a new version of {piece}")
-        except ValueError as err:
-            if not self.keep_aside(piece, data, f"{box.name} incoming"):
-                self.tell(box, rel, f"{rel} can't be read: {err}")
-                return
-            self.note(box, f"a new version of {piece} is kept, and waits for us: {err}")
+        file, source, db = f"{box.name} {rel} {sha(data)}", f"{box.name} incoming", self.master.db
+        if not db.execute("SELECT 1 FROM arrived WHERE file = ?", (file,)).fetchone():
+            lines = [f"a new version of {piece}"]
+            try:
+                with self.master.writing():
+                    if piece in self.master.pieces():
+                        lines += [f"{piece}: not taken from the new version: {what}" for what in self.master.put(piece, data, source)]
+                    else:
+                        self.master.start(piece, data, source, box.name)
+                    db.execute("INSERT INTO arrived VALUES (?)", (file,))
+            except ValueError as err:
+                lines = [f"a new version of {piece} is kept, and waits for us: {err}"]
+                try:
+                    with self.master.writing():
+                        self.master.register(piece, data, source)
+                        db.execute("INSERT INTO arrived VALUES (?)", (file,))
+                except (ValueError, KeyError):
+                    self.tell(box, rel, f"{rel} can't be read: {err}")
+                    return
+            for line in lines:
+                self.note(box, line)
+        box.write(kept_name(f"{piece}.musicxml"), data)  # with whatever in it wasn't taken
         box.remove([rel])
-
-    def keep_aside(self, piece: str, data: bytes, source: str) -> bool:
-        try:
-            self.master.register(piece, data, source)
-            return True
-        except (ValueError, KeyError):
-            return False
 
     # --- from the list to a box ---
 
@@ -354,51 +377,58 @@ class Sync:
 
     def new_pieces(self, box, look: dict[str, str]) -> None:
         """A score the list has never heard of is a new piece, unless it is a mix: that is that computer's own."""
-        scores = {r[:-len(".musicxml")]: r for r in look if r.endswith(".musicxml") and "/" not in r and ".pre-" not in r}
-        unknown = sorted(scores.keys() - set(self.master.pieces()))
-        if not unknown:
-            return
         try:
-            mixes = {m["file"] for m in json.loads(box.read(["mixes.json"])["mixes.json"]).values()} if "mixes.json" in look else set()
-        except (ValueError, KeyError, TypeError, AttributeError):
-            self.tell(box, "mixes", "mixes.json can't be read, so no new piece was taken in")
+            scores = pieces_of(look, box.read(["mixes.json"])["mixes.json"] if "mixes.json" in look else None)
+        except ValueError as err:
+            self.tell(box, "mixes", f"no new piece was taken in: {err}")
             return
-        for piece in unknown:
-            if scores[piece] in mixes or piece.endswith("-my-mix"):
-                continue
+        for piece in sorted(scores.keys() - set(self.master.pieces())):
             try:
-                self.master.start(piece, self.file_there(box, scores[piece], look), f"{box.name} new")
+                self.master.start(piece, self.file_there(box, scores[piece], look), f"{box.name} new", box.name)
                 self.note(box, f"a new piece, {piece}")
-            except ValueError as err:
+            except (ValueError, OSError) as err:
                 self.tell(box, piece, f"{piece} can't be taken in: {err}")
 
-    def hand_over(self, box, look: dict[str, str], still: bool, pieces: list[str] | None = None) -> None:
-        for piece in pieces or self.master.pieces():
-            data, manifest = self.build(piece)
-            rel, text = f"{piece}.musicxml", json.dumps(manifest, sort_keys=True)
-            name = f"master/{piece}.{manifest['score'][:16]}.json"
-            was = self.file_there(box, rel, look)
-            if was is not None and was != data and not self.ours(box, piece, was):
-                self.tell(box, piece, f"{piece}: the score there isn't one we built. It was left alone and needs a look (then: take-over {box.name}).")
-                continue
-            if was == data and name in look and self.handed.get((box.name, piece)) == text:
-                continue
-            if was != data and not still:
-                continue  # he is playing: the next pause is time enough
-            # The manifest first: whichever score the app reads next, it can tell which of his taps are in it.
-            box.write(name, text.encode())
-            self.claim(box, piece, manifest["score"])
-            if was != data:
-                try:
-                    box.swap(rel, data, was)
-                except Changed:
-                    continue  # looked at afresh next round
-                if box.read_only and was is not None:
-                    self.vouch(box, piece, was, data)
-            self.handed[box.name, piece] = text
-            # The score before this one may still be on a screen, so its manifest stays; older ones go.
-            keep = {name, f"master/{piece}.{sha(was)[:16]}.json" if was else name}
-            box.remove([r for r in look if r not in keep and re.fullmatch(rf"master/{re.escape(piece)}\.[0-9a-f]{{16}}\.json", r)])
+    def hand_over(self, box, look: dict[str, str], still: bool) -> None:
+        for piece in self.master.pieces():
+            try:
+                still = self.hand_over_one(box, look, still, piece)
+            except (ValueError, KeyError, OSError) as err:
+                self.tell(box, piece, f"{piece} can't be brought there: {err}")
+
+    def hand_over_one(self, box, look: dict[str, str], still: bool, piece: str) -> bool:
+        """`still`: he wasn't playing just now. Returns whether that is still so."""
+        data, manifest = self.build(piece)
+        rel, text = f"{piece}.musicxml", json.dumps(manifest, sort_keys=True)
+        name = f"master/{piece}.{manifest['score'][:16]}.json"
+        was = self.file_there(box, rel, look)
+        if was is not None and was != data and not self.ours(box, piece, was):
+            self.tell(box, piece, f"{piece}: the score there isn't one we built. It was left alone and needs a look (then: take-over {box.name}).")
+            return still
+        if was == data and name in look and self.handed.get((box.name, piece)) == text:
+            return still
+        if was != data and (not still or self.playing()):
+            return False  # the next pause is time enough
+        # The manifest first: whichever score the app reads next, it can tell which of his taps are in it.
+        box.write(name, text.encode())
+        self.claim(box, piece, manifest["score"])
+        if was != data:
+            if box.read_only and was is not None:
+                self.vouch(box, piece, was, data)  # before the swap: a stop in between would lose it
+            try:
+                box.swap(rel, data, was)
+            except Changed:  # looked at afresh next round
+                self.changed[box.name, piece] = self.changed.get((box.name, piece), 0) + 1
+                if self.changed[box.name, piece] >= CHANGED_ROUNDS:
+                    self.tell(box, piece, f"{piece} can't be replaced there: each time it isn't the file we just looked at, or it can't be copied")
+                return still
+        self.changed.pop((box.name, piece), None)
+        self.told.pop((box.name, piece), None)
+        self.handed[box.name, piece] = text
+        # The score before this one may still be on a screen, so its manifest stays; older ones go.
+        keep = {name, f"master/{piece}.{sha(was)[:16]}.json" if was else name}
+        box.remove([r for r in look if r not in keep and re.fullmatch(rf"master/{re.escape(piece)}\.[0-9a-f]{{16}}\.json", r)])
+        return still
 
     @staticmethod
     def vouch(box, piece: str, was: bytes, data: bytes) -> None:
@@ -408,17 +438,56 @@ class Sync:
             line = {"kind": "fingered", "request": "score_sync", "before": sha(was), "after": sha(data), "id": str(uuid.uuid4()),
                     "origin": "solace", "ts": int(time.time() * 1000)}
             text = log.read_bytes()
+            if f'"before": "{sha(was)}", "after": "{sha(data)}"'.encode() in (text.splitlines() or [b""])[-1]:
+                return  # said already, and then the score couldn't be replaced
             with log.open("ab") as f:
                 f.write((b"" if not text or text.endswith(b"\n") else b"\n") + json.dumps(line).encode() + b"\n")
 
     # --- a round ---
 
+    def from_before(self, box, look: dict[str, str]) -> bool:
+        """Whether that box has a later score of ours than this list knows of: an older copy of the list was put
+        back, and nobody said so. Its numbers would be given out twice."""
+        if box.name in self.known:
+            return False
+        new = [r for r in look if MANIFEST.fullmatch(r) and self.numbers.get((box.name, r), ("",))[0] != look[r]]
+        for rel, raw in box.read(new).items():
+            try:
+                m = json.loads(raw)
+                self.numbers[box.name, rel] = (look[rel], str(m["piece"]), str(m["master"]), int(m["number"]))
+            except (ValueError, KeyError, TypeError):
+                self.numbers[box.name, rel] = (look[rel], "", "", 0)
+        mine, last = self.master.ids[-1], dict(self.master.db.execute("SELECT piece, max(n) FROM edits GROUP BY piece").fetchall())
+        if any(name == box.name and master == mine and number > last.get(piece, 0) for (name, _), (_, piece, master, number) in self.numbers.items()):
+            return True
+        self.known.add(box.name)
+        return False
+
     def round(self) -> dict[str, bool]:
         """One look at each box; which of them were reached."""
+        try:
+            done = self._round()
+            self.told.pop(("list", "error"), None)
+            return done
+        except sqlite3.Error as err:
+            self.tell("list", "error", f"can't be used now, and nothing more was done: {err}")
+            return {box.name: False for box in self.boxes}
+
+    def _round(self) -> dict[str, bool]:
         looks: dict[str, dict[str, str] | None] = {}
-        for box in self.boxes:  # every box's taps first, so what is handed over has them all
+        for box in self.boxes:
             try:
                 looks[box.name] = box.look()
+                if self.from_before(box, looks[box.name]):
+                    self.tell("list", "before", f"an older copy of the list was put back: {box.name} has later scores. Nothing moves until: score_master.py restored")
+                    return {b.name: False for b in self.boxes}
+            except (Away, OSError) as err:
+                looks[box.name] = None
+                self.tell(box, "away", f"not reached ({err})")
+        for box in self.boxes:  # every box's taps first, so what is handed over has them all
+            if looks[box.name] is None:
+                continue
+            try:
                 self.take_in(box, looks[box.name])
                 self.new_pieces(box, looks[box.name])
                 self.told.pop((box.name, "away"), None)
@@ -439,20 +508,27 @@ class Sync:
                 self.tell(box, "away", f"lost on the way ({err})")
         return {name: look is not None for name, look in looks.items()}
 
-    def take_over(self, name: str) -> int:
+    def take_over(self, name: str, anyway: tuple[str, ...] = ()) -> int:
         """From now on, files there that we didn't build may be replaced: each is in the list, and kept beside it first."""
         box = next(b for b in self.boxes if b.name == name)
         look, count = box.look(), 0
         for piece in self.master.pieces():
-            was = self.file_there(box, f"{piece}.musicxml", look)
-            data, _ = self.build(piece)
-            if was is None or was == data or self.ours(box, piece, was):
+            try:
+                was = self.file_there(box, f"{piece}.musicxml", look)
+                data, manifest = self.build(piece)
+                if was is None or was == data or self.ours(box, piece, was):
+                    continue
+                ours, theirs = Sheet(data), Sheet(was)
+                same = notes_hash(was) == manifest["notes"]
+                to = {n.key: n.key for n in ours.notes} if same else match(ours, theirs)
+                other = {(to.get(key), kind, value) for (key, kind), value in ours.marks().items()} ^ {(*at, value) for at, value in theirs.marks().items()}
+                if not same:
+                    self.master.register(piece, was, f"{name} waiting")
+            except (ValueError, OSError) as err:
+                self.note(box, f"{piece} was left alone: {err}")
                 continue
-            ours, theirs = Sheet(data).marks(), Sheet(was).marks()
-            if notes_hash(was) != self.master.head(piece):
-                self.keep_aside(piece, was, f"{name} waiting")
-            if sorted(ours.values()) != sorted(theirs.values()) or notes_hash(was) == self.master.head(piece) and ours != theirs:
-                self.note(box, f"{piece} has other marks there, so it was left alone: {sorted(set(ours.items()) ^ set(theirs.items()))[:6]}")
+            if other and piece not in anyway:
+                self.note(box, f"{piece} was left alone: it has other marks there, or some whose note we can't tell: {sorted(other, key=str)[:6]}")
                 continue
             self.claim(box, piece, sha(was))
             count += 1
@@ -463,7 +539,7 @@ class Sync:
 def shadow(master: Master, box, out: Path, say=print) -> int:
     """The week beside the live files: what the Mac's own scores say, taken in and built here. Only reads there."""
     look = box.look()
-    rels = {r[:-len(".musicxml")]: r for r in look if r.endswith(".musicxml") and "/" not in r and ".pre-" not in r and "-my-mix" not in r}
+    rels = pieces_of(look, box.read(["mixes.json"])["mixes.json"] if "mixes.json" in look else None)
     files = box.read(list(rels.values()))
     out.mkdir(parents=True, exist_ok=True)
     new = edits = 0
@@ -475,7 +551,7 @@ def shadow(master: Master, box, out: Path, say=print) -> int:
                 master.start(piece, data, "mac")
                 new += 1
             else:
-                edits += master.observe(piece, data, "mac-file")
+                edits += master.observe(piece, data, "mac")
             built = master.build(piece)
             (out / rel).write_bytes(built)
             if Sheet(built).marks() != Sheet(data).marks() or notes_hash(built) != notes_hash(data):
@@ -514,9 +590,12 @@ def main(argv=None) -> int:
     sub = ap.add_subparsers(dest="what", required=True)
     sub.add_parser("run")
     sub.add_parser("once")
-    sub.add_parser("take-over").add_argument("box", choices=["mac", "pc", "library"])
+    over = sub.add_parser("take-over")
+    over.add_argument("box", choices=["mac", "pc", "library"])
+    over.add_argument("--anyway", action="append", default=[], metavar="PIECE")
     sub.add_parser("shadow").add_argument("out", type=Path)
     args = ap.parse_args(argv)
+    sys.stdout.reconfigure(errors="backslashreplace")  # no name of a piece may stop it
     host, library = localcfg.get("pinocchio_host", "PINOCCHIO_HOST"), localcfg.get("library", "MIDITUTOR_LIBRARY")
     if args.db is None or not host or not library:
         ap.error("score_master (or --db), pinocchio_host and library belong in scripts/local_config.json")
@@ -531,7 +610,7 @@ def main(argv=None) -> int:
     sync = Sync(master, [mac(host), Folder("pc", Path.home() / "MidiTutor Pieces", token=token), Folder("library", Path(library), read_only=True)],
                 lambda line: print(line, flush=True))
     if args.what == "take-over":
-        sync.take_over(args.box)
+        sync.take_over(args.box, tuple(args.anyway))
         return 0
     beat = db.with_suffix(".beat.json")  # what a watcher outside this process looks at
     reached_at: dict[str, float] = {}

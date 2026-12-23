@@ -128,6 +128,16 @@ describe('what he sees', () => {
     expect(marks((await seen()).musicxml)).toEqual(['60 3']);
   });
 
+  it('on a score the list did not build his tap stays on screen, whatever the list has', async () => {
+    const tap = await edits.add('tiny', on, [tapMark(C, '4')]);
+    await put(setMarks(PLAIN, [{ target: C, mark: '4' }], impl).xml, { got: tap.marks.map((m) => m.id), number: 5 });
+    await fs.writeFile(path.join(dir, 'tiny.musicxml'), `${PLAIN}\n`); // put there by hand
+    const piece = await seen();
+    expect(marks(piece.musicxml)).toEqual(['60 4']);
+    expect(piece.edits).toMatchObject({ master: '', number: 0, waiting: [] });
+    expect(await edits.state()).toMatchObject({ unsent: 0 }); // the list has it all the same
+  });
+
   it('a mark he took away stays away until the score lacks it too', async () => {
     const fingered = setMarks(PLAIN, [{ target: C, mark: '3' }, { target: E, mark: 'hold' }], impl).xml;
     await put(fingered);
@@ -191,6 +201,26 @@ describe('keeping and clearing', () => {
     await put(PLAIN, { got: [...a.marks, ...c.marks].map((m) => m.id) });
     expect(await edits.purge()).toBe(1);
     expect((await edits.taps()).taps.map((t) => t.id)).toEqual([b.id, c.id]);
+  });
+
+  it('an old edit left waiting never undoes a newer tap, and taking it in twice is taking it in once', async () => {
+    const minuteAgo = Date.now() - 60_000;
+    const left = JSON.stringify([
+      { ...C, stem: 'tiny', digit: '2', at: minuteAgo }, { ...C, stem: 'tiny', digit: '1', at: minuteAgo }, { ...E, stem: 'tiny', digit: '5', at: minuteAgo },
+      { ...E, stem: 'tiny', digit: '3', at: minuteAgo },
+    ]);
+    const queue = new UnsavedQueue(path.join(dir, 'unsaved-edits.json'), () => dir);
+    await put(PLAIN);
+    await edits.add('tiny', on, [tapMark(C, '4')]);
+    for (let i = 0; i < 2; i++) { // the second time as after a stop before the queue was cleared
+      await fs.writeFile(path.join(dir, 'unsaved-edits.json'), left);
+      const app = new ScoreEdits(() => dir, 'mac');
+      await app.adopt(queue, await queue.stems());
+      const { taps } = await app.taps();
+      expect(taps).toHaveLength(5);
+      expect(taps.map((t) => t.counter).sort((a, b) => a - b).slice(0, 4)).toEqual([0, 1, 2, 3].map((n) => minuteAgo + n));
+      expect(marks((await seen()).musicxml)).toEqual(['60 4', '64 3']);
+    }
   });
 
   it('edits the old way of saving left behind become taps, stale ones too', async () => {

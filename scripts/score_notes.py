@@ -53,7 +53,10 @@ def notes_hash(data: bytes) -> str:
     parser.StartElementHandler = start
     parser.EndElementHandler = lambda _name: stack.pop()
     parser.CharacterDataHandler = text
-    parser.Parse(data, True)
+    try:
+        parser.Parse(data, True)
+    except expat.ExpatError as err:
+        raise ValueError(f"not a whole score: {err}") from err
 
     def quoted(value):
         return json.dumps(value, ensure_ascii=False)
@@ -117,7 +120,10 @@ class Sheet:
     def __init__(self, data: bytes):
         found = DOCTYPE_RE.search(_document_text(data))
         self.doctype = found.group(0) if found else None
-        self.root = ET.fromstring(data, ET.XMLParser(target=ET.TreeBuilder(insert_comments=True, insert_pis=True)))
+        try:
+            self.root = ET.fromstring(data, ET.XMLParser(target=ET.TreeBuilder(insert_comments=True, insert_pis=True)))
+        except ET.ParseError as err:
+            raise ValueError(f"not a whole score: {err}") from err
         if _name(self.root) != "score-partwise":
             raise ValueError("expected score-partwise")
         parts = _children(self.root, "part")
@@ -304,19 +310,25 @@ def _by_bar(old: Sheet, new: Sheet) -> list[tuple[Note, Note]]:
     if len(old.bars) != len(new.bars):
         return []
     was, now = _in_bars(old), _in_bars(new)
-    print_of = [[tuple((n.staff, n.onset, n.midi, n.length) for n in bar) for bar in side] for side in (was, now)]
-    changed = [i for i, (a, b) in enumerate(zip(*print_of)) if a != b]
+    prints = [[[(n.staff, n.onset, n.midi, n.length) for n in bar] for bar in side] for side in (was, now)]
+    # Each hand by itself as well: one that stayed as it was would hide that the other one moved.
+    for staff in (None, *{n.staff for n in old.notes + new.notes}):
+        if _moved(*([[n for n in bar if staff in (None, n[0])] for bar in side] for side in prints)):
+            return []
+    return [pair for a, b in zip(was, now) for pair in _by_staff(a, b)]
+
+
+def _moved(was: list[list], now: list[list]) -> bool:
+    """Whether some bar may have gone to another place."""
+    changed = [i for i, (a, b) in enumerate(zip(was, now)) if a != b]
 
     def alike(i, j):
-        return sum((Counter(print_of[0][i]) & Counter(print_of[1][j])).values())
+        return sum((Counter(was[i]) & Counter(now[j])).values())
 
     # A bar that looks as much like another as like its own was moved, not corrected, or nobody can tell. Better one
     # refusal too many than a finger on another bar's note.
-    if any(j != i and alike(i, j) >= max(alike(i, i), 1) for i in changed for j in changed):
-        return []
-    if any(alike(j, i) > alike(i, i) for i in changed for j in (i - 1, i + 1) if 0 <= j < len(was)):
-        return []
-    return [pair for a, b in zip(was, now) for pair in _by_staff(a, b)]
+    return (any(j != i and alike(i, j) >= max(alike(i, i), 1) for i in changed for j in changed)
+            or any(alike(j, i) > alike(i, i) for i in changed for j in (i - 1, i + 1) if 0 <= j < len(was)))
 
 
 def match(old: Sheet, new: Sheet) -> dict[str, str]:
