@@ -83,3 +83,13 @@ def test_what_was_put_there_is_remembered_for_review_and_sync(boxes):
     push_repair.push(library, "8380", box, undo=True)
     assert base.read_bytes() == b"old same"
     assert sorted(p.read_bytes() for p in sent.iterdir()) == [b"new same", b"old same"]
+
+
+def test_no_repair_is_pushed_when_the_scores_are_built_from_the_list(boxes):
+    """#8543"""
+    library, box = boxes
+    before = {p.name: p.read_bytes() for p in box.glob("*.musicxml")}
+    (library / "master").mkdir()
+    with pytest.raises(SystemExit, match="built from the list"):
+        run(boxes, "--go")
+    assert {p.name: p.read_bytes() for p in box.glob("*.musicxml")} == before

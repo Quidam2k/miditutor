@@ -372,8 +372,8 @@ class Sync:
             except ValueError as err:
                 self.tell(box, piece, f"{piece} can't be taken in: {err}")
 
-    def hand_over(self, box, look: dict[str, str], still: bool) -> None:
-        for piece in self.master.pieces():
+    def hand_over(self, box, look: dict[str, str], still: bool, pieces: list[str] | None = None) -> None:
+        for piece in pieces or self.master.pieces():
             data, manifest = self.build(piece)
             rel, text = f"{piece}.musicxml", json.dumps(manifest, sort_keys=True)
             name = f"master/{piece}.{manifest['score'][:16]}.json"

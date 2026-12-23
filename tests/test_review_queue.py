@@ -426,6 +426,76 @@ def test_apply_does_not_wait_behind_a_running_check(lib):
     assert rq.run_apply(lib, SLUG, record["id"])[0] == 0
 
 
+# ---- the scores built from the list (#8543) ---------------------------------------------------
+
+@pytest.fixture
+def listed(lib, tmp_path_factory, monkeypatch):
+    from score_master import Master
+    from score_sync import Folder, Sync
+    db = tmp_path_factory.mktemp("list") / "list.db"
+    monkeypatch.setenv("MIDITUTOR_SCORE_MASTER", str(db))
+    score = lib / f"{SLUG}.musicxml"
+    master = Master(db)
+    master.start(SLUG, score.read_bytes(), "library")
+    sync = Sync(master, [Folder("library", lib, read_only=True)], lambda line: None)
+    sync.hand_over(sync.boxes[0], sync.boxes[0].look(), True)
+    assert (lib / "master").is_dir()
+    yield master
+    master.db.close()
+
+
+def _tap(master, value, note):
+    bar, staff, onset, midi = note
+    master.receive({"id": f"t{value}", "piece": SLUG, "notes": master.head(SLUG), "device": "mac", "counter": int(value or 0) + 1, "made": 1,
+                    "master": master.ids[-1], "seen": 0, "marks": [{"id": f"t{value}/0", "kind": "finger", "value": value, "measure": bar,
+                                                                    "staff": staff, "onset": onset, "midi": midi}]})
+
+
+def test_a_fix_goes_through_the_list_and_keeps_his_finger(lib, listed, capsys):
+    from score_notes import Sheet
+    score = lib / f"{SLUG}.musicxml"
+    record = rq.run_propose(lib, SLUG, MARK, "m", 5, caller=_fake(FIX))[1]["proposal"]
+    changed = Sheet((lib / record["proposed"]).read_bytes())
+    was = Sheet(score.read_bytes())
+    old = next(n for n in was.notes if n.key not in changed.at)  # the very note that is corrected
+    _tap(listed, "4", (old.bar, old.staff, float(old.onset), float(old.midi)))  # not in the library's copy yet
+    assert rq.main(["apply", "--library", str(lib), SLUG, record["id"]]) == 0
+    result = _last_json(capsys)
+    assert result["before"] != result["after"] == _sha(score)
+    now = Sheet(score.read_bytes())
+    assert [n.key for n in now.notes] == [n.key for n in changed.notes]
+    [(key, value)] = [(n.key, n.finger) for n in now.notes if n.finger]
+    assert value == "4" and key not in was.at
+    assert b"mt-" not in score.read_bytes() and not list(lib.glob("*.orig"))
+    assert listed.build(SLUG) == score.read_bytes()
+
+
+def test_a_fix_that_could_lose_a_finger_changes_nothing(lib, listed, capsys, monkeypatch):
+    score = lib / f"{SLUG}.musicxml"
+    record = rq.run_propose(lib, SLUG, MARK, "m", 5, caller=_fake(FIX))[1]["proposal"]
+    import score_master
+    before, head = score.read_bytes(), listed.head(SLUG)
+    monkeypatch.setattr(score_master, "match", lambda old, new: {})
+    first = listed.sheet(SLUG, head).notes[0]
+    _tap(listed, "2", (first.bar, first.staff, float(first.onset), float(first.midi)))
+    assert rq.main(["apply", "--library", str(lib), SLUG, record["id"]]) == 2
+    assert "Nothing was changed" in _last_json(capsys)["error"]
+    assert score.read_bytes() == before and listed.head(SLUG) == head
+
+
+def test_a_fix_waits_when_the_list_is_ahead_or_gone(lib, listed, capsys, monkeypatch):
+    score = lib / f"{SLUG}.musicxml"
+    record = rq.run_propose(lib, SLUG, MARK, "m", 5, caller=_fake(FIX))[1]["proposal"]
+    before = score.read_bytes()
+    other = listed.get(SLUG).replace(b"<octave>6</octave>", b"<octave>3</octave>")
+    listed.put(SLUG, other, "someone")
+    assert rq.main(["apply", "--library", str(lib), SLUG, record["id"]]) == 5
+    monkeypatch.setenv("MIDITUTOR_SCORE_MASTER", str(lib / "nowhere.db"))
+    assert rq.main(["apply", "--library", str(lib), SLUG, record["id"]]) == 2
+    assert not (lib / "nowhere.db").exists() and score.read_bytes() == before
+    capsys.readouterr()
+
+
 # ---- needs us (#5729) ----------------------------------------------------------------------
 
 def test_needs_us_lists_once_with_page_line_bar_and_notifies(lib):

@@ -104,6 +104,8 @@ def remember(library: Path, box, source: Path, replaced: Path, name: str) -> Non
 
 
 def push(library: Path, tag: str, box, undo: bool = False) -> int:
+    if (library / "master").is_dir():
+        raise SystemExit("The scores are built from the list now (#8543): use score_master.py get and put.")
     skipped = 0
     for name, what in plan(library, tag, box, undo):
         if what == "push":

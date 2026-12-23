@@ -612,6 +612,57 @@ def run_apply(library, slug, pid):
         return error.code, {"ok": False, "error": error.message}
 
 
+STALE = "The score changed since this was checked."
+
+
+def _fix(score_path, edits, folder):
+    edits_file = folder / f".apply-{uuid.uuid4().hex}.json"
+    out, err = io.StringIO(), io.StringIO()
+    try:
+        edits_file.write_text(json.dumps({"edits": edits}), encoding="utf-8")
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = omr_fix.main([str(score_path), str(edits_file)])
+    finally:
+        edits_file.unlink(missing_ok=True)
+    if code != 0:
+        raise QueueError(2, err.getvalue().strip() or "The edits couldn't be applied.")
+    return [line for line in out.getvalue().splitlines() if line.strip()]
+
+
+def _fix_in_list(library, slug, score_path, edits):
+    """#8543: the scores are built from the list of his fingers and ties, so a fix goes in there. The library gets its
+    copy at once; the other computers get theirs from score_sync.py."""
+    from score_master import Master, Refused
+    from score_notes import notes_hash
+    from score_sync import Folder, Sync
+    db = localcfg.get("score_master", "MIDITUTOR_SCORE_MASTER")
+    if not db or not Path(db).is_file():
+        raise QueueError(2, "Nothing was changed: the list of your fingers and ties wasn't found. This one needs us.")
+    master = Master(db)
+    try:
+        if slug not in master.pieces():
+            raise QueueError(2, "Nothing was changed: this piece isn't in the list of scores yet. Try again in a minute.")
+        if notes_hash(score_path.read_bytes()) != master.head(slug):
+            raise QueueError(5, STALE)
+        with tempfile.TemporaryDirectory() as folder:
+            work = Path(folder) / score_path.name
+            work.write_bytes(master.get(slug))
+            lines = _fix(work, edits, Path(folder))
+            try:
+                lines += [f"not taken: {line}" for line in master.put(slug, work.read_bytes(), "review")]
+            except Refused as error:
+                print(f"list: {error}", file=sys.stderr)
+                raise QueueError(2, "Nothing was changed: with this fix we can't be sure where your fingers and ties go. "
+                                    "This one needs us.")
+        box = Folder("library", library, read_only=True)
+        Sync(master, [box], lines.append).hand_over(box, box.look(), True, [slug])
+        if notes_hash(score_path.read_bytes()) != master.head(slug):
+            raise QueueError(2, "The fix is kept, but this copy of the score isn't updated yet. Look again in a minute.")
+        return lines
+    finally:
+        master.db.close()
+
+
 def _apply(library, slug, pid):
     _check_ids(slug, pid, "proposal")
     score_path = _score_path(library, slug)
@@ -625,19 +676,12 @@ def _apply(library, slug, pid):
             raise QueueError(5, "That proposal can't be applied.")
         before = _sha(score_path)
         if before != record.get("base_sha256"):
-            raise QueueError(5, "The score changed since this was checked.")
-        edits_file = proposals / f".apply-{uuid.uuid4().hex}.json"
-        out, err = io.StringIO(), io.StringIO()
-        try:
-            edits_file.write_text(json.dumps({"edits": record.get("edits")}), encoding="utf-8")
-            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-                code = omr_fix.main([str(score_path), str(edits_file)])
-        finally:
-            edits_file.unlink(missing_ok=True)
-        if code != 0:
-            raise QueueError(2, err.getvalue().strip() or "The edits couldn't be applied.")
+            raise QueueError(5, STALE)
+        if (library / "master").is_dir():
+            lines = _fix_in_list(library, slug, score_path, record.get("edits"))
+        else:
+            lines = _fix(score_path, record.get("edits"), proposals)
         after = _sha(score_path)
-        lines = [line for line in out.getvalue().splitlines() if line.strip()]
         stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         entry = (f"{stamp} accept proposal={pid} mark={record.get('mark')} bar={record.get('measure')} "
                  f"{before[:12]} -> {after[:12]}\n" + "".join(f"  {line}\n" for line in lines))

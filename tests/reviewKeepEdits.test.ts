@@ -89,6 +89,45 @@ afterEach(async () => {
   for (const d of [lib, pin]) await rm(d, { recursive: true, force: true });
 });
 
+describe.runIf(existsSync(PYTHON))('scores built from the list (#8543)', () => {
+  const macLog = () => path.join(pin, 'review/tiny.events.jsonl');
+  const listed = async () => {
+    for (const d of [lib, pin]) await mkdir(path.join(d, 'master'));
+  };
+  const round = async () => {
+    await desk.pull();
+    await desk.pushDirty();
+  };
+
+  it('Review writes no score, here or on the Mac, and its marks wait until the same score is there', async () => {
+    await setup(score({ e4: finger('2') }), score());
+    await listed();
+    // An old line about a tie he later said no to: the list knows, and it is not put in again.
+    await mirror.append('tiny', { kind: 'mark', system: 1, measure: 1 });
+    await writeFile(outboxFile(), `${JSON.stringify({ slug: 'tiny', id: 'old-tap', ts: 5, kind: 'fingering', ...a4, digit: 'hold' })}\n`, { flag: 'a' });
+    await desk.append('tiny', { kind: 'mark', system: 1, measure: 2, note: 'from the desk' });
+    await round();
+    expect(await read(libScore())).toBe(score({ e4: finger('2') }));
+    expect(await read(macScore())).toBe(score());
+    expect(await read(macLog())).not.toContain('from the desk');
+    expect(await why()).toMatch(/on its way to the piano Mac/);
+    expect((await desk.piece('tiny')).events.map((e) => e.kind)).not.toContain('fingered');
+    // The list has brought the score there.
+    await writeFile(macScore(), await readFile(libScore()));
+    await round();
+    expect(await read(macLog())).toContain('from the desk');
+    expect(await why()).toBe('');
+    expect(existsSync(path.join(lib, 'review', 'mac-base'))).toBe(false);
+  });
+
+  it('a finger sent to Review is refused aloud, not logged and forgotten', async () => {
+    await setup(score(), score());
+    await listed();
+    await expect(desk.append('tiny', { kind: 'fingering', ...a4, digit: '3' })).rejects.toThrow(/Not saved here/);
+    expect((await desk.piece('tiny')).events.map((e) => e.kind)).not.toContain('fingering');
+  });
+});
+
 describe.runIf(existsSync(PYTHON))('a score on the Mac is never replaced while it has something this copy lacks (#8535)', () => {
   beforeEach(() => setup(score(), score()));
 
@@ -679,6 +718,18 @@ chmod +x '${posix(bin)}/ssh' '${posix(bin)}/scp'`]);
       encoding: 'utf8',
     });
   };
+
+  it('sync_pieces.sh carries no score when they are built from the list (#8543), but the rest goes', async () => {
+    await mkdir(path.join(lib, 'master'));
+    const before = await read(file());
+    await writeFile(libScore(), score({ g: 'F' }));
+    await writeFile(path.join(lib, 'versions.json'), '{"new":1}');
+    await writeFile(path.join(path.dirname(file()), 'from-the-mac.musicxml'), score());
+    sync();
+    expect(await read(file())).toBe(before);
+    expect(existsSync(path.join(lib, 'from-the-mac.musicxml'))).toBe(false);
+    expect(await read(path.join(path.dirname(file()), 'versions.json'))).toBe('{"new":1}');
+  });
 
   it('sync_pieces.sh leaves a Mac score with changes we never took in, though ours is newer', async () => {
     await writeFile(file(), score({ a4: HOLD }));

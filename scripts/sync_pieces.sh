@@ -35,12 +35,15 @@ SOLACE_PIECES=${SOLACE_PIECES-$HOME/MidiTutor Pieces}
 
 shopt -s nullglob nocaseglob
 files=()
+listed=0
+[[ -d "$LIBRARY/master" ]] && listed=1  # #8543: the scores are built from the list, and score_sync.py brings them
 for f in "$LIBRARY"/*.musicxml "$LIBRARY"/*.mxl; do
+  (( listed )) && [[ $f == *.musicxml ]] && continue
   # Backups (*.pre-annotate.musicxml from annotate_scan.py, *.pre-<fix>.musicxml from hand fixes) are not pieces.
   # *-my-mix files are made on each box (mixes.json, #9627): never copied, so his own survives.
   [[ $f == *.pre-* || $f == *-my-mix.* ]] || files+=("$f")
 done
-(( ${#files[@]} )) || { echo "No scores in $LIBRARY." >&2; exit 1; }
+(( listed || ${#files[@]} )) || { echo "No scores in $LIBRARY." >&2; exit 1; }
 for extra in trust.json versions.json added.json; do
   [[ -f "$LIBRARY/$extra" ]] && files+=("$LIBRARY/$extra")
 done
@@ -71,6 +74,7 @@ if [[ -n $PINOCCHIO_HOST ]]; then
   mapfile -t theirs < "$list"
   for name in "${theirs[@]}"; do
     [[ $name == *.musicxml || $name == *.mxl ]] || continue
+    (( listed )) && [[ $name == *.musicxml ]] && continue
     [[ $name == *.pre-* || $name == *-my-mix.* || $name == *[eE]2[eE]* || $name == *[][*?]* ]] && continue
     [[ -e "$LIBRARY/$name" ]] && continue
     echo "From Pinocchio: $name"

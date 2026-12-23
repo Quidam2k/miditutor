@@ -245,6 +245,8 @@ export class Review {
   }
 
   private scorePath = (slug: string) => path.join(this.cfg.library, `${slug}.musicxml`);
+  /** #8543: the scores here are built from the list of his edits (score_sync.py). Review then writes and sends no score. */
+  private listed = () => existsSync(path.join(this.cfg.library, 'master'));
   private reviewDir = () => path.join(this.cfg.library, 'review');
   private eventsPath = (slug: string) => path.join(this.reviewDir(), `${slug}.events.jsonl`);
   private layoutPath = (slug: string) => path.join(this.reviewDir(), `${slug}.layout.json`);
@@ -610,7 +612,7 @@ export class Review {
     const failed = new Set(piece.events.flatMap((e) => (e.kind === 'request_failed' ? [e.request] : [])));
     // #9988: his fingerings from Pinocchio, each once; one that failed is tried again (#8535).
     const done = new Set(piece.events.flatMap((e) => (e.kind === 'fingered' ? [e.request] : [])));
-    for (const e of piece.events) {
+    for (const e of this.listed() ? [] : piece.events) { // the list has them: put in again, an old one could undo a newer
       if (e.kind === 'fingering' && !done.has(e.id)) await this.applyFingering(slug, e);
     }
     for (const e of orderedRequests(piece.events)) {
@@ -693,6 +695,7 @@ export class Review {
   private async readyFor(slug: string, was: Buffer | null, late: string[]): Promise<{ score: Buffer; was: Buffer | null } | string> {
     // Under the queue, so neither is caught halfway through an edit.
     const [score, events] = await this.serial(async () => [await fs.readFile(this.scorePath(slug)), await this.readEvents(slug)] as const);
+    if (this.listed()) return was?.equals(score) ? { score, was } : 'The newest score is on its way to the piano Mac. Your review marks follow it.';
     if (!was || was.equals(score)) return { score, was };
     if (this.unread) return `${this.unread} Nothing was sent there.`;
     if (this.unknown.has(slug)) return "It has a change from the Mac that this version of Review can't add. Review needs an update.";
@@ -769,7 +772,7 @@ export class Review {
             continue;
           }
         }
-        await this.rememberMac(slug, score, was);
+        if (!this.listed()) await this.rememberMac(slug, score, was);
         this.heldBack.delete(slug);
       }
       if (ready.size) await push([...[...ready.keys()].flatMap((s) => [`review/${s}.layout.json`, `review/${s}.events.jsonl`]), 'trust.json']);
@@ -839,6 +842,7 @@ export class Review {
       const origin = this.mirror ? 'pinocchio' : 'solace';
       const event = { ...input, id: randomUUID(), origin, ts: Date.now() } as ReviewEvent;
       if (event.kind === 'fingering' && !isFingering(input)) throw new Error('bad fingering');
+      if (event.kind === 'fingering' && this.listed()) throw new Error('Not saved here: fingers and ties are kept by the Score tab now.');
       if (event.kind === 'confirm_system') {
         if (!piece.layout?.systems.some((s) => s.index === event.system && s.measures)) {
           throw new Error(`line ${event.system} can't be confirmed: the scan and the score don't line up there`);
