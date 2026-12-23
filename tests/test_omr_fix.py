@@ -391,3 +391,36 @@ def test_fit_pickup_rest_keeps_the_place_of_a_note_after_the_rest():
 def test_fit_pickup_rest_refuses(first, second, backup):
     with pytest.raises(ValueError):
         omr_fix.apply_edits(_root(_pickup(first, second, backup)), [{"op": "fit_pickup_rest", "measure": 1}])
+
+
+HIS = ("<notations><technical><fingering>3</fingering></technical></notations>"
+       '<play><other-play type="miditutor">hold</other-play></play>')
+
+
+def _his_marks(text):
+    """(pitch, finger, tied to the note before) for each note he marked."""
+    out = []
+    for note in _root(text).iter("note"):
+        finger, hold = note.findtext("notations/technical/fingering"), note.findtext("play/other-play")
+        if finger or hold:
+            out.append((note.findtext("pitch/step"), finger, hold))
+    return out
+
+
+def test_a_rebuilt_bar_keeps_his_finger_and_his_tie_mark():
+    text = _score([(_note("C5", 2, 1) + _note("D5", 2, 1).replace("</note>", HIS + "</note>"), _note("C3", 4, 2, voice=5))])
+    root = omr_fix.apply_edits(_root(text), [{"op": "replace_measure", "measure": 1, "staves": {
+        "1": {"1": [{"dur": "1", "notes": ["C5"]}, {"dur": "1", "notes": ["C5"]}, {"dur": "2", "notes": ["D5"]}]},
+        "2": {"5": [{"dur": "4", "notes": ["C3"]}]}}}])
+    assert _his_marks(ET.tostring(root, encoding="unicode")) == [("D", "3", "hold")]
+
+
+def test_a_split_bar_keeps_his_marks_in_both_halves():
+    marked = "".join(_note(p, 2, 1).replace("</note>", HIS + "</note>") for p in ("C5", "D5"))
+    text = _score([(marked, _note("C3", 4, 2, voice=5))])
+
+    def half(note):
+        return {"staves": {"1": {"1": [{"dur": "2", "notes": [note]}]}, "2": {"5": [{"dur": "2", "notes": ["C3"]}]}}}
+
+    root = omr_fix.apply_edits(_root(text), [{"op": "split_measure", "measure": 1, "first": half("C5"), "second": half("D5")}])
+    assert _his_marks(ET.tostring(root, encoding="unicode")) == [("C", "3", "hold"), ("D", "3", "hold")]

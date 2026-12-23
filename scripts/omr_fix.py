@@ -207,24 +207,25 @@ def _fill(measure, staves, divisions):
     measure[index:index] = stream
 
 
-CARRIED = ("tie", "notations", "lyric")
+# play holds his "tie to previous" mark (set_fingering.py): never printed, so no repair can know it is there.
+CARRIED = ("tie", "notations", "lyric", "play")
 
 
-def _pitched(measure):
+def _pitched(*measures):
     """Non-grace pitched notes by staff, in document order."""
     lanes = {}
-    for note in _children(measure, "note"):
+    for note in (note for measure in measures for note in _children(measure, "note")):
         pitch = _note_pitch(note)
         if _child(note, "grace") is None and pitch is not None:
             lanes.setdefault(_text(note, "staff", "1"), []).append((pitch, note))
     return lanes
 
 
-def _carry_marks(old, measure):
-    """Give each rebuilt note the ties, fingering, slurs and lyrics of the old note it replaces.
+def _carry_marks(old, *measures):
+    """Give each rebuilt note the ties, fingering, slurs, lyrics and his tie marks of the old note it replaces.
 
     Notes pair up per staff in order by pitch, so a rhythm-only fix keeps the marks (#9664)."""
-    for staff, notes in _pitched(measure).items():
+    for staff, notes in _pitched(*measures).items():
         previous, start = old.get(staff, []), 0
         for pitch, note in notes:
             match = next((i for i in range(start, len(previous)) if previous[i][0] == pitch), None)
@@ -577,7 +578,7 @@ def apply_edits(root, edits, log=lambda message: None):
                 detail = "removed"
             elif op in {"replace_measure", "split_measure"}:
                 divisions = _divisions(_inherited(root, measure, "divisions"))
-                old = _pitched(measure) if op == "replace_measure" else {}
+                old = _pitched(measure)
                 _fill(measure, edit["staves"] if op == "replace_measure"
                       else edit["first"]["staves"], divisions)
                 if op == "replace_measure":
@@ -585,6 +586,7 @@ def apply_edits(root, edits, log=lambda message: None):
                 if op == "split_measure":
                     second = ET.Element(_tag(measure, "measure"))
                     _fill(second, edit["second"]["staves"], divisions)
+                    _carry_marks(old, measure, second)
                     part.insert(list(part).index(measure) + 1, second)
                     structural = True
                 detail = "replaced" if op == "replace_measure" else "split into two measures"
