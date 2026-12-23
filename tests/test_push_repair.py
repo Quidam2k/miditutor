@@ -78,6 +78,8 @@ def test_what_was_put_there_is_remembered_for_review_and_sync(boxes):
     base = library / "review/mac-base/same.musicxml"
     assert base.read_bytes() == b"new same"
     assert not (library / "review/mac-base/fingered.musicxml").exists()
+    sent = base.parent / "sent"
+    assert [p.read_bytes() for p in sent.iterdir()] == [b"old same"]
     push_repair.push(library, "8380", box, undo=True)
     assert base.read_bytes() == b"old same"
-    assert [p.read_bytes() for p in (base.parent / "sent").iterdir()] == [b"new same"]
+    assert sorted(p.read_bytes() for p in sent.iterdir()) == [b"new same", b"old same"]

@@ -93,15 +93,14 @@ def plan(library: Path, tag: str, box, undo: bool = False) -> list[tuple[str, st
     return out
 
 
-def remember(library: Path, box, source: Path, name: str) -> None:
+def remember(library: Path, box, source: Path, replaced: Path, name: str) -> None:
     """What the box has now (#8535): Review and sync_pieces.sh take any other copy there for his own changes."""
     if box.base:
         base = library / "review" / box.base
         (base / "sent").mkdir(parents=True, exist_ok=True)
-        had = base / name
-        if had.is_file() and md5(had) != md5(source):  # the Mac app can still have that one open: kept, with its time
-            had.replace(base / "sent" / f"{had.stem}.{md5(had)[:8]}{had.suffix}")
-        shutil.copyfile(source, had)
+        # The Mac app can still have the one it replaced open: Review knows those notes were ours.
+        shutil.copyfile(replaced, base / "sent" / f"{Path(name).stem}.{md5(replaced)[:8]}.musicxml")
+        shutil.copyfile(source, base / name)
 
 
 def push(library: Path, tag: str, box, undo: bool = False) -> int:
@@ -109,13 +108,13 @@ def push(library: Path, tag: str, box, undo: bool = False) -> int:
     for name, what in plan(library, tag, box, undo):
         if what == "push":
             backup = name.replace(".musicxml", f".pre-{tag}.musicxml")
-            source = library / (backup if undo else name)
+            source, replaced = library / (backup if undo else name), library / (name if undo else backup)
             if not undo:
                 box.keep(name, backup)
             box.put(source, name)
             if box.md5(name) != md5(source):
                 raise SystemExit(f"{name}: the copy that landed does not match; {backup} on that box has the old one")
-            remember(library, box, source, name)
+            remember(library, box, source, replaced, name)
             layout = f"review/{name.replace('.musicxml', '.layout.json')}"
             kept = f"{layout}.pre-{tag}"
             if undo and box.md5(kept):

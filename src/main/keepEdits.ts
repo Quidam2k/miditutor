@@ -95,6 +95,8 @@ export function notApplied(events: ReviewEvent[]): string | null {
     : 'Review tries again every 2 minutes. If this stays, it needs us.');
 }
 
+const UNREADABLE = 'One of the two copies could not be read: this one needs us, to sort out by hand.';
+
 /** The Mac's copy as it once was, and when. */
 export interface Sent {
   xml: string;
@@ -111,6 +113,8 @@ export interface Sent {
 export function onlyOnMac(mac: string, desk: string, base: Sent | null, sent: Sent[], older: string[], events: ReviewEvent[]): string | null {
   const log = marksInLog(events);
   const notes = contentSha256(mac);
+  // Every way of not knowing holds the piece: only a comparison that ran to its end may let the Mac's copy go.
+  if (!notes || !contentSha256(desk)) return UNREADABLE;
 
   const against = (from: string | null, since: number): string[] => {
     const [there, here, was] = [mac, desk, from].map((x) => (x === null ? null : marksOf(x, XML))) as [NoteMarks, NoteMarks, NoteMarks | null];
@@ -154,10 +158,13 @@ export function onlyOnMac(mac: string, desk: string, base: Sent | null, sent: Se
       if (!least || found.length < least.length) least = found; // the version it differs from least says it best
     }
   } catch {
-    return "One of the two copies could not be read: this one needs us, to sort out by hand.";
+    return UNREADABLE;
   }
-  if (!notes || !least) return "The Mac's copy has notes that match no copy we sent there: this one needs us, to merge it by hand.";
-  return `The two copies differ in something you set: the Mac's has ${some(least)}. Set ${least.length > 1 ? 'each' : 'it'} once more on the Mac, the way you want it.`;
+  if (!least) return "The Mac's copy has notes that match no copy we sent there: this one needs us, to merge it by hand.";
+  const differ = `The two copies differ in something you set: the Mac's has ${some(least)}.`;
+  // With other notes here, the one he set may have moved or gone: setting it again might not reach it.
+  if (!same(desk)) return `${differ} The notes were corrected here as well, so this one needs us.`;
+  return `${differ} Set ${least.length > 1 ? 'each' : 'it'} once more on the Mac, the way you want it.`;
 }
 
 /** The first few of a list, for one line on screen. */

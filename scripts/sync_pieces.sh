@@ -92,39 +92,41 @@ to_mac() { scp -p "$1" "${PINOCCHIO_HOST}:$DEST/$2"; }
 on_solace() { (cd "$SOLACE_PIECES" && md5() { md5sum < "$2" | cut -d' ' -f1; } && eval "$1"); }
 to_solace() { cp -p "$1" "$SOLACE_PIECES/$2"; }
 
-# known_copy <base folder> <name> <md5>: is that still the version last put there (or repaired from)?
+# known_copy <base folder> <name> <md5>: is that still the version last put there (or repaired from)? $match is our copy of it.
 known_copy() {
   local g from=("$1/$2")
   [[ -f $1/$2 ]] || from=("$LIBRARY/${2%.*}".pre-*)
   for g in "$LIBRARY/$2" "${from[@]}"; do
-    [[ -f $g && $(md5sum < "$g") == "$3 "* ]] && return 0
+    if [[ -f $g && $(md5sum < "$g") == "$3 "* ]]; then match=$g; return 0; fi
   done
   return 1
 }
 
-# remember <base folder> <library file>: that is what the box has now. Dated now, not with the
-# library's time: Review counts the edits that came in after it.
-# The copy before it is kept in sent/, with its time: the Mac app can still have it open (keepEdits.ts).
+# remember <base folder> <library file> [<our copy of what it replaced>]: that is what the box has now. Dated
+# now, not with the library's time: Review counts the edits that came in after it.
+# The one it replaced is kept in sent/: the Mac app can still have it open (keepEdits.ts).
 remember() {
-  local had=$1/${2##*/}
+  local name=${2##*/}
   mkdir -p "$1/sent"
-  if [[ -f $had ]] && ! cmp -s "$had" "$2"; then
-    local name=${2##*/}
-    mv "$had" "$1/sent/${name%.*}.$(md5sum < "$had" | cut -c1-8).${name##*.}"
-  fi
-  cp "$2" "$had"
+  if [[ -n ${3:-} ]]; then cp "$3" "$1/sent/${name%.*}.$(md5sum < "$3" | cut -c1-8).${name##*.}"; fi
+  cp "$2" "$1/$name"
 }
 
 # his_marks <name>: has he set fingers or ties on it in the Mac app? Then Review sends it: it can tell when the
 # library's copy has lost one, and this script can't.
-his_marks() { grep -Eqs '"kind": *"fingering"' "$LIBRARY/review/${1%.*}.events.jsonl"; }
+his_marks() {
+  local log=$LIBRARY/review/${1%.*}.events.jsonl found=0
+  [[ -e $log ]] || return 1
+  grep -Eq '"kind": *"fingering"' "$log" || found=$?
+  (( found != 1 ))  # 1 = none; 2 = it can't be read, which is not none
+}
 
 stamp=$(date +%Y-%m-%d-%H%M%S)
 
 # copy_to <mac|solace> <what to call it> <hidden name for a file on its way> <backups folder>: copies the files in $list.
 copy_to() {
   local box=$1 where=$2 next=$3$stamp-$$ backups=$4 base=$LIBRARY/review/$1-base
-  local f i name sum was there kept ready todo scores=() plain=() theirs=() changed=() his=()
+  local f i name sum was there kept ready todo match scores=() plain=() theirs=() ours=() changed=() his=()
   mapfile -t todo < "$list"
   for f in "${todo[@]}"; do
     name=${f##*/}
@@ -132,7 +134,8 @@ copy_to() {
     there=./$(word "$name")
     sum=$("on_$box" "if [ -e $there ]; then md5 -q $there; else echo none; fi")
     if [[ $box == mac && $sum != none ]] && his_marks "$name"; then his+=("$name"); continue; fi
-    if [[ $sum == none ]] || known_copy "$base" "$name" "$sum"; then scores+=("$f"); theirs+=("$sum"); else changed+=("$name"); fi
+    match=
+    if [[ $sum == none ]] || known_copy "$base" "$name" "$sum"; then scores+=("$f"); theirs+=("$sum"); ours+=("$match"); else changed+=("$name"); fi
   done
   echo "To $where: $(( ${#scores[@]} + ${#plain[@]} )) to copy"
   for f in "${scores[@]}" "${plain[@]}"; do echo "  ${f##*/}"; done
@@ -155,7 +158,7 @@ copy_to() {
     else ready="mkdir -p $backups && cp -p $there $kept && [ \"\$(md5 -q $there)\" = $was ]"; fi
     if "to_$box" "$f" "$next" &&
        "on_$box" "if [ \"\$(md5 -q $next)\" = ${sum%% *} ] && $ready; then mv $next $there; else rm -f $next; exit 45; fi"; then
-      remember "$base" "$f"
+      remember "$base" "$f" "${ours[i]}"
     else
       echo "Not copied, it changed on $where just now or the copy failed: $name" >&2
     fi

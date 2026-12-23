@@ -345,9 +345,15 @@ export function nextSamePitch(xml: string, target: FingerTarget, impl?: XmlImpl)
   }
 }
 
-/** Is there a note at `target`? */
+/** Is there a note (or two, in two voices) at `target`? Throws when the score can't be read: that is not a no. */
 export function hasNote(xml: string, target: FingerTarget, impl?: XmlImpl): boolean {
-  return editAt(xml, target, () => undefined, impl).ok;
+  const parsed = parseScore(xml, impl);
+  if (typeof parsed === 'string') throw new Error(parsed);
+  let found = false;
+  walkNotes(parsed.part, target.measure, (_note, at) => {
+    found ||= at.measure === target.measure && at.staff === target.staff && at.midi === target.midi && Math.abs(at.onset - target.onset) < 1e-4;
+  });
+  return found;
 }
 
 /** Where each fingered or tied note sits, and its marks (#8535). */

@@ -1,6 +1,6 @@
 // #8535 (Todd msgs 81775, 81778): on 12/17 the desk's Review app copied its older score over the Mac's and his
 // "Tie to previous" marks went with it. A score on the Mac that this copy hasn't fully taken in is never replaced.
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFile, execFileSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { cp, mkdtemp, mkdir, readFile, readdir, rm, stat, utimes, writeFile } from 'node:fs/promises';
@@ -18,10 +18,12 @@ const finger = (d: string) => `<notations><technical><fingering>${d}</fingering>
 const note = (step: string, octave: number, extra = '') =>
   `<note><pitch><step>${step}</step><octave>${octave}</octave></pitch><duration>1</duration><staff>1</staff>${extra}</note>`;
 /** Two bars, two notes each: C4 E4 | G4 A4. */
-const score = (extra: { e4?: string; a4?: string; g?: string } = {}) =>
+const score = (extra: { e4?: string; g4?: string; a4?: string; g?: string } = {}) =>
   '<?xml version="1.0"?><score-partwise><part-list><score-part id="P1"><part-name>P</part-name></score-part></part-list><part id="P1">' +
   `<measure number="1"><attributes><divisions>1</divisions></attributes>${note('C', 4)}${note('E', 4, extra.e4)}</measure>` +
-  `<measure number="2">${note(extra.g ?? 'G', 4)}${note('A', 4, extra.a4)}</measure></part></score-partwise>\n`;
+  `<measure number="2">${note(extra.g ?? 'G', 4, extra.g4)}${note('A', 4, extra.a4)}</measure></part></score-partwise>\n`;
+/** Each note's finger and tie, in order. */
+const marksIn = (xml: string) => xml.split('<note>').slice(1).map((n) => [/<fingering>(\d)/.exec(n)?.[1], n.includes('other-play')]);
 const shaOf = (s: string) => createHash('sha256').update(s).digest('hex');
 
 const FAKE_LAYOUT = String.raw`
@@ -409,6 +411,86 @@ describe.runIf(existsSync(PYTHON))('a score on the Mac is never replaced while i
     });
   });
 
+  // He changed it on the Mac, both copies had it, then an older library score was put back.
+  const e4 = { measure: 1, staff: 1, onset: 1, midi: 64 };
+  it.each([
+    ['a finger he removed', { a4: finger('3') }, {}, [{ ...a4, digit: '3' }, { ...a4, digit: null }], /a removed finger on the A4/],
+    ['a tie he moved to another note of the bar', { a4: HOLD }, { g4: HOLD }, [{ ...a4, digit: 'hold' }, { ...a4, digit: 'unhold' }, { ...a4, onset: 0, midi: 67, digit: 'hold' }], /a tie on the G4.*a removed tie on the A4|a removed tie on the A4.*a tie on the G4/],
+    ['a finger he moved to another note of the bar', { a4: finger('3') }, { g4: finger('3') }, [{ ...a4, digit: '3' }, { ...a4, digit: null }, { ...a4, onset: 0, midi: 67, digit: '3' }], /finger 3 on the G4/],
+    ['two fingers he swapped', { a4: finger('3'), g4: finger('2') }, { a4: finger('2'), g4: finger('3') },
+      [{ ...a4, digit: '2' }, { ...a4, onset: 0, midi: 67, digit: '3' }], /finger 3 on the G4/],
+    ['a finger he removed from a bar with another', { e4: finger('1') }, {}, [{ ...e4, digit: '1' }, { ...e4, digit: null }], /a removed finger on the E4/],
+  ])('an older library copy does not undo %s', async (_what, before, after, taps, banner) => {
+    for (const tap of taps) await tapOnMac(score(after), tap);
+    await desk.pull();
+    await desk.pushDirty();
+    expect(marksIn(await read(libScore()))).toEqual(marksIn(score(after)));
+    expect(await desk.notSent()).toEqual([]);
+    await writeFile(libScore(), score(before));
+    desk = openReview();
+    await openAndExpectUntouched();
+    expect(await why()).toMatch(banner);
+  });
+
+  it('the first correction of a piece, the Mac app open since before it: clears itself too', async () => {
+    await writeFile(path.join(lib, 'tiny.pre-fix.musicxml'), score());
+    await writeFile(libScore(), score({ g: 'F' }));
+    await desk.pull();
+    await desk.pushDirty();
+    expect(await read(macScore())).toBe(score({ g: 'F' }));
+    await tapOnMac(score({ a4: HOLD }), { digit: 'hold' });
+    await desk.pull();
+    await desk.pushDirty();
+    expect(await desk.notSent()).toEqual([]);
+    expect(await read(macScore())).toMatch(/<step>F<.*other-play/s);
+  });
+
+  describe('what cannot be read is never taken for nothing to protect', () => {
+    const agree = async () => {
+      await desk.pull();
+      await desk.pushDirty();
+      await writeFile(libScore(), score({ g: 'F' }));
+      desk = openReview();
+    };
+
+    it('a damaged line in this piece\'s log', async () => {
+      await agree();
+      await writeFile(path.join(lib, 'review/tiny.events.jsonl'), '{"id":"half","kind":"finge\n', { flag: 'a' });
+      await openAndExpectUntouched();
+      expect(await why()).toMatch(/log.*needs us/);
+    });
+
+    it.each(['Mac', 'library'])('a %s score that is not proper XML', async (whose) => {
+      await agree();
+      const broken = score({ g: 'F' }).replace('>P<', '>P & Q<');
+      if (whose === 'library') await writeFile(libScore(), broken);
+      else for (const f of [macScore(), path.join(lib, 'review/mac-base/tiny.musicxml')]) await writeFile(f, broken.replace('F<', 'G<'));
+      await openAndExpectUntouched();
+      expect(await why()).toMatch(/could not be read.*needs us/);
+    });
+
+    it('the copies kept of what the Mac had', async () => {
+      await agree();
+      await rm(path.join(lib, 'review/mac-base'), { recursive: true });
+      await writeFile(path.join(lib, 'review/mac-base'), 'not a folder');
+      await openAndExpectUntouched();
+      expect(await why()).toMatch(/did not finish/);
+    });
+
+    it('edits read from the Mac that could not be written to the log', async () => {
+      await agree();
+      await tapOnMac(score({ a4: HOLD }), { digit: 'hold' });
+      vi.spyOn(desk as unknown as { writeEvents(): Promise<void> }, 'writeEvents').mockRejectedValue(new Error('disk full'));
+      await desk.pull();
+      vi.restoreAllMocks();
+      await desk.append('tiny', { kind: 'fingering', ...e4, digit: '2' });
+      const before = await read(macScore());
+      await desk.pushDirty();
+      expect(await read(macScore())).toBe(before);
+      expect(await why()).toMatch(/a moment ago/);
+    });
+  });
+
   it('a log whose score is gone does not stop the other pieces', async () => {
     await writeFile(path.join(lib, 'review/gone.events.jsonl'), `${JSON.stringify({ id: 'g', origin: 'solace', ts: 1, kind: 'withdraw', mark: 'x' })}\n`);
     await writeFile(libScore(), score({ e4: finger('1') }));
@@ -589,6 +671,9 @@ chmod +x '${posix(bin)}/ssh' '${posix(bin)}/scp'`]);
     const kept = await readdir(path.join(home, DIR, 'review/score-backups'));
     expect(kept).toHaveLength(1);
     expect(readFileSync(path.join(home, DIR, 'review/score-backups', kept[0]), 'utf8')).toBe(score());
+    // The Mac app may have it open: Review knows those notes were ours.
+    const [sent] = await readdir(path.join(lib, 'review/mac-base/sent'));
+    expect(await read(path.join(lib, 'review/mac-base/sent', sent))).toBe(score());
     // And the next repair needs no .pre- copy: what we sent is remembered.
     await rm(path.join(lib, 'tiny.pre-8380.musicxml'));
     await writeFile(libScore(), score({ g: 'D' }));

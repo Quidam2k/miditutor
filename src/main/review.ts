@@ -532,9 +532,9 @@ export class Review {
     this.pullFailed = false;
     this.unread = null;
     this.unknown.clear();
-    this.taken = new Set(outbox.split('\n'));
+    const lines = new Set(outbox.split('\n'));
     const received = Date.now();
-    for (const line of this.taken) {
+    for (const line of lines) {
       if (!line.trim()) continue;
       let e: Record<string, unknown>;
       try {
@@ -571,6 +571,7 @@ export class Review {
       });
       if (added) touched.push(slug);
     }
+    this.taken = lines; // only now: one that could not be logged is still to come
     for (const slug of touched) {
       try {
         await this.ensureLayout(slug);
@@ -669,7 +670,7 @@ export class Review {
     this.pushTimer.unref();
   }
 
-  /** Copies the Mac had before its notes were corrected, `<slug>.<id>.musicxml`, each with the time it was the Mac's. */
+  /** Copies the Mac had until its notes were corrected, `<slug>.<id>.musicxml`; the file's time says when that was. */
   private sentDir = () => path.join(this.reviewDir(), 'mac-base', 'sent');
   private macBase = (slug: string) => path.join(this.reviewDir(), 'mac-base', `${slug}.musicxml`);
 
@@ -677,12 +678,12 @@ export class Review {
    * The Mac's copy as of now: whatever differs from it later was changed there (sync_pieces.sh and
    * push_repair.py keep these too). The file's own time says since when, so it is written every time.
    */
-  private async rememberMac(slug: string, score: Buffer) {
+  private async rememberMac(slug: string, score: Buffer, was: Buffer | null) {
     const file = this.macBase(slug);
     await fs.mkdir(this.sentDir(), { recursive: true });
-    const had = await fs.readFile(file, 'utf8').catch(() => null);
-    if (had !== null && contentSha256(had) !== contentSha256(score.toString('utf8'))) {
-      await fs.rename(file, path.join(this.sentDir(), `${slug}.${randomUUID().slice(0, 8)}.musicxml`)); // keeps its time
+    const notes = was && contentSha256(was.toString('utf8'));
+    if (notes && notes !== contentSha256(score.toString('utf8'))) {
+      await fs.writeFile(path.join(this.sentDir(), `${slug}.${notes.slice(0, 8)}.musicxml`), was);
     }
     await fs.writeFile(`${file}.tmp`, score);
     await fs.rename(`${file}.tmp`, file);
@@ -696,10 +697,12 @@ export class Review {
     if (this.unread) return `${this.unread} Nothing was sent there.`;
     if (this.unknown.has(slug)) return "It has a change from the Mac that this version of Review can't add. Review needs an update.";
     if (late.some((line) => mayBeFor(slug, line))) return JUST_CHANGED;
+    if (await this.logDamaged(slug)) return "A line in this piece's review log is damaged, so what you set can't all be told: this one needs us.";
     const refused = notApplied(events);
     if (refused) return refused;
     const copies = async (dir: string, start: string): Promise<Sent[]> => {
-      const names = (await fs.readdir(dir).catch(() => [] as string[])).filter((n) => n.startsWith(start) && n.endsWith('.musicxml'));
+      // Not there yet is none; one that can't be read stops the push, or a kept copy would count as never made.
+      const names = (existsSync(dir) ? await fs.readdir(dir) : []).filter((n) => n.startsWith(start) && n.endsWith('.musicxml'));
       return Promise.all(names.map((n) => path.join(dir, n)).map(async (f) => ({ xml: await fs.readFile(f, 'utf8'), at: (await fs.stat(f)).mtimeMs })));
     };
     const base = (await copies(path.dirname(this.macBase(slug)), `${slug}.`))[0] ?? null;
@@ -766,7 +769,7 @@ export class Review {
             continue;
           }
         }
-        await this.rememberMac(slug, score);
+        await this.rememberMac(slug, score, was);
         this.heldBack.delete(slug);
       }
       if (ready.size) await push([...[...ready.keys()].flatMap((s) => [`review/${s}.layout.json`, `review/${s}.events.jsonl`]), 'trust.json']);
@@ -866,6 +869,20 @@ export class Review {
       }
     }
     return events as unknown as ReviewEvent[];
+  }
+
+  /** readEvents leaves out a line it can't read: fine for the screen, not for deciding what he set. */
+  private async logDamaged(slug: string) {
+    return (await fs.readFile(this.eventsPath(slug), 'utf8').catch((err) => {
+      if (err.code === 'ENOENT') return '';
+      throw err;
+    })).split('\n').some((line) => {
+      try {
+        return !!line.trim() && typeof JSON.parse(line).id !== 'string';
+      } catch {
+        return true;
+      }
+    });
   }
 
   private async readLines(file: string): Promise<Record<string, unknown>[]> {
