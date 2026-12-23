@@ -4,7 +4,7 @@
     score_sync.py once                 one round, then what was done
     score_sync.py take-over BOX [--anyway PIECE ...]
                                        put our scores in place of files there that we never built, each kept first.
-                                       One with other marks is named and left alone, unless we looked and say so
+                                       One with other notes or marks is named and left alone, unless we looked and say so
     score_sync.py shadow OUT           read the Mac's scores, take in what changed, build into OUT and compare.
                                        Writes nothing on the Mac.
 
@@ -42,7 +42,7 @@ from score_notes import Sheet, match, notes_hash  # noqa: E402
 ROUND_S = 5
 CONTACT_S = 60
 PLAYING_S = 60  # a note this recently, on any computer: he is at the piano
-CHANGED_ROUNDS = 5  # a score that is another one each time we want to replace it: worth a line
+FAILED_ROUNDS = 5  # a score that couldn't be replaced this often in a row is worth a line; once is only a clash
 MANIFEST = re.compile(r"master/.+\.[0-9a-f]{16}\.json")
 API = "http://127.0.0.1:47800/state"
 
@@ -87,7 +87,14 @@ class Folder:
         return out
 
     def read(self, rels: list[str]) -> dict[str, bytes]:
-        return {rel: (self.root / rel).read_bytes() for rel in rels}
+        """What can be read of these: one that can't holds up no other."""
+        out = {}
+        for rel in rels:
+            try:
+                out[rel] = (self.root / rel).read_bytes()
+            except OSError:
+                pass
+        return out
 
     def write(self, rel: str, data: bytes) -> None:
         path = self.root / rel
@@ -204,8 +211,10 @@ class Mac:
         code, out = self.shell.run(f'PATH="$PATH:/sbin"\ncd "$HOME"/{shlex.quote(self.folder)} || exit 90\n{script}', timeout)
         if code == 91:
             raise Changed(out.decode("utf-8", "replace").strip())
+        if code == 90:
+            raise Away("no folder there")
         if code:
-            raise Away(f"exit {code}")
+            raise OSError(f"exit {code}")
         return out
 
     def look(self) -> dict[str, str]:
@@ -221,9 +230,10 @@ class Mac:
         out = {}
         for i in range(0, len(rels), 40):
             some = rels[i:i + 40]
-            text = self._run("\n".join(f"openssl base64 < {shlex.quote('./' + rel)} || exit 1\necho ==next==" for rel in some), 300)
+            text = self._run("\n".join(f"openssl base64 < {shlex.quote('./' + rel)} || echo '!'\necho ==next==" for rel in some), 300)
             for rel, part in zip(some, text.split(b"==next==")):
-                out[rel] = base64.b64decode(part)
+                if b"!" not in part:  # else it couldn't be read
+                    out[rel] = base64.b64decode(part)
         return out
 
     @staticmethod
@@ -271,17 +281,13 @@ class Mac:
 class Sync:
     def __init__(self, master: Master, boxes: list, say=print):
         self.master, self.boxes, self.say = master, boxes, say
-        # Every score we put (or took over) somewhere: anything else there isn't ours to replace.
-        master.db.execute("CREATE TABLE IF NOT EXISTS placed (box TEXT, piece TEXT, score TEXT, PRIMARY KEY (box, piece, score))")
-        # Every incoming version taken: one that couldn't be removed there is not taken again, over a repair of ours.
-        master.db.execute("CREATE TABLE IF NOT EXISTS arrived (file TEXT PRIMARY KEY)")
         self.taken: dict[str, dict[str, str]] = {b.name: {} for b in boxes}  # tap files taken in, by their look
         self.there: dict[tuple[str, str], tuple[str, bytes]] = {}            # (box, file) -> its look, its bytes
         self.handed: dict[tuple[str, str], str] = {}                         # (box, piece) -> the manifest there
         self.contact: dict[str, float] = {}
         self.built: dict[str, tuple[tuple, bytes, dict]] = {}
         self.told: dict[tuple[str, str], str] = {}
-        self.changed: dict[tuple[str, str], int] = {}                        # (box, piece) -> rounds in a row
+        self.failed: dict[tuple[str, str], int] = {}                         # (box, piece) -> rounds in a row
         self.known: set[str] = set()                                         # boxes whose manifests fit this list
         self.numbers: dict[tuple[str, str], tuple[str, str, str, int]] = {}  # (box, manifest) -> its look, piece, list, number
 
@@ -308,7 +314,7 @@ class Sync:
         def recent(box) -> bool:
             try:
                 ago = box.last_note()
-            except Away:
+            except (Away, OSError):
                 return False  # nothing moves there anyway
             return ago is not None and ago < PLAYING_S
         return any([recent(b) for b in self.boxes])
@@ -319,7 +325,10 @@ class Sync:
         taken = self.taken[box.name]
         taps = [r for r in look if re.fullmatch(r"edits/\d{8,}-.+\.json", r) and taken.get(r) != look[r]]
         ahead = box.clock_ahead() if taps else 0
-        for rel, raw in sorted(box.read(taps).items()):
+        found = box.read(taps)
+        for rel in set(taps) - found.keys():
+            self.tell(box, rel, f"{rel} can't be read")
+        for rel, raw in sorted(found.items()):
             try:
                 tap = json.loads(raw)
             except (ValueError, RecursionError):
@@ -332,9 +341,15 @@ class Sync:
             if answer == "stored":
                 self.note(box, f"{tap['piece']}: " + "; ".join(f"bar {m['measure']} {m['kind']} {m['value'] or 'taken away'}" for m in tap["marks"]))
         for rel in [r for r in look if r.startswith("incoming/")]:
-            self.new_version(box, rel, Path(rel).name.rsplit(".", 2)[0], box.read([rel])[rel])
+            try:
+                self.new_version(box, rel, Path(rel).name.rsplit(".", 2)[0])
+            except OSError as err:
+                self.tell(box, rel, f"{rel} can't be read, or can't be removed: {err}")
 
-    def new_version(self, box, rel: str, piece: str, data: bytes) -> None:
+    def new_version(self, box, rel: str, piece: str) -> None:
+        data = box.read([rel]).get(rel)
+        if data is None:
+            raise OSError("no answer")
         file, source, db = f"{box.name} {rel} {sha(data)}", f"{box.name} incoming", self.master.db
         if not db.execute("SELECT 1 FROM arrived WHERE file = ?", (file,)).fetchone():
             lines = [f"a new version of {piece}"]
@@ -356,7 +371,7 @@ class Sync:
                     return
             for line in lines:
                 self.note(box, line)
-        box.write(kept_name(f"{piece}.musicxml"), data)  # with whatever in it wasn't taken
+        box.write(f"master/before/{Path(rel).name}", data)  # with whatever in it wasn't taken; the same name when tried again
         box.remove([rel])
 
     # --- from the list to a box ---
@@ -365,7 +380,10 @@ class Sync:
         if rel not in look:
             return None
         if self.there.get((box.name, rel), (None,))[0] != look[rel]:
-            self.there[box.name, rel] = (look[rel], box.read([rel])[rel])
+            found = box.read([rel])
+            if rel not in found:
+                raise OSError(f"{rel} can't be read now")
+            self.there[box.name, rel] = (look[rel], found[rel])
         return self.there[box.name, rel][1]
 
     def ours(self, box, piece: str, data: bytes) -> bool:
@@ -378,23 +396,33 @@ class Sync:
     def new_pieces(self, box, look: dict[str, str]) -> None:
         """A score the list has never heard of is a new piece, unless it is a mix: that is that computer's own."""
         try:
-            scores = pieces_of(look, box.read(["mixes.json"])["mixes.json"] if "mixes.json" in look else None)
+            scores = pieces_of(look, mixes_there(box, look))
         except ValueError as err:
             self.tell(box, "mixes", f"no new piece was taken in: {err}")
             return
         for piece in sorted(scores.keys() - set(self.master.pieces())):
             try:
-                self.master.start(piece, self.file_there(box, scores[piece], look), f"{box.name} new", box.name)
+                data = self.file_there(box, scores[piece], look)
+                with self.master.writing():
+                    self.master.start(piece, data, f"{box.name} new", box.name)
+                    self.claim(box, piece, sha(data))  # all of it is in the list, so ours may take its place
                 self.note(box, f"a new piece, {piece}")
             except (ValueError, OSError) as err:
                 self.tell(box, piece, f"{piece} can't be taken in: {err}")
 
-    def hand_over(self, box, look: dict[str, str], still: bool) -> None:
-        for piece in self.master.pieces():
+    def hand_over(self, box, look: dict[str, str], still: bool, pieces: list[str] | None = None) -> None:
+        for piece in pieces or self.master.pieces():
             try:
                 still = self.hand_over_one(box, look, still, piece)
-            except (ValueError, KeyError, OSError) as err:
-                self.tell(box, piece, f"{piece} can't be brought there: {err}")
+            except (Changed, OSError) as err:  # someone had it open just then, or wrote it: the next round looks afresh
+                self.failed[box.name, piece] = self.failed.get((box.name, piece), 0) + 1
+                if self.failed[box.name, piece] >= FAILED_ROUNDS:
+                    why = "it isn't the file we just looked at, or it can't be copied" if isinstance(err, Changed) else err
+                    self.tell(box, piece, f"{piece} can't be replaced there, each time: {why}")
+            except (ValueError, KeyError) as err:
+                self.tell(box, piece, f"{piece} can't be built: {err}")
+            else:
+                self.failed.pop((box.name, piece), None)
 
     def hand_over_one(self, box, look: dict[str, str], still: bool, piece: str) -> bool:
         """`still`: he wasn't playing just now. Returns whether that is still so."""
@@ -412,17 +440,10 @@ class Sync:
         # The manifest first: whichever score the app reads next, it can tell which of his taps are in it.
         box.write(name, text.encode())
         self.claim(box, piece, manifest["score"])
+        if box.read_only and was is not None:
+            self.vouch(box, piece, was, data)  # before the swap: a stop in between would lose it
         if was != data:
-            if box.read_only and was is not None:
-                self.vouch(box, piece, was, data)  # before the swap: a stop in between would lose it
-            try:
-                box.swap(rel, data, was)
-            except Changed:  # looked at afresh next round
-                self.changed[box.name, piece] = self.changed.get((box.name, piece), 0) + 1
-                if self.changed[box.name, piece] >= CHANGED_ROUNDS:
-                    self.tell(box, piece, f"{piece} can't be replaced there: each time it isn't the file we just looked at, or it can't be copied")
-                return still
-        self.changed.pop((box.name, piece), None)
+            box.swap(rel, data, was)
         self.told.pop((box.name, piece), None)
         self.handed[box.name, piece] = text
         # The score before this one may still be on a screen, so its manifest stays; older ones go.
@@ -432,16 +453,28 @@ class Sync:
 
     @staticmethod
     def vouch(box, piece: str, was: bytes, data: bytes) -> None:
-        """Only his marks changed: the lines he confirmed in Review still stand (`fingered`, src/shared/review.ts)."""
+        """Only his marks changed: the lines he confirmed in Review still stand (`fingered`, src/shared/review.ts).
+
+        Review follows these from score to score. So when the last one names a score that never got there, that one
+        is taken back first."""
         log = box.root / "review" / f"{piece}.events.jsonl"
-        if log.is_file() and notes_hash(was) == notes_hash(data):
-            line = {"kind": "fingered", "request": "score_sync", "before": sha(was), "after": sha(data), "id": str(uuid.uuid4()),
-                    "origin": "solace", "ts": int(time.time() * 1000)}
-            text = log.read_bytes()
-            if f'"before": "{sha(was)}", "after": "{sha(data)}"'.encode() in (text.splitlines() or [b""])[-1]:
-                return  # said already, and then the score couldn't be replaced
+        if not log.is_file() or notes_hash(was) != notes_hash(data):
+            return
+        text, here, next_one = log.read_bytes(), sha(was), sha(data)
+        steps, ours = [], re.findall(rb'"request": "score_sync", "before": "([0-9a-f]{64})", "after": "([0-9a-f]{64})"', text)
+        if ours:
+            before, after = (x.decode() for x in ours[-1])
+            if before == here and after != here:
+                if after == next_one:
+                    return
+                steps.append((after, here))
+        if here != next_one:
+            steps.append((here, next_one))
+        lines = [{"kind": "fingered", "request": "score_sync", "before": a, "after": b, "id": str(uuid.uuid4()), "origin": "solace",
+                  "ts": int(time.time() * 1000) + i} for i, (a, b) in enumerate(steps)]
+        if lines:
             with log.open("ab") as f:
-                f.write((b"" if not text or text.endswith(b"\n") else b"\n") + json.dumps(line).encode() + b"\n")
+                f.write((b"" if not text or text.endswith(b"\n") else b"\n") + b"".join(json.dumps(x).encode() + b"\n" for x in lines))
 
     # --- a round ---
 
@@ -457,7 +490,11 @@ class Sync:
                 self.numbers[box.name, rel] = (look[rel], str(m["piece"]), str(m["master"]), int(m["number"]))
             except (ValueError, KeyError, TypeError):
                 self.numbers[box.name, rel] = (look[rel], "", "", 0)
-        mine, last = self.master.ids[-1], dict(self.master.db.execute("SELECT piece, max(n) FROM edits GROUP BY piece").fetchall())
+        ids = self.master.ids
+        if any(name == box.name and master and master not in ids for (name, _), (_, _, master, _) in self.numbers.items()):
+            # Nothing is lost by going on: his taps are taken in again, and scores this list didn't build are left alone.
+            self.tell(box, "unknown", f"it has scores from a list this one knows nothing of: was an older copy put back?")
+        mine, last = ids[-1], dict(self.master.db.execute("SELECT piece, max(n) FROM edits GROUP BY piece").fetchall())
         if any(name == box.name and master == mine and number > last.get(piece, 0) for (name, _), (_, piece, master, number) in self.numbers.items()):
             return True
         self.known.add(box.name)
@@ -488,8 +525,8 @@ class Sync:
             if looks[box.name] is None:
                 continue
             try:
+                self.new_pieces(box, looks[box.name])  # first: a corrected version of one may be waiting beside it
                 self.take_in(box, looks[box.name])
-                self.new_pieces(box, looks[box.name])
                 self.told.pop((box.name, "away"), None)
             except (Away, OSError) as err:
                 looks[box.name] = None
@@ -515,37 +552,50 @@ class Sync:
         for piece in self.master.pieces():
             try:
                 was = self.file_there(box, f"{piece}.musicxml", look)
-                data, manifest = self.build(piece)
-                if was is None or was == data or self.ours(box, piece, was):
-                    continue
-                ours, theirs = Sheet(data), Sheet(was)
-                same = notes_hash(was) == manifest["notes"]
-                to = {n.key: n.key for n in ours.notes} if same else match(ours, theirs)
-                other = {(to.get(key), kind, value) for (key, kind), value in ours.marks().items()} ^ {(*at, value) for at, value in theirs.marks().items()}
-                if not same:
-                    self.master.register(piece, was, f"{name} waiting")
-            except (ValueError, OSError) as err:
+            except OSError as err:
                 self.note(box, f"{piece} was left alone: {err}")
                 continue
-            if other and piece not in anyway:
-                self.note(box, f"{piece} was left alone: it has other marks there, or some whose note we can't tell: {sorted(other, key=str)[:6]}")
+            data, manifest = self.build(piece)
+            if was is None or was == data or self.ours(box, piece, was):
+                continue
+            why = []
+            try:
+                ours, theirs, notes = Sheet(data), Sheet(was), notes_hash(was)
+                same = notes == manifest["notes"]
+                if not self.master.was_head(piece, notes):
+                    why.append("its notes are not ones this list has had, so a repair may be lost")
+                    self.master.register(piece, was, f"{name} waiting")
+                to = {n.key: n.key for n in ours.notes} if same else match(ours, theirs)
+                other = {(to.get(key), kind, value) for (key, kind), value in ours.marks().items()} ^ {(*at, value) for at, value in theirs.marks().items()}
+                if other:
+                    why.append(f"it has other marks, or some whose note we can't tell: {sorted(other, key=str)[:6]}")
+            except ValueError as err:
+                why.append(str(err))
+            if why and piece not in anyway:
+                self.note(box, f"{piece} was left alone: {'; '.join(why)}")
                 continue
             self.claim(box, piece, sha(was))
             count += 1
-            self.note(box, f"{piece} will be replaced; the file there is kept")
+            self.note(box, f"{piece} will be replaced; the file there is kept" + "".join(f" ({w})" for w in why))
         return count
+
+
+def mixes_there(box, look: dict[str, str]) -> bytes | None:
+    if "mixes.json" not in look:
+        return None
+    return box.read(["mixes.json"]).get("mixes.json", b"can't be read")  # which pieces_of then says
 
 
 def shadow(master: Master, box, out: Path, say=print) -> int:
     """The week beside the live files: what the Mac's own scores say, taken in and built here. Only reads there."""
     look = box.look()
-    rels = pieces_of(look, box.read(["mixes.json"])["mixes.json"] if "mixes.json" in look else None)
+    rels = pieces_of(look, mixes_there(box, look))
     files = box.read(list(rels.values()))
     out.mkdir(parents=True, exist_ok=True)
     new = edits = 0
     wrong = []
     for piece, rel in rels.items():
-        data = files[rel]
+        data = files.get(rel, b"")
         try:
             if piece not in master.pieces():
                 master.start(piece, data, "mac")

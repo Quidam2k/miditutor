@@ -655,8 +655,13 @@ def _fix_in_list(library, slug, score_path, edits):
                 raise QueueError(2, "Nothing was changed: with this fix we can't be sure where your fingers and ties go. "
                                     "This one needs us.")
         box = Folder("library", library, read_only=True)
-        Sync(master, [box], lines.append).hand_over(box, box.look(), True, [slug])
-        if notes_hash(score_path.read_bytes()) != master.head(slug):
+        sync = Sync(master, [box], lines.append)
+        for _ in range(10):  # the app may have the score open just then
+            sync.hand_over(box, box.look(), True, [slug])
+            if notes_hash(score_path.read_bytes()) == master.head(slug):
+                break
+            time.sleep(0.2)
+        else:
             raise QueueError(2, "The fix is kept, but this copy of the score isn't updated yet. Look again in a minute.")
         return lines
     finally:

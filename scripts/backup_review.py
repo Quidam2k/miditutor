@@ -52,18 +52,25 @@ def git(repo: Path, *args: str) -> subprocess.CompletedProcess:
 
 
 def keep(dest: Path, changed: int, what: str) -> dict:
-    """Commit only `dest` if something in it changed, and push what isn't pushed yet."""
+    """Commit only `dest` if something in it isn't yet, and push what isn't pushed yet.
+
+    `pushed`: None = there was nothing to push, False = it is only here."""
     repo = repo_of(dest)
     committed = False
-    if changed:
-        rel = str(dest.relative_to(repo))
+    rel = str(dest.relative_to(repo))
+    # Asked of git, not taken from `changed`: a commit that failed last time is still to be made.
+    left = git(repo, "status", "--porcelain", "--ignored", "--untracked-files=all", "--", rel).stdout.splitlines()
+    ignored = [line[3:] for line in left if line.startswith("!!")]
+    if ignored:
+        return {"ok": False, "changed": changed, "error": f"git is told to ignore {len(ignored)} of these files: {ignored[0]}"}
+    if left:
         git(repo, "add", "--", rel)
         r = git(repo, "commit", "-m", f"{what}: {changed} file(s)", "--", rel)
         committed = r.returncode == 0
         if not committed and "nothing" not in r.stdout + r.stderr:
             return {"ok": False, "changed": changed, "error": (r.stderr or r.stdout).strip()[-300:]}
     ahead = git(repo, "rev-list", "--count", "@{u}..HEAD")
-    pushed = None
+    pushed = None if ahead.returncode == 0 else False
     if ahead.returncode == 0 and ahead.stdout.strip() not in ("", "0"):
         pushed = git(repo, "push", "--quiet").returncode == 0
     return {"ok": True, "changed": changed, "committed": committed, "pushed": pushed}

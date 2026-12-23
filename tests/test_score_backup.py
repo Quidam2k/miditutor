@@ -24,7 +24,8 @@ def full(tmp_path):
     m.receive(tablet.tap(A1, "2", made=1000))
     m.receive(mac.tap(A2, "", TIE))
     m.receive({"id": "\ud800", "piece": "p"})
-    m.remember("old-1", "p", "{}")
+    m.db.execute("INSERT INTO placed VALUES ('mac', 'p', 'aa')")
+    m.db.execute("INSERT INTO arrived VALUES ('mac incoming/p.1.musicxml aa')")
     m.register("p", score("A4q ~A4q D5h"), "tablet")
     m.put("p", m.get("p").replace(b"<step>C</step>", b"<step>B</step>"), "tool")
     yield m
@@ -94,6 +95,39 @@ def test_a_list_that_is_there_is_never_written_over(full, tmp_path):
     with pytest.raises(FileExistsError):
         restore(dest, new)
     assert new.read_bytes() == b"his"
+
+
+def test_ok_is_only_said_of_a_copy_that_is_committed_and_pushed(full, tmp_path, capsys):
+    git = lambda *a: subprocess.run(["git", "-C", str(tmp_path / "repo"), *map(str, a)], check=True, capture_output=True, text=True).stdout  # noqa: E731
+    (tmp_path / "repo").mkdir()
+    git("init", "-q")
+    git("config", "user.name", "t")
+    git("config", "user.email", "t@example.invalid")
+    dest = tmp_path / "repo" / "list"
+    db = full.db.execute("PRAGMA database_list").fetchone()["file"]
+
+    def save(to=dest) -> dict | int:
+        code = main(["--db", db, "save", str(to)])
+        out = capsys.readouterr().out
+        return code if not out else json.loads(out) | {"code": code}
+    # A commit that fails once is made the next time, though nothing in the list changed since.
+    hook = tmp_path / "repo" / ".git" / "hooks" / "pre-commit"
+    hook.parent.mkdir(exist_ok=True)
+    hook.write_bytes(b"#!/bin/sh\nexit 1\n")
+    hook.chmod(0o755)
+    assert save()["ok"] is False
+    hook.unlink()
+    again = save()
+    assert again["committed"] is True and again["changed"] == 0
+    assert (again["ok"], again["pushed"], again["code"]) == (False, False, 1)  # nowhere to push to
+    (tmp_path / "repo" / ".gitignore").write_text("*.musicxml\n")
+    full.start("new", score("C5q"), "mac")
+    assert "ignore" in save()["error"]
+    # Nothing but a folder of its own.
+    (tmp_path / "repo" / "someone").mkdir()
+    (tmp_path / "repo" / "someone" / "draft.md").write_text("not ready")
+    assert save(tmp_path / "repo") == save(tmp_path / "repo" / "someone") == 2
+    assert not (tmp_path / "repo" / ".gitattributes").exists() and (tmp_path / "repo" / "someone" / "draft.md").read_text() == "not ready"
 
 
 def test_through_git_on_a_computer_that_changes_line_ends(full, tmp_path, capsys, monkeypatch):

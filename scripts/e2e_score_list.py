@@ -1,6 +1,8 @@
 """#8543, proof e: his fingers and ties through the real app, the list and back, on a scratch folder.
 
-    e2e_score_list.py [MidiTutor.exe]          default: out/MidiTutor-win32-x64/MidiTutor.exe of this checkout
+    e2e_score_list.py [MidiTutor.exe [BEFORE.exe]]     default: out/MidiTutor-win32-x64/MidiTutor.exe of this checkout
+
+BEFORE.exe is a build from before the list: with it, going back to that version is tried too.
 
 Starts its own hidden, muted copy (own folder, own port), plays Solace's part itself (scripts/score_sync.py on that
 folder), and stops only the copy it started. It touches no real score. Exit 0 = all passed.
@@ -25,6 +27,7 @@ from score_sync import Folder, Sync  # noqa: E402
 
 PORT, DEBUG = 47813, 9353
 PIECE = "listtest"
+HEADS = "':not([data-testid=mini-staff] *).vf-notehead'"  # the score's own notes, as JavaScript
 FAILS: list[str] = []
 
 
@@ -76,6 +79,7 @@ class App:
 def main() -> int:
     from playwright.sync_api import sync_playwright
     exe = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "out" / "MidiTutor-win32-x64" / "MidiTutor.exe"
+    before = Path(sys.argv[2]) if len(sys.argv) > 2 else None
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         home = Path(tmp)
         pieces, file = home / "pieces", home / "pieces" / f"{PIECE}.musicxml"
@@ -87,48 +91,55 @@ def main() -> int:
         (home / "ud" / "unsaved-edits.json").write_text(json.dumps([{"stem": "other", "measure": 1, "staff": 1, "onset": 0, "midi": 60, "digit": "4",
                                                                       "at": int(time.time() * 1000), "mtimeMs": (pieces / "other.musicxml").stat().st_mtime_ns / 1e6, "tries": 0}]))
         master = Master(home / "list.db")
-        app = App(exe, home)
+        apps = [App(exe, home)]
         try:
-            os.environ.update(MIDITUTOR_URL=f"http://127.0.0.1:{PORT}", MIDITUTOR_TOKEN_FILE=str(app.token))
-            if not until(app.token.is_file, 40):
+            os.environ.update(MIDITUTOR_URL=f"http://127.0.0.1:{PORT}", MIDITUTOR_TOKEN_FILE=str(apps[0].token))
+            if not until(apps[0].token.is_file, 40):
                 sys.exit(f"the app did not start: {(home / 'app.log').read_text(errors='replace')[-600:]}")
             with sync_playwright() as p:
-                scenes(p, home, master, file)
+                scenes(p, home, master, file, apps, before)
         finally:
-            app.stop()
+            apps[-1].stop()
             master.db.close()
     print("ALL PASS" if not FAILS else f"{len(FAILS)} FAILED: {FAILS}")
     return 1 if FAILS else 0
 
 
-def scenes(p, home: Path, master: Master, file: Path) -> None:
+def the_page(p):
+    for _ in range(60):
+        try:
+            return p.chromium.connect_over_cdp(f"http://127.0.0.1:{DEBUG}").contexts[0].pages[0]
+        except Exception:
+            time.sleep(0.5)
+    raise RuntimeError("the app has no window")
+
+
+def scenes(p, home: Path, master: Master, file: Path, apps: list[App], before_exe: Path | None) -> None:
     from miditutor_mcp import tutor_client as tc
     pieces = file.parent
     said: list[str] = []
     sync = Sync(master, [Folder("mac", pieces)], said.append)
-    browser = None
-    for _ in range(60):
-        try:
-            browser = p.chromium.connect_over_cdp(f"http://127.0.0.1:{DEBUG}")
-            break
-        except Exception:
-            time.sleep(0.5)
-    page = browser.contexts[0].pages[0]
+    page = the_page(p)
     errors: list[str] = []
     page.on("pageerror", lambda e: errors.append(str(e)))
 
     def in_file(path: Path = file) -> dict:
+        for _ in range(20):  # Windows refuses for the moment the app swaps it
+            try:
+                return Sheet(path.read_bytes()).marks()
+            except PermissionError:
+                time.sleep(0.05)
         return Sheet(path.read_bytes()).marks()
 
     def on_screen() -> list[str]:
         """The digits over the notes, left to right (the bars' own numbers left out)."""
-        return page.evaluate("""() => {
-          const heads = [...document.querySelectorAll('.vf-notehead')].map((h) => h.getBoundingClientRect()).filter((r) => r.width > 0);
+        return page.evaluate("""(HEADS) => {
+          const heads = [...document.querySelectorAll(HEADS)].map((h) => h.getBoundingClientRect()).filter((r) => r.width > 0);
           return [...document.querySelectorAll('[data-testid=score-panel] svg text')].filter((t) => /^[1-5]$/.test(t.textContent.trim()))
             .map((t) => ({ d: t.textContent.trim(), r: t.getBoundingClientRect() }))
             .filter(({ r }) => heads.some((h) => Math.abs((h.left + h.right) / 2 - (r.left + r.right) / 2) < 7))
             .sort((a, b) => a.r.left - b.r.left).map((x) => x.d);
-        }""")
+        }""", HEADS[1:-1])
 
     def open_score() -> None:
         page.get_by_role("button", name="Score", exact=True).click()
@@ -136,14 +147,14 @@ def scenes(p, home: Path, master: Master, file: Path) -> None:
         page.wait_for_function("() => [...document.querySelectorAll('[data-testid=piece-select] option')].some((o) => /List Test/.test(o.text))", timeout=30000)
         select = page.get_by_test_id("piece-select")
         select.select_option(select.evaluate("(s) => [...s.options].find((o) => /List Test/.test(o.text)).value"))
-        page.wait_for_function("() => document.querySelectorAll('.vf-notehead').length === 16", timeout=30000)
+        page.wait_for_function("() => document.querySelectorAll(" + HEADS + ").length === 16", timeout=30000)
         page.wait_for_timeout(800)
 
     def pick(nth: int) -> None:
-        page.evaluate("""(k) => { const hs = [...document.querySelectorAll('.vf-notehead')].filter((e) => e.getBoundingClientRect().width > 0)
+        page.evaluate("""([k, HEADS]) => { const hs = [...document.querySelectorAll(HEADS)].filter((e) => e.getBoundingClientRect().width > 0)
               .sort((a, b) => a.getBoundingClientRect().left - b.getBoundingClientRect().left);
             const r = hs[k].getBoundingClientRect();
-            hs[k].dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, clientX: r.left + r.width / 2, clientY: r.top + r.height / 2 })); }""", nth)
+            hs[k].dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, clientX: r.left + r.width / 2, clientY: r.top + r.height / 2 })); }""", [nth, HEADS[1:-1]])
         page.wait_for_selector("[data-testid=finger-picker]", timeout=5000)
 
     def tap(nth: int, digit: str) -> None:
@@ -175,7 +186,7 @@ def scenes(p, home: Path, master: Master, file: Path) -> None:
     check(until(lambda: len(taps()) == 1), "an edit the old way left unsaved becomes a tap", taps())
     sync.round()
     check(in_file(pieces / "other.musicxml") == {("1/1/0/60", FINGER): "4"}, "and is in the score after the next round", in_file(pieces / "other.musicxml"))
-    check(json.loads((home / "ud" / "unsaved-edits.json").read_text() or "[]") == [], "the old queue is empty")
+    check(not (home / "ud" / "unsaved-edits.json").exists(), "the old queue is empty and gone")
     page.wait_for_timeout(6000)
 
     # 2. A tap: on screen at once, on disk, and the app leaves the score file alone.
@@ -198,11 +209,11 @@ def scenes(p, home: Path, master: Master, file: Path) -> None:
     check(until(lambda: on_screen() == ["2", "5"]), "the 2 from the tablet shows by itself", on_screen())
 
     # 4. Nothing moves while he plays.
-    stop = threading.Event()
+    stop, played = threading.Event(), []
 
     def play() -> None:
         while not stop.is_set():
-            tc.inject([48], "note", 100)
+            played.append(tc.inject([48], "chord", 100))
             stop.wait(0.7)
     player = threading.Thread(target=play)
     player.start()
@@ -214,7 +225,7 @@ def scenes(p, home: Path, master: Master, file: Path) -> None:
         for _ in range(40):
             page.wait_for_timeout(300)
             moved = moved or on_screen() != ["2", "5"]
-        check(not moved, "nothing changes on screen while he plays", on_screen())
+        check(not moved, "nothing changes on screen while he plays", (on_screen(), played[-1:]))
     finally:
         stop.set()
         player.join()
@@ -284,22 +295,53 @@ def scenes(p, home: Path, master: Master, file: Path) -> None:
     his = {r["id"] for r in master.db.execute("SELECT id FROM edits WHERE source = 'his' AND piece = ?", (PIECE,))}
     check(ids <= his and not s.waiting, "every tap is in the list, none waiting", (len(ids - his), s.waiting))
 
-    # 8. Solace is away: he sees his taps, also after the app starts afresh, and a line says so.
+    # 8. The sync stops between the word on a score and the score itself: nothing changes yet, and his next tap counts.
+    from_tablet(D1, "1")
+    real = Folder.swap
+    Folder.swap = lambda *_: (_ for _ in ()).throw(KeyboardInterrupt)
+    try:
+        sync.round()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        Folder.swap = real
+    page.wait_for_timeout(8000)
+    check(on_screen() == digits, "a sync that stopped halfway changes nothing on screen", (on_screen(), digits))
+    tap(2, "4")
+    page.wait_for_timeout(1000)
+    digits = ["2", "4", *digits[2:]]
+    check(on_screen() == digits, "his next tap shows", (on_screen(), digits))
+    sync = Sync(master, [Folder("mac", pieces)], said.append)
+    sync.round()
+    digits = ["2", "1", *digits[1:]]
+    check(until(lambda: on_screen() == digits), "when it runs again, both are there", (on_screen(), digits))
+
+    # 9. Solace is away: he sees his taps, also after the app starts afresh, and a line says so.
     tap(3, "2")
     page.wait_for_timeout(1000)
     page.reload()
     open_score()
-    digits = [*digits[:2], "2", *digits[2:]]
+    digits = [*digits[:3], "2", *digits[3:]]
     check(until(lambda: on_screen() == digits), "a tap Solace hasn't had is there after a reload", (on_screen(), digits))
     text = page.get_by_test_id("edit-lines")
     check(until(lambda: text.count() == 1 and "1 change saved on this" in text.inner_text(), 90), "and he is told where it is kept",
           text.inner_text() if text.count() else "no line")
 
-    # 9. Going back: one more round takes in what was still here, and the score is an ordinary file with all of it.
+    # 10. Going back: one more round takes in what was still here, and the score is an ordinary file with all of it.
     sync.round()
     check(in_file().get((F1, FINGER)) == "2" and in_file() == master.settle(PIECE).marks, "after a last round the plain file has every mark", in_file())
     check(not errors, "no errors in the app", errors[:3])
-    check(not [line for line in said if "can't" in line or "left alone" in line], "nothing the sync couldn't do", said[-5:])
+    bad = [line for line in said if "can't" in line or "left alone" in line]
+    check(not bad, "nothing the sync couldn't do", bad)
+    if before_exe:
+        apps[-1].stop()
+        apps.append(App(before_exe, home))
+        page = the_page(p)
+        open_score()
+        check(until(lambda: on_screen() == digits, 5), "the version from before the list shows every mark", (on_screen(), digits))
+        tap(3, "5")
+        want = in_file() | {(F1, FINGER): "5"}
+        check(until(lambda: in_file() == want), "and saves the next one in the score, as it did", (in_file(), want))
 
 
 if __name__ == "__main__":

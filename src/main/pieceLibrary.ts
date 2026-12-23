@@ -10,10 +10,24 @@ import { contentSha256 } from './contentSha';
 import type { ScoreEdits } from './scoreEdits';
 import { SavedMix, VersionMap, applyTrust, groupOf, parseMixes, parseVersions, withMixes } from '../shared/versions';
 
+const BUSY = new Set(['EPERM', 'EBUSY', 'EACCES']);
+
+/** Windows refuses to open a file for the moment another program swaps it (#8543): no piece drops off the list for that. */
+const readSettled = async (filePath: string): Promise<Buffer> => {
+  for (let tries = 0; ; tries++) {
+    try {
+      return await fs.readFile(filePath);
+    } catch (err) {
+      if (tries >= 10 || !BUSY.has((err as NodeJS.ErrnoException).code ?? '')) throw err;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+  }
+};
+
 // Score file -> MusicXML text. A compressed .mxl is a zip whose container.xml
 // names the score document inside.
 export const readScoreFile = async (filePath: string): Promise<string> => {
-  const bytes = await fs.readFile(filePath);
+  const bytes = await readSettled(filePath);
   let text: string;
   if (filePath.toLowerCase().endsWith('.mxl')) {
     const zip = await JSZip.loadAsync(bytes);
@@ -66,7 +80,7 @@ export const readMixes = async (dir: string): Promise<Record<string, SavedMix>> 
 };
 
 const fileSha256 = async (filePath: string) =>
-  createHash('sha256').update(await fs.readFile(filePath)).digest('hex');
+  createHash('sha256').update(await readSettled(filePath)).digest('hex');
 
 /** Every score in `dir` as the Score tab lists it: [{ file, title, musicxml, trust?, group? }]. */
 export const listPiecesIn = async (
@@ -97,7 +111,7 @@ export const listPiecesIn = async (
         // #8543: the score as the list built it, and his own taps that aren't in it yet. A mix is this computer's own.
         let edits;
         if (own && name.endsWith('.musicxml') && !mixTrust.has(name)) {
-          ({ xml: musicxml, edits } = await own.edits.shown(name.slice(0, -'.musicxml'.length), await fs.readFile(path.join(dir, name)), own.taps));
+          ({ xml: musicxml, edits } = await own.edits.shown(name.slice(0, -'.musicxml'.length), await readSettled(path.join(dir, name)), own.taps));
         }
         const group = groupOf(versions, name);
         pieces.push({

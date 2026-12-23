@@ -50,9 +50,12 @@ CREATE TABLE IF NOT EXISTS edits (n INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT U
     device TEXT NOT NULL, counter INTEGER NOT NULL, made INTEGER NOT NULL, received INTEGER NOT NULL,
     numbered_by TEXT NOT NULL, master TEXT NOT NULL, seen INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS edits_of_piece ON edits (piece);
-CREATE TABLE IF NOT EXISTS history (id TEXT PRIMARY KEY, piece TEXT, raw TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS files (piece TEXT, device TEXT, notes TEXT NOT NULL, marks TEXT NOT NULL, PRIMARY KEY (piece, device));
 CREATE TABLE IF NOT EXISTS refused (at INTEGER NOT NULL, id TEXT, raw TEXT NOT NULL, why TEXT NOT NULL);
+-- For score_sync.py. Every score we put (or took over) somewhere: anything else there isn't ours to replace.
+CREATE TABLE IF NOT EXISTS placed (box TEXT, piece TEXT, score TEXT, PRIMARY KEY (box, piece, score));
+-- Every incoming version taken: one that couldn't be removed there is not taken again, over a repair of ours.
+CREATE TABLE IF NOT EXISTS arrived (file TEXT PRIMARY KEY);
 """
 
 
@@ -192,9 +195,9 @@ class Master:
             self._link(piece, notes, head, match(Sheet(data), self.sheet(piece, head)), source)
         return True
 
-    def remember(self, id: str, piece: str | None, raw: str) -> None:
-        """An edit from before the list. The scores have it already: known, never applied."""
-        self.db.execute("INSERT OR IGNORE INTO history VALUES (?, ?, ?)", (id, piece, raw))
+    def was_head(self, piece: str, notes: str) -> bool:
+        """Whether these were the list's own notes, now or earlier: not only a copy it knows of."""
+        return notes == self.head(piece) or self.db.execute("SELECT 1 FROM maps WHERE piece = ? AND new = ?", (piece, notes)).fetchone() is not None
 
     def receive(self, tap: dict, clock_ahead: int = 0) -> str:
         """One tap from a device, as the app wrote it. Says "stored", "known" or "refused"; safe to send again.
@@ -222,7 +225,7 @@ class Master:
         stored = False
         with self.writing():
             for m in marks:
-                if self.db.execute("SELECT 1 FROM edits WHERE id = ? UNION SELECT 1 FROM history WHERE id = ?", (m["id"], m["id"])).fetchone():
+                if self.db.execute("SELECT 1 FROM edits WHERE id = ?", (m["id"],)).fetchone():
                     continue
                 self._add(piece, HIS, m["kind"], m["value"], notes, self._find(piece, notes, m["spot"])[0], id=m["id"], spot=m["spot"], **common)
                 stored = True
@@ -367,7 +370,7 @@ class Master:
             return {"id": id, "measure": bar, "midi": midi, "kind": rows[id]["kind"], "value": rows[id]["value"]}
 
         return {"piece": piece, "score": hashlib.sha256(data).hexdigest(), "master": self.ids[-1], "number": s.number, "notes": self.head(piece),
-                "got": list(rows) + [r["id"] for r in self.db.execute("SELECT id FROM history WHERE piece = ?", (piece,))],
+                "got": list(rows),
                 "waiting": [waiting(id) for id in s.waiting if id in rows], "crossed": [crossed(*pair) for pair in s.unseen]}
 
     # --- our own tools ---

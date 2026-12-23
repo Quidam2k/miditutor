@@ -101,6 +101,7 @@ describe('one tap, one file', () => {
   it('a torn file hides no other tap', async () => {
     await put(PLAIN);
     await edits.add('tiny', on, [tapMark(C, '3')]);
+    expect((await seen()).edits!.foreign).toBeUndefined();
     await fs.writeFile(path.join(dir, 'edits', '00000002-torn.json'), '{"id":"x","mar');
     expect(marks((await seen()).musicxml)).toEqual(['60 3']);
     expect(await edits.state()).toMatchObject({ unsent: 2, readBack: false });
@@ -134,8 +135,24 @@ describe('what he sees', () => {
     await fs.writeFile(path.join(dir, 'tiny.musicxml'), `${PLAIN}\n`); // put there by hand
     const piece = await seen();
     expect(marks(piece.musicxml)).toEqual(['60 4']);
-    expect(piece.edits).toMatchObject({ master: '', number: 0, waiting: [] });
+    expect(piece.edits).toMatchObject({ master: '', number: 0, waiting: [], foreign: true }); // and a line says so
     expect(await edits.state()).toMatchObject({ unsent: 0 }); // the list has it all the same
+  });
+
+  it('a score that is being swapped as the app looks stays on the list', async () => {
+    await put(PLAIN);
+    const real = fs.readFile;
+    let refused = 0;
+    const spy = vi.spyOn(fs, 'readFile').mockImplementation(((file: string, ...rest: []) =>
+      String(file).endsWith('tiny.musicxml') && refused++ % 3 < 2
+        ? Promise.reject(Object.assign(new Error('operation not permitted'), { code: 'EPERM' }))
+        : real(file, ...rest)) as typeof fs.readFile);
+    try {
+      expect((await seen()).musicxml).toBe(PLAIN);
+      expect(refused).toBeGreaterThan(3);
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it('a mark he took away stays away until the score lacks it too', async () => {

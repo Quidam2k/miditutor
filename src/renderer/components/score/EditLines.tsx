@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { copyLine, crossedLine, waitingLine, type Crossed, type CopyState, type PieceEdits } from '../../../shared/scoreEdits';
+import { FOREIGN_LINE, copyLine, crossedLine, waitingLine, type Crossed, type CopyState, type PieceEdits } from '../../../shared/scoreEdits';
 
 /**
  * #8543: where his fingers and ties stand, in a line or two under the toolbar. New words only come while he isn't
@@ -22,7 +22,7 @@ export function EditLines({ edits, paused, onSettle }: {
     return () => window.clearInterval(timer);
   }, [edits]);
 
-  const lines = [waitingLine(edits.waiting), state ? copyLine(state, Date.now()) : ''].filter(Boolean);
+  const lines = [edits.foreign ? FOREIGN_LINE : '', waitingLine(edits.waiting), state ? copyLine(state, Date.now()) : ''].filter(Boolean);
   const crossed = edits.crossed[0];
   if (!lines.length && !crossed) return null;
   const button = 'rounded bg-gray-700 px-2 py-0.5 text-sm text-gray-100 hover:bg-gray-600';

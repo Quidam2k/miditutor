@@ -148,7 +148,9 @@ def test_take_over_keeps_the_file_and_an_edit_made_on_it_finds_its_note(s):
     (s.lib_dir / "p.musicxml").write_bytes(repaired)
     s.sync.round()
     assert (s.lib_dir / "p.musicxml").read_bytes() == repaired
-    assert s.sync.take_over("library") == 1
+    # Its notes may be a repair of ours: only when we looked, and asked twice is not looked.
+    assert s.sync.take_over("library") == s.sync.take_over("library") == 0 and "a repair may be lost" in s.said[-1]
+    assert s.sync.take_over("library", ("p",)) == 1
     s.sync.round()
     assert (s.lib_dir / "p.musicxml").read_bytes() == PLAIN
     assert s.master.data("p", notes_hash(repaired)) == repaired
@@ -337,10 +339,12 @@ def test_a_file_that_cannot_be_replaced_is_named_and_the_others_go_on(f):
     pc = f.boxes[1]
     write = pc.write
     pc.write = lambda rel, data: (_ for _ in ()).throw(PermissionError(13, "in use")) if rel == "a.musicxml" else write(rel, data)
-    for _ in range(3):
+    f.sync.round()
+    assert not any("can't be replaced" in line for line in f.said)  # once is only a clash
+    for _ in range(score_sync.FAILED_ROUNDS):
         f.sync.round()
     assert f.on_pc.sees("a") == {} and f.on_pc.sees("p") == f.on_pc.sees("z") == {f"{A1} finger": "3"}
-    assert sum("a can't be brought there" in line for line in f.said) == 1
+    assert sum("a can't be replaced there" in line for line in f.said) == 1
     assert len(kept(f.pc_dir)) == 2  # not one more for a in each round
     pc.write = write
     f.sync.round()
@@ -351,7 +355,7 @@ def test_a_swap_that_never_goes_through_is_named(f):
     f.sync.round()
     f.on_pc.tap(A1, "1")
     f.mac.swap = lambda rel, *_: (_ for _ in ()).throw(score_sync.Changed(rel))
-    for _ in range(score_sync.CHANGED_ROUNDS - 1):
+    for _ in range(score_sync.FAILED_ROUNDS - 1):
         f.sync.round()
     assert not any("can't be replaced" in line for line in f.said)
     for _ in range(3):
@@ -385,6 +389,121 @@ def test_a_stop_right_after_the_swap_keeps_his_confirmed_lines(f, monkeypatch):
     assert lines[1]["after"] == hashlib.sha256((f.lib_dir / "p.musicxml").read_bytes()).hexdigest()
 
 
+def confirmed(log: Path, start: bytes) -> str:
+    """The score his confirmed lines stand for, as Review follows it (foldReview in src/shared/review.ts)."""
+    at = hashlib.sha256(start).hexdigest()
+    for line in map(json.loads, log.read_text().splitlines()):
+        if line["kind"] == "fingered":
+            assert line["before"] == at
+            at = line["after"]
+    return at
+
+
+@pytest.mark.parametrize("then", ["another tap", "taken away again", "a line of Review's"])
+def test_confirmed_lines_stand_when_the_library_is_busy_and_he_goes_on(f, then):
+    log = f.lib_dir / "review" / "p.events.jsonl"
+    log.parent.mkdir()
+    log.write_text('{"kind":"confirm_system"}\n')
+    f.sync.round()
+    f.on_mac.tap(A1, "1")
+    library = f.boxes[2]
+    swap = library.swap
+    library.swap = lambda rel, *_: (_ for _ in ()).throw(PermissionError(13, "in use"))
+    f.sync.round()
+    if then == "a line of Review's":
+        with log.open("a") as out:
+            out.write('{"kind":"mark"}\n')
+    else:
+        f.on_mac.tap(A1, "2" if then == "another tap" else "")
+    f.sync.round()
+    library.swap = swap
+    f.sync.round()
+    f.sync.round()
+    now = (f.lib_dir / "p.musicxml").read_bytes()
+    assert marks(now) == {"another tap": {f"{A1} finger": "2"}, "taken away again": {}}.get(then, {f"{A1} finger": "1"})
+    assert confirmed(log, PLAIN) == hashlib.sha256(now).hexdigest()
+
+
+def test_files_that_cannot_be_read_or_removed_hold_up_no_other(f):
+    f.sync.round()
+    f.on_mac.tap(A1, "1")
+    f.on_mac.tap(A2, "2")
+    first = sorted((f.mac_dir / "edits").glob("0*.json"))[0].name
+    incoming(f, score("A4q A4q D5h"))
+    read, remove = f.mac.read, f.mac.remove
+    f.mac.read = lambda rels: {rel: data for rel, data in read(rels).items() if not rel.endswith(first)}
+
+    def held(rels):
+        if any(rel.startswith("incoming/") for rel in rels):
+            raise PermissionError(13, "in use")
+        remove(rels)
+    f.mac.remove = held
+    for _ in range(4):
+        assert all(f.sync.round().values())
+    assert f.on_pc.sees() == {f"{A2} finger": "2"} and notes_hash(f.on_pc.on_screen()[0]) == notes_hash(score("A4q A4q D5h"))
+    assert sum(f"{first} can't be read" in line for line in f.said) == sum("can't be removed" in line for line in f.said) == 1
+    assert kept(f.mac_dir).count(score("A4q A4q D5h")) == 1
+    f.mac.read, f.mac.remove = read, remove
+    f.sync.round()
+    f.sync.round()
+    assert f.on_pc.sees() == {f"{A1} finger": "1", f"{A2} finger": "2"} and not list((f.mac_dir / "incoming").iterdir())
+
+
+def test_a_new_piece_and_its_corrected_version_at_the_same_look(f):
+    f.sync.round()
+    new = score("C5q2 E5q")
+    (f.mac_dir / "new.musicxml").write_bytes(new)
+    (f.mac_dir / "incoming").mkdir()
+    (f.mac_dir / "incoming" / "new.1.musicxml").write_bytes(score("C5q F5q"))
+    f.on_mac.tap("1/1/1/76", "3", piece="new")
+    f.sync.round()
+    want = {"1/1/0/72 finger": "2", "1/1/1/77 finger": "3"}
+    assert f.on_mac.sees("new") == f.on_pc.sees("new") == want and not f.master.settle("new").waiting
+
+
+def test_a_restore_knows_what_was_brought_and_taken(f, tmp_path):
+    """A box that slept gets its new scores, and an old incoming file is not taken again over a repair."""
+    import score_backup
+    f.sync.round()
+    file, remove = incoming(f, score("A4q A4q D5h")), f.mac.remove
+    f.mac.remove = lambda rels: (_ for _ in ()).throw(Away("gone"))
+    f.sync.round()
+    f.mac.remove = remove
+    f.master.put("p", score("A4q A4q E5h"), "repair")
+    f.on_mac.tap(A1, "4")  # not seen before the copy is made
+    score_backup.write(score_backup.as_files(f.master), tmp_path / "copy")
+    f.master.db.close()
+    f.master = score_backup.restore(tmp_path / "copy", tmp_path / "new.db")
+    f.restart()
+    f.sync.round()
+    assert f.on_mac.sees() == f.on_pc.sees() == {f"{A1} finger": "4"} and not file.exists()
+    assert notes_hash(f.on_pc.on_screen()[0]) == notes_hash(score("A4q A4q E5h"))
+    assert not any("isn't one we built" in line for line in f.said)
+
+
+def test_scores_from_a_list_we_know_nothing_of_are_named(f, tmp_path):
+    f.sync.round()
+    f.on_mac.tap(A1, "2")
+    other = opened(tmp_path / "other.db")
+    other.start("p", PLAIN, "mac")
+    f.master.db.close()
+    f.master = other
+    f.restart()
+    assert all(f.sync.round().values())
+    assert sum("a list this one knows nothing of" in line for line in f.said) == 3  # each box
+    assert other.settle("p").marks == {(A1, FINGER): "2"}
+
+
+def test_one_file_that_cannot_be_read_is_left_out_over_ssh_too(tmp_path):
+    s = Setup(tmp_path, True)
+    try:
+        assert s.mac.read(["p.musicxml", "gone.musicxml", "p.musicxml"]) == {"p.musicxml": PLAIN}
+        with pytest.raises(OSError):
+            s.mac.write("p.musicxml/no", b"x")
+    finally:
+        s.end()
+
+
 @pytest.mark.parametrize("theirs, words", [
     (with_marks(score("A4q A4q D5h"), {(A2, FINGER): "3"}), "other marks"),  # the same finger, on another note
     (with_marks(PLAIN, {(A2, FINGER): "3"}), "other marks"),
@@ -394,13 +513,18 @@ def test_a_stop_right_after_the_swap_keeps_his_confirmed_lines(f, monkeypatch):
 def test_take_over_leaves_a_file_with_other_marks_alone_and_goes_on(f, theirs, words):
     f.master.start("z", PLAIN, "x")
     (f.lib_dir / "p.musicxml").write_bytes(theirs)
-    (f.lib_dir / "z.musicxml").write_bytes(score("A4q A4q D5h"))
+    f.master.put("z", score("A4q A4q D5h"), "x")
+    (f.lib_dir / "z.musicxml").write_bytes(PLAIN)  # notes the list had before
     f.on_mac.tap(A1, "3")
     f.sync.round()
     assert f.sync.take_over("library") == 1  # z
     assert any("p was left alone" in line and words in line for line in f.said)
     f.sync.round()
-    assert (f.lib_dir / "p.musicxml").read_bytes() == theirs and (f.lib_dir / "z.musicxml").read_bytes() == PLAIN
+    assert (f.lib_dir / "p.musicxml").read_bytes() == theirs and (f.lib_dir / "z.musicxml").read_bytes() == score("A4q A4q D5h")
+    # We looked: whatever it is, it is kept and ours takes its place.
+    assert f.sync.take_over("library", ("p",)) == 1
+    f.sync.round()
+    assert marks((f.lib_dir / "p.musicxml").read_bytes()) == {f"{A1} finger": "3"} and theirs in kept(f.lib_dir)
 
 
 def test_an_older_list_put_back_without_a_word_stops_everything(f, tmp_path):

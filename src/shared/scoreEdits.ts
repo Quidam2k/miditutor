@@ -56,7 +56,11 @@ export interface PieceEdits extends BuiltFrom {
   /** His changes that are kept but have no place in this score yet. */
   waiting: Manifest['waiting'];
   crossed: Crossed[];
+  /** This file isn't one the list built, though it has the piece: his taps from other computers may be missing here. */
+  foreign?: boolean;
 }
+
+export const FOREIGN_LINE = "This copy of the score didn't come from Solace, so fingers you changed on another computer may not show here.";
 
 export const markOf = (m: Pick<TapMark, 'kind' | 'value'>): NoteMark =>
   m.kind === 'tie' ? (m.value ? 'hold' : 'unhold') : ((m.value || null) as NoteMark);

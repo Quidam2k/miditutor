@@ -87,6 +87,7 @@ class Note:
     onset: Fraction
     midi: Fraction
     length: Fraction
+    voice: str
 
     @property
     def key(self) -> str:
@@ -152,7 +153,9 @@ class Sheet:
                         cursor += length
                     midi, staff = _midi(element), _number(element, "staff", Fraction(1))
                     if midi is not None and staff.denominator == 1:
-                        self.notes.append(Note(element, index, int(staff), start / divisions, midi, length / divisions))
+                        voice = _child(element, "voice")
+                        self.notes.append(Note(element, index, int(staff), start / divisions, midi, length / divisions,
+                                               "" if voice is None else (voice.text or "").strip()))
         self.at: dict[str, list[Note]] = {}
         for note in self.notes:
             self.at.setdefault(note.key, []).append(note)
@@ -310,10 +313,11 @@ def _by_bar(old: Sheet, new: Sheet) -> list[tuple[Note, Note]]:
     if len(old.bars) != len(new.bars):
         return []
     was, now = _in_bars(old), _in_bars(new)
-    prints = [[[(n.staff, n.onset, n.midi, n.length) for n in bar] for bar in side] for side in (was, now)]
-    # Each hand by itself as well: one that stayed as it was would hide that the other one moved.
-    for staff in (None, *{n.staff for n in old.notes + new.notes}):
-        if _moved(*([[n for n in bar if staff in (None, n[0])] for bar in side] for side in prints)):
+    # Each hand and each voice by itself as well: one that stayed as it was would hide that another one moved.
+    lanes = {(None, None)} | {lane for n in old.notes + new.notes for lane in ((n.staff, None), (n.staff, n.voice))}
+    for staff, voice in lanes:
+        if _moved(*([[(n.staff, n.onset, n.midi, n.length) for n in bar if staff in (None, n.staff) and voice in (None, n.voice)]
+                     for bar in side] for side in (was, now))):
             return []
     return [pair for a, b in zip(was, now) for pair in _by_staff(a, b)]
 

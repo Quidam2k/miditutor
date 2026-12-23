@@ -36,12 +36,12 @@ def score(*bars: str) -> bytes:
     """Bars of notes; "|" in a bar goes back to its start, for a second voice."""
     out = []
     for i, bar in enumerate(bars):
-        body, length = "", 0
+        body, length, voice = "", 0, 1
         for word in bar.split():
             if word == "|":
-                body, length = body + f"<backup><duration>{length}</duration></backup>", 0
+                body, length, voice = body + f"<backup><duration>{length}</duration></backup>", 0, voice + 1
             else:
-                body += note(word)
+                body += note(word).replace("<voice>1<", f"<voice>{voice}<")
                 length += 0 if "+" in word else LENGTH[word.strip("+~")[1 if word[0] == "r" else 2]][1]
         divisions = "<attributes><divisions>2</divisions></attributes>" if not i else ""
         out.append(f'<measure number="{i + 1}">{divisions}{body}</measure>')
@@ -100,15 +100,6 @@ def test_what_is_in_the_file_is_in_the_list_and_the_file_comes_back_byte_for_byt
     assert marks(with_marks(bare, master.settle("p").marks)) == marks(data) != {}
     with pytest.raises(Refused):
         master.start("p", data, "again")
-
-
-def test_an_edit_from_before_the_list_is_known_and_never_applied(master):
-    master.start("p", score("A4q A4q"), "mac")
-    mac = Device(master, "mac")
-    old = mac.tap(A2, "hold", TIE)
-    master.remember(old["marks"][0]["id"], "p", "{}")
-    assert master.receive(old) == "known"
-    assert marks(master.build("p")) == {}
 
 
 def test_a_mark_on_two_notes_that_share_a_spot_stops_the_start(master):
@@ -458,6 +449,13 @@ def test_bars_that_changed_places_in_one_hand_are_not_hidden_by_the_other():
     assert pairs(score(*was), score("C5q D5q | E3q/2 A3q/2", "E5q F5q | E3q/2 F3q/2"))["1/2/1/55"] == "1/2/1/57"
 
 
+def test_a_voice_that_changed_bars_is_not_hidden_by_the_other_voice_of_that_hand():
+    was = ("C6q E6q G5q | G4h2", "D6q F6q A5q | A4h5")
+    assert pairs(score(*was), score("C6q E6q G5q | A4h", "D6q F6q A5q | G4h")) == {}
+    # One corrected note in that voice is still a correction.
+    assert pairs(score(*was), score("C6q E6q G5q | B4h", "D6q F6q A5q | A4h"))["1/1/0/67"] == "1/1/0/71"
+
+
 def test_a_bar_replaced_by_the_one_beside_it_is_not_paired():
     assert pairs(score("A4q1 C5q E5q", "A4q2 D5q F5q", "G5q"), score("A4q D5q F5q", "A4q D5q F5q", "G5q")) == {}
 
@@ -771,13 +769,14 @@ def test_a_file_from_a_computer_we_never_looked_at_is_not_compared_with_the_macs
 
 def test_a_part_that_fails_leaves_the_rest_of_the_whole(master):
     with master.writing():
-        master.remember("a", None, "{}")
+        keep = lambda name: master.db.execute("INSERT INTO arrived VALUES (?)", (name,))  # noqa: E731
+        keep("a")
         with pytest.raises(ZeroDivisionError), master.writing():
-            master.remember("b", None, "{}")
+            keep("b")
             1 / 0
         with master.writing():
-            master.remember("c", None, "{}")
-    assert [r["id"] for r in master.db.execute("SELECT id FROM history ORDER BY id")] == ["a", "c"]
+            keep("c")
+    assert [r["file"] for r in master.db.execute("SELECT file FROM arrived ORDER BY file")] == ["a", "c"]
 
 
 def test_mixes_and_backups_are_no_pieces(tmp_path):

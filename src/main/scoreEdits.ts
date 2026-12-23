@@ -160,7 +160,10 @@ export class ScoreEdits {
     if (!isScoreXml(xml)) throw new Error('not a MusicXML score');
     const built = await this.builtAs(piece, bytes);
     const notes = built?.notes ?? contentSha256(xml) ?? '';
-    return withOwnTaps(xml, notes, built, taps.filter((t) => t.piece === piece), XML);
+    const own = taps.filter((t) => t.piece === piece);
+    const shown = withOwnTaps(xml, notes, built, own, XML);
+    if (!built && own.length && (await this.manifestNames()).some((n) => n.slice(0, -22) === piece)) shown.edits.foreign = true;
+    return shown;
   }
 
   private async gotSomewhere(): Promise<Set<string>> {

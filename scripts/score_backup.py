@@ -6,6 +6,7 @@
 
 One line per edit, so git keeps every step; the notes of each version as an ordinary score. sums.json is written
 last: a copy cut off halfway, or changed by hand, is refused. Never copy the .db file itself while it is in use.
+DEST is a folder of its own inside the repo. The push takes along whatever else is committed on that branch.
 """
 from __future__ import annotations
 
@@ -21,7 +22,7 @@ import localcfg  # noqa: E402
 from backup_review import keep, repo_of  # noqa: E402
 from score_master import Master  # noqa: E402
 
-TABLES = ("masters", "versions", "heads", "maps", "edits", "history", "files", "refused")
+TABLES = ("masters", "versions", "heads", "maps", "edits", "files", "refused", "placed", "arrived")
 ATTRIBUTES = b"* -text\n"  # git must hand back the very bytes: a score is known by its sum
 
 
@@ -41,6 +42,14 @@ def as_files(master: Master) -> dict[str, bytes]:
                 lines.append(json.dumps(row) + "\n")
             out[f"{table}.jsonl"] = "".join(lines).encode()
     return out
+
+
+def own_folder(dest: Path) -> None:
+    """Raises ValueError unless everything in DEST is ours to write over, commit and push."""
+    ours = {".gitattributes", "scores", "sums.json", *(f"{t}.jsonl" for t in TABLES)}
+    if dest.exists() and repo_of(dest).samefile(dest) or dest.is_dir() and {p.name for p in dest.iterdir()} - ours:
+        raise ValueError(f"{dest} is not a folder of its own for this list")
+    repo_of(dest)
 
 
 def write(files: dict[str, bytes], dest: Path) -> int:
@@ -127,8 +136,9 @@ def main(argv=None) -> int:
             wrong = check(master, dest)
             print("\n".join(wrong) or f"a restore gives the same {len(master.pieces())} scores")
             return 1 if wrong else 0
-        repo_of(dest)  # before anything is written there
+        own_folder(dest)  # before anything is written there
         done = keep(dest, write(as_files(master), dest), "miditutor score list")
+        done["ok"] = done["ok"] and done["pushed"] is not False  # only on this disk is no backup
         print(json.dumps(done))
         return 0 if done["ok"] else 1
     except (ValueError, OSError) as err:
