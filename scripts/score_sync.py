@@ -9,8 +9,9 @@
                                        Writes nothing on the Mac.
 
 A box is a folder of scores: `mac` (over the ssh Review uses, outgoing from here), `pc` (this computer's own
-Pieces folder) and `library`. In each round, per box: take in the taps, then any new or incoming piece, then hand
-over the manifest and the score. A file we didn't build is never replaced: it is named, and waits for us.
+Pieces folder), `library`, and `tablet` once tablet_box is set (tablet_edits.py). In each round, per box: take in
+the taps, then any new or incoming piece, then hand over the manifest and the score. A file we didn't build is
+never replaced: it is named, and waits for us.
 No score moves anywhere while he plays. One piece or file that can't be handled is named, and the rest goes on.
 """
 from __future__ import annotations
@@ -147,6 +148,16 @@ class Folder:
                 return since(json.load(reply))
         except (OSError, ValueError):
             return None
+
+
+class Tablet(Folder):
+    """The tablet's box: a folder here that only tablet_edits.py fills, with the tablet's own clock."""
+
+    def clock_ahead(self) -> int:
+        try:
+            return int(json.loads((self.root / "clock.json").read_bytes())["ahead"])
+        except (OSError, ValueError, KeyError, TypeError):
+            return 0
 
 
 class Shell:
@@ -657,8 +668,10 @@ def main(argv=None) -> int:
     if args.what == "shadow":
         return shadow(master, mac(host), args.out)
     token = Path(os.environ.get("APPDATA", "")) / "MidiTutor" / "api-token"
-    sync = Sync(master, [mac(host), Folder("pc", Path.home() / "MidiTutor Pieces", token=token), Folder("library", Path(library), read_only=True)],
-                lambda line: print(line, flush=True))
+    boxes = [mac(host), Folder("pc", Path.home() / "MidiTutor Pieces", token=token), Folder("library", Path(library), read_only=True)]
+    if tablet := localcfg.get("tablet_box", "MIDITUTOR_TABLET_BOX"):
+        boxes.append(Tablet("tablet", Path(tablet)))
+    sync = Sync(master, boxes, lambda line: print(line, flush=True))
     if args.what == "take-over":
         sync.take_over(args.box, tuple(args.anyway))
         return 0

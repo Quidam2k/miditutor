@@ -81,8 +81,24 @@ async function bakeReview(files: Set<string>) {
   return pieces;
 }
 
+/** #8543: what each score was built from, so his taps can be laid on it. Only where the list has been. */
+async function bakeBuilt(files: string[]) {
+  const out: Record<string, { tag: string; manifest: unknown }> = {};
+  const sum = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex').slice(0, 16);
+  for (const file of files.filter((f) => f.endsWith('.musicxml'))) {
+    const name = `${file.slice(0, -'.musicxml'.length)}.${sum(await fs.readFile(path.join(piecesDir, file)))}.json`;
+    const text = await fs.readFile(path.join(piecesDir, 'master', name)).catch(() => null);
+    if (text) out[file] = { tag: sum(text), manifest: JSON.parse(text.toString('utf8')) };
+  }
+  return out;
+}
+
 async function bakePieces(): Promise<{ count: number; bytes: number }> {
-  const pieces = await listPiecesIn(piecesDir);
+  // #8543: the key for his fingers and ties; no file = switched off, and the tablet is as it was.
+  const editsKey = (await fs.readFile(path.join(os.homedir(), '.config', 'miditutor', 'tablet-edits-key'), 'utf8').catch(() => '')).trim() || undefined;
+  const listed = await listPiecesIn(piecesDir);
+  const built = editsKey ? await bakeBuilt(listed.map((p) => p.file)) : {};
+  const pieces = listed.map((p) => (built[p.file] ? { ...p, built: built[p.file] } : p));
   const homework = await readJson(path.join(piecesDir, 'homework.json'));
   let notebook: unknown[] = [];
   try {
@@ -97,7 +113,7 @@ async function bakePieces(): Promise<{ count: number; bytes: number }> {
     || undefined;
   const review = await bakeReview(new Set(pieces.map((p) => p.file)));
   const added = await readJson(path.join(piecesDir, 'added.json')); // #8269: Review's "Recently added"
-  const data = { builtAt: new Date().toISOString(), pieces, homework, notebook, added, beacon, review };
+  const data = { builtAt: new Date().toISOString(), pieces, homework, notebook, added, beacon, editsKey, review };
   const js = `window.__TUTOR_WEB__ = ${JSON.stringify(data)};\n`;
   await fs.writeFile(path.join(outDir, 'pieces.js'), js, 'utf8');
   // #8301: names this build; an open tutor tab reads it on coming back into view and reloads when it differs.

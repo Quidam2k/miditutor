@@ -3,7 +3,7 @@
 Lookup order for each key: an environment variable, then scripts/local_config.json
 (gitignored, one flat JSON object), then the default the caller passes.
 Keys in use: library, piano_root, scans_inbox, review_backup, pinocchio_host,
-tutor_db, load_state, tutor_url.
+tutor_db, load_state, tutor_url, score_master, tablet_box.
 """
 import json
 import os

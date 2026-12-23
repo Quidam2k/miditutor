@@ -2,10 +2,12 @@
 // Chrome, with no Electron and no preload. This stands in for window.tutorBridge there.
 // His pieces, homework and lesson notes are baked into pieces.js at build time
 // (scripts/build_web.ts), so it works with no network. Practice records live in this
-// browser's localStorage. Everything that writes to his pieces folder (finger saves,
-// mixes, binder print, recorder, the tutor invite) is left out: the app already
-// hides or explains those when the bridge has no such call. Scan review works offline (#8260).
+// browser's localStorage. Fingers and ties are kept here and brought home (webEdits.ts, #8543) once
+// that is switched on. The rest that writes to his pieces folder (mixes, binder print, recorder, the
+// tutor invite) is left out: the app already hides or explains those when the bridge has no such call. Scan review works offline (#8260).
 import { addedAt, homeworkFiles } from '../shared/pieceList';
+import { useMidiStore } from './store/useMidiStore';
+import { WebEdits, keepInStep, type Store, type WebPiece } from './webEdits';
 import { foldReview, type Layout, type MarkCheck, type ReviewEvent } from '../shared/review';
 
 export type Baked = {
@@ -15,6 +17,7 @@ export type Baked = {
   notebook?: unknown[];
   added?: unknown; // added.json (#8269)
   beacon?: string; // status beacon URL on the home LAN (#7132), baked at build time
+  editsKey?: string; // #8543: only in a build made after it was switched on
   review?: Record<string, { sha: string; layout: Layout; events: ReviewEvent[]; trust: unknown }>; // #8260
 };
 
@@ -81,20 +84,38 @@ const WAITING = "Checked at home: Solace looks at it once the tablet's review is
 // Chrome 111 on the Fire writes localStorage to disk late (rate-limited): a force-close lost 30 s
 // of writes on 12/17. IndexedDB is on disk when its transaction completes, so the outbox is kept
 // there too and merged back into localStorage (where tablet_review_pull.py reads it) at load.
-function idb<T>(mode: IDBTransactionMode, run: (store: IDBObjectStore) => IDBRequest<T>): Promise<T | undefined> {
-  if (typeof indexedDB === 'undefined') return Promise.resolve(undefined);
-  return new Promise((resolve) => {
-    const open = indexedDB.open('miditutor-web', 1);
-    open.onupgradeneeded = () => open.result.createObjectStore('kv');
-    open.onerror = () => resolve(undefined);
-    open.onsuccess = () => {
-      const tx = open.result.transaction('kv', mode);
-      const req = run(tx.objectStore('kv'));
-      tx.oncomplete = () => resolve(req.result);
-      tx.onerror = tx.onabort = () => resolve(undefined);
-    };
+let database: Promise<IDBDatabase> | null = null;
+const openDatabase = () => (database ??= new Promise<IDBDatabase>((resolve, reject) => {
+  const open = indexedDB.open('miditutor-web', 1);
+  open.onupgradeneeded = () => open.result.createObjectStore('kv');
+  open.onerror = () => reject(open.error ?? new Error('no database'));
+  open.onsuccess = () => {
+    open.result.onclose = () => (database = null); // Chrome may close it: opened again at the next call
+    resolve(open.result);
+  };
+}).catch((err) => {
+  database = null; // tried again at the next call
+  throw err;
+}));
+
+async function onDisk<T>(mode: IDBTransactionMode, run: (store: IDBObjectStore) => IDBRequest<T>): Promise<T> {
+  const db = await openDatabase();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction('kv', mode, { durability: 'strict' });
+    const req = run(tx.objectStore('kv'));
+    tx.oncomplete = () => resolve(req.result);
+    tx.onerror = tx.onabort = () => reject(tx.error ?? new Error('the tablet could not keep it'));
   });
 }
+
+const idb = <T>(mode: IDBTransactionMode, run: (store: IDBObjectStore) => IDBRequest<T>): Promise<T | undefined> =>
+  onDisk(mode, run).catch(() => undefined);
+
+const editStore: Store = {
+  get: (key) => onDisk('readonly', (s) => s.get(key)),
+  all: (prefix) => onDisk('readonly', (s) => s.getAll(IDBKeyRange.bound(prefix, `${prefix}\uffff`))),
+  put: (key, value) => onDisk('readwrite', (s) => s.put(value, key)).then(() => undefined),
+};
 
 const keepOutbox = (lines: OutboxLine[]) => idb('readwrite', (s) => s.put(lines, OUTBOX));
 
@@ -235,10 +256,32 @@ export function reviewBridge(baked: Baked) {
   };
 }
 
+const PLAYED_MS = 5000; // no notes for this long: a good moment to send and to take in scores
+
+/** #8543: fingers and ties on the tablet. Nothing at all in a build without the key. */
+function editsBridge(baked: Baked, command: (cmd: { type: 'pieces-changed' }) => void) {
+  if (!baked.editsKey || !baked.beacon) return {};
+  const edits = new WebEdits({
+    pieces: (baked.pieces ?? []) as WebPiece[],
+    url: new URL('/tablet/sync', baked.beacon).href,
+    key: baked.editsKey,
+    store: editStore,
+    paused: () => Date.now() - (useMidiStore.getState().noteLog[0]?.timestamp ?? 0) > PLAYED_MS,
+    onChange: () => command({ type: 'pieces-changed' }),
+  });
+  const soon = keepInStep(edits);
+  return {
+    listPieces: () => edits.list() as Promise<never>,
+    editMarks: (...tap: Parameters<WebEdits['add']>) => edits.add(...tap).then(soon),
+    editState: () => edits.state(),
+  };
+}
+
 function install(): void {
   if (window.tutorBridge) return; // the desk app's preload is here: leave it alone
   const baked = window.__TUTOR_WEB__ ?? {};
   const quiet = () => undefined;
+  let command: (cmd: { type: 'pieces-changed' }) => void = quiet;
   // The last few notes, for a check over adb/DevTools that his keys reach the app.
   const notes: unknown[] = [];
   window.__TUTOR_WEB_NOTES__ = notes;
@@ -265,8 +308,12 @@ function install(): void {
     noteStatsSave: (record) => save('noteStats', record),
     controlUsageLoad: () => Promise.resolve(load('controlUsage')),
     controlUsageSave: (record) => save('controlUsage', record),
-    onCommand: () => quiet,
+    onCommand: (cb) => {
+      command = cb;
+      return () => (command = quiet);
+    },
     ...reviewBridge(baked),
+    ...editsBridge(baked, (cmd) => command(cmd)),
   };
   // Ask Chrome to keep this page's storage (his practice records, the review outbox) under storage pressure.
   void navigator.storage?.persist?.().catch(() => undefined);

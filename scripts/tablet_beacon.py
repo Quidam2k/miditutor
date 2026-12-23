@@ -9,6 +9,10 @@ Update channel (read-only, bearer-token protected):
     GET /tablet/manifest        -> <release_root>/current/manifest.txt
     GET /tablet/file/<name>     -> a file listed in that manifest
 
+His fingers and ties from the tablet (#8543, tablet_edits.py), off unless its key file exists:
+    POST /tablet/sync           -> his taps in, the scores that changed out; signed both ways
+    Only from the home network: never over Tailscale, whatever --allow-tailscale says, nor through a proxy.
+
 <release_root>/current.txt holds the name of the active release directory;
 it is re-read on every request so a rollback only needs to re-point it.
 The token is read from --token-file on every request; a missing or empty
@@ -17,6 +21,7 @@ token file disables /tablet/* (503). The token is never logged or echoed.
 Run:
     python3 scripts/tablet_beacon.py [--port 8000] [--bind 0.0.0.0] [--log PATH]
         [--release-root DIR] [--token-file PATH] [--allow-tailscale]
+        [--tablet-box DIR] [--edits-key-file PATH]
 
 Log: data/tablet_beacon.log under the repo root (parent of scripts/) by default.
 Only loopback and private (LAN) addresses are accepted; others get 403.
@@ -29,11 +34,15 @@ import ipaddress
 import json
 import os
 import stat
+import sys
 import threading
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import tablet_edits  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 MAX_BODY = 64 * 1024
@@ -42,6 +51,8 @@ LOCK = threading.Lock()
 LOG_PATH = ROOT / "data" / "tablet_beacon.log"
 DEFAULT_RELEASE_ROOT = ROOT / "data" / "tablet_release"
 DEFAULT_TOKEN_FILE = Path.home() / ".config" / "miditutor" / "tablet-token"
+DEFAULT_TABLET_BOX = ROOT / "data" / "tablet_box"
+DEFAULT_EDITS_KEY_FILE = Path.home() / ".config" / "miditutor" / "tablet-edits-key"
 TAILSCALE_NET = ipaddress.ip_network("100.64.0.0/10")
 
 
@@ -49,6 +60,8 @@ class Handler(BaseHTTPRequestHandler):
     RELEASE_ROOT = DEFAULT_RELEASE_ROOT
     TOKEN_FILE = DEFAULT_TOKEN_FILE
     ALLOW_TAILSCALE = False
+    TABLET_BOX = DEFAULT_TABLET_BOX
+    EDITS_KEY_FILE = DEFAULT_EDITS_KEY_FILE
 
     def log_message(self, fmt, *args):
         pass
@@ -86,7 +99,10 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self._allowed():
             return self._reply(403)
-        if urlparse(self.path).path != "/beacon":
+        path = urlparse(self.path).path
+        if path == "/tablet/sync":
+            return self._tablet_sync()
+        if path != "/beacon":
             return self._reply(404)
         try:
             length = int(self.headers.get("Content-Length") or 0)
@@ -143,6 +159,31 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError:
                 out.append({"bad": ln[:200]})
         self._reply(200, json.dumps(out).encode())
+
+    # ---- his fingers and ties from the tablet (#8543) ---------------------
+
+    def _tablet_sync(self):
+        key = tablet_edits.read_key(Path(self.EDITS_KEY_FILE))
+        if key is None or not Path(self.TABLET_BOX).is_dir():
+            return self._tablet_fail("sync", 503)
+        if ipaddress.ip_address(self.client_address[0]) in TAILSCALE_NET or self.headers.get("X-Forwarded-For"):
+            return self._tablet_fail("sync", 403)
+        length = self.headers.get("Content-Length") or ""
+        if not (length.isascii() and length.isdigit()):
+            return self._tablet_fail("sync", 400)
+        if int(length) > tablet_edits.MOST_BYTES:
+            return self._tablet_fail("sync", 413)
+        body = self.rfile.read(int(length))
+        try:
+            with LOCK:
+                out = tablet_edits.answer(body, Path(self.TABLET_BOX), key)
+        except (OSError, ValueError) as err:  # nothing was said to be kept, so the tablet sends it again
+            print(f"tablet sync failed: {err}", flush=True)
+            return self._tablet_fail("sync", 500)
+        if out is None:
+            return self._tablet_fail("sync", 401)
+        self._reply(200, out, "text/plain; charset=utf-8")
+        self._tablet_log("sync", 200, len(out))
 
     # ---- tablet update channel -------------------------------------------
 
@@ -279,11 +320,15 @@ def main():
     ap.add_argument("--token-file", default=str(DEFAULT_TOKEN_FILE))
     ap.add_argument("--allow-tailscale", action="store_true",
                     help="also accept clients in 100.64.0.0/10")
+    ap.add_argument("--tablet-box", default=str(DEFAULT_TABLET_BOX))
+    ap.add_argument("--edits-key-file", default=str(DEFAULT_EDITS_KEY_FILE))
     args = ap.parse_args()
     LOG_PATH = Path(args.log)
     Handler.RELEASE_ROOT = Path(args.release_root)
     Handler.TOKEN_FILE = Path(args.token_file).expanduser()
     Handler.ALLOW_TAILSCALE = bool(args.allow_tailscale)
+    Handler.TABLET_BOX = Path(args.tablet_box)
+    Handler.EDITS_KEY_FILE = Path(args.edits_key_file).expanduser()
     server = ThreadingHTTPServer((args.bind, args.port), Handler)
     print(f"tablet beacon on {args.bind}:{args.port}, log {LOG_PATH}", flush=True)
     try:

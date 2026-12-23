@@ -7,7 +7,7 @@ import path from 'node:path';
 import { DOMParser, XMLSerializer } from '@xmldom/xmldom';
 import type { NoteMark, XmlImpl } from '../shared/fingering';
 import { isScoreXml } from '../shared/pieceFiles';
-import { BuiltFrom, CopyState, Manifest, PieceEdits, Tap, TapMark, isTaken, parseTap, tapMark, withOwnTaps } from '../shared/scoreEdits';
+import { BuiltFrom, CopyState, Manifest, PieceEdits, Tap, TapMark, isTaken, newTap, parseTap, tapMark, withOwnTaps } from '../shared/scoreEdits';
 import { contentSha256 } from './contentSha';
 import { UnsavedQueue, checkPieceStem, serial } from './scoreFiles';
 
@@ -96,15 +96,10 @@ export class ScoreEdits {
       const id = old?.id ?? randomUUID();
       const known = taps.find((t) => t.id === id);
       if (known) return known;
-      const tap: Tap = {
-        id, piece, device,
-        // At least the time now: were this folder put back from a backup, the next tap still counts as the newest.
-        counter: old?.counter ?? Math.max(Date.now(), ...taps.filter((t) => t.device === device).map((t) => t.counter + 1)),
-        made, master: on.master, seen: on.number, notes: on.notes,
-        marks: marks.map((m, i) => ({ id: `${id}/${i}`, kind: m.kind, value: m.value, measure: m.measure, staff: m.staff, onset: m.onset, midi: m.midi })),
-      };
+      // At least the time now: were this folder put back from a backup, the next tap still counts as the newest.
+      const counter = old?.counter ?? Math.max(Date.now(), ...taps.filter((t) => t.device === device).map((t) => t.counter + 1));
+      const tap = newTap({ id, piece, device, counter, made }, on, marks);
       const text = JSON.stringify(tap);
-      if (!parseTap(text)) throw new Error('not a finger or a tie');
       const file = path.join(this.dir(), this.fileOf(tap));
       await writeForGood(file, text);
       if (await fs.readFile(file, 'utf8') !== text) throw new Error('it did not come back from the disk as written');

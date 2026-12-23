@@ -84,6 +84,16 @@ export function parseTap(text: string): Tap | null {
   }
 }
 
+/** A tap as it is written down. Throws for what isn't a finger or a tie, before he is told it is saved. */
+export function newTap(who: Pick<Tap, 'id' | 'piece' | 'device' | 'counter' | 'made'>, on: BuiltFrom, marks: Omit<TapMark, 'id'>[]): Tap {
+  const tap: Tap = {
+    ...who, master: on.master, seen: on.number, notes: on.notes,
+    marks: marks.map((m, i) => ({ id: `${who.id}/${i}`, kind: m.kind, value: m.value, measure: m.measure, staff: m.staff, onset: m.onset, midi: m.midi })),
+  };
+  if (!parseTap(JSON.stringify(tap))) throw new Error('not a finger or a tie');
+  return tap;
+}
+
 export const isTaken = (tap: Tap, got: ReadonlySet<string>) => tap.marks.every((m) => got.has(m.id));
 
 /** The score he sees: as built, plus his own taps the list hasn't put in it. */
