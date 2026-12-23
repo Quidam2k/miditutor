@@ -9,7 +9,7 @@ const LEFT: [number, number[]][] = [
   [40, [60, 65]], [41, [60, 64]], [41, [67]], [41, [70]], [42, [41, 44]], [42, []], [42, [48]],
   [43, [41, 44]], [43, []], [43, [48]], [44, [41, 46]], [44, []], [44, [48]], [45, [41, 44]],
 ];
-const steps = LEFT.map(([measure, notes]) => ({ measure, notes }));
+const steps = LEFT.map(([measure, notes], i) => ({ measure, notes, beat: i / 2 }));
 const hands = LEFT.map(([, L]) => ({ L, R: [] as number[] }));
 const WHOLE = { first: 1, last: 69 };
 
@@ -26,7 +26,7 @@ describe('Build outward note by note (#8585)', () => {
   it("his example: 41-42 starts on the last note of 41 into 42 and may grow to 40-44", () => {
     expect(start()).toEqual({
       first: 40, last: 44, start: 41, end: 42, clean: 0, need: 3, done: false, out: true, grown: 0,
-      notes: { from: 3, to: 4, start: 3, land: 4 },
+      notes: { from: 3, to: 4, start: 3, land: 4 }, beats: { from: 1.5, to: 2 },
     });
     expect(noteLabel(start(), steps)).toBe('Note by note: 2 notes, bars 41–42 · clean ○○○ 0 of 3 · up to bars 40–44');
   });
@@ -106,6 +106,11 @@ describe('Build outward note by note (#8585)', () => {
     expect(byNote(c)).toBe(true);
     expect(notesFit(c, steps)).toBe(true);
     expect(notesFit(c, steps.slice(0, 4))).toBe(false);
-    expect(notesFit(c, [{ measure: 41, notes: [1] }, ...steps])).toBe(false);
+    expect(notesFit(c, [{ measure: 41, notes: [1], beat: 0 }, ...steps])).toBe(false);
+    // One more stop earlier in the same bar: both saved steps are still in their bars, but on other notes.
+    const inBar = startNotes(steps, { first: 40, last: 44 }, 3, 3)!;
+    const corrected = [...steps.slice(0, 2), { measure: 41, notes: [62], beat: 0.75 }, ...steps.slice(2)];
+    expect(notesFit(inBar, steps)).toBe(true);
+    expect(notesFit(inBar, corrected)).toBe(false);
   });
 });

@@ -279,12 +279,18 @@ def _midi(name):
 
 def _slow_bars(gaps):
     """Bars where a step took over twice his usual time for this piece (the app's
-    hesitation rule: >= 8 gaps, gaps over 10 s are breaks, not hesitations)."""
-    usable = [g for g, _ in gaps if g <= 10_000]
-    if len(usable) < 8:
-        return []
-    limit = 2 * statistics.median(usable)
-    slow = Counter(bar for g, bar in gaps if limit < g <= 10_000)
+    hesitation rule: >= 8 gaps, gaps over 10 s are breaks, not hesitations). A swing
+    piece's gaps carry the beats they should take (#8586): those are judged by the beat,
+    and must also come half a beat late, as in practiceRollup.ts."""
+    slow = Counter()
+    plain = [(g, bar) for g, bar, beats in gaps if beats is None and g <= 10_000]
+    if len(plain) >= 8:
+        limit = 2 * statistics.median(g for g, _ in plain)
+        slow.update(bar for g, bar in plain if g > limit)
+    swung = [(g, bar, beats) for g, bar, beats in gaps if beats and g <= 10_000]
+    if len(swung) >= 8:
+        beat = statistics.median(g / beats for g, _, beats in swung)
+        slow.update(bar for g, bar, beats in swung if g > 2 * beats * beat and g - beats * beat > beat / 2)
     return [[b, c] for b, c in sorted(slow.items(), key=lambda kv: (-kv[1], kv[0]))[:10]]
 
 
@@ -473,10 +479,11 @@ class _Day:
         if step is not None and isinstance(ev.get("expected"), list):
             pe["exp"][step] = {m for m in map(_midi, ev["expected"]) if m is not None}
         if key in RIGHT and step is not None and bar is not None and ts is not None:
-            last = pe["last_right"]
-            if last is not None and step == last[0] + 1:
-                pe["gaps"].append((ts - last[1], bar))
-            pe["last_right"] = (step, ts)
+            last, beat = pe["last_right"], ev.get("beat")
+            beat = beat if isinstance(beat, (int, float)) else None
+            if last is not None and step == last[0] + 1 and (beat is None) == (last[2] is None):
+                pe["gaps"].append((ts - last[1], bar, None if beat is None else beat - last[2]))
+            pe["last_right"] = (step, ts, beat)
         if key == "wrong":
             pe["wrong"] += 1
             if bar is not None:
@@ -497,7 +504,10 @@ class _Day:
             if self._help_off():
                 s["help"].add(bar)
 
+    # part (#8585, Build outward note by note): a lap of a few notes is no lap of those bars.
     def _on_lap(self, ev, ts):
+        if ev.get("part") is True:
+            return
         fb, lb = _int(ev.get("firstBar")), _int(ev.get("lastBar"))
         if fb is not None and lb is not None:
             self.loop = (fb, lb)
@@ -513,11 +523,11 @@ class _Day:
             entry["laps"] += 1
 
     def _on_spoiled(self, ev, ts):
-        if ev.get("first") is True:
+        if ev.get("first") is True and ev.get("part") is not True:
             self._piece_entry()["spoiled_laps"] += 1
 
     def _on_celebrate(self, ev, ts):
-        if ev.get("what") == "lap":
+        if ev.get("what") == "lap" and ev.get("part") is not True:
             self._piece_entry()["clean_laps"] += 1
 
     def _on_bare(self, ev, ts):

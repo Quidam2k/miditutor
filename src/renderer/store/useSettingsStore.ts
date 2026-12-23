@@ -7,6 +7,7 @@ import type { AdviceQuiet, AdviceRule } from '../engine/Advice';
 import { quietToday } from '../engine/Advice';
 import { removeSpot, SPOT_KEEP_DAYS, undoMerge, type Dismissed, type Spot, type SpotMerge, type Unjoined } from '../engine/TroubleSpots';
 import { NOTE_CLEAN } from '../engine/NoteOutward';
+import type { SwingMode } from '../engine/Swing';
 import { persist } from 'zustand/middleware';
 import { Clef } from '../types/music';
 import { ExerciseType } from '../types/exercise';
@@ -117,6 +118,11 @@ interface SettingsState {
   adviceOn: boolean;
   adviceQuiet: AdviceQuiet;
   quietAdvice: (rule: AdviceRule, day: string) => void;
+  /** #8586: swing per piece title (none = Auto, as the score is marked), and the day its "came out even" line last showed. */
+  swingMode: Record<string, SwingMode>;
+  swingSaid: Record<string, string>;
+  setSwingMode: (title: string, mode: SwingMode) => void;
+  sayingSwing: (title: string, day: string) => void;
   /** Keep going's tempo per piece, so he picks up where he left off. */
   keepBpms: Record<string, number>;
   /** #5521 clean-run celebrations, each on its own: a ding per clean lap, a glow wave, a finale. */
@@ -263,6 +269,10 @@ export const useSettingsStore = create<SettingsState>()(
       adviceOn: true,
       adviceQuiet: {},
       quietAdvice: (rule, day) => set((s) => ({ adviceQuiet: quietToday(s.adviceQuiet, rule, day) })),
+      swingMode: {},
+      swingSaid: {},
+      setSwingMode: (title, mode) => set((s) => ({ swingMode: { ...s.swingMode, [title]: mode } })),
+      sayingSwing: (title, day) => set((s) => ({ swingSaid: { ...s.swingSaid, [title]: day } })),
       keepBpms: {},
       celebrateChime: true,
       celebrateWave: false,

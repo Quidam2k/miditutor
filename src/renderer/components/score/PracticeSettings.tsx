@@ -2,6 +2,7 @@
 // (#5516), keep awake (#5522), clean-run celebrations (#5521). All persist.
 import { useState } from 'react';
 import { useSettingsStore, type PrefKey } from '../../store/useSettingsStore';
+import type { SwingMode } from '../../engine/Swing';
 import { LessonNotes } from './LessonNotes';
 
 type Toggle = Exclude<PrefKey, 'grazeMs' | 'minVelocity' | 'trainingWheels' | 'eyesUp' | 'eyesUpMs' | 'missVolume' | 'missKind' | 'playOn' | 'spotClean' | 'climbReaction'>; // #6047, #5799
@@ -38,7 +39,7 @@ function Num({ label, title, value, max, onChange, testId }: {
   );
 }
 
-export function PracticeSettings({ btn }: { btn: string }) {
+export function PracticeSettings({ btn, piece, swingMark }: { btn: string; piece: string; swingMark: boolean }) {
   const [open, setOpen] = useState(false);
   const [notes, setNotes] = useState(false); // #6112
   const s = useSettingsStore();
@@ -94,6 +95,23 @@ export function PracticeSettings({ btn }: { btn: string }) {
           >
             Lesson notes…
           </button>
+          {/* #8586 */}
+          <label
+            className="flex items-center justify-between gap-3"
+            title="How this piece's eighth notes go. Auto: as the score is marked. Swing: long, short. Straight: even, and nothing is said about swing. Keep going and Play it for me follow it from their next start."
+          >
+            Eighths, this piece
+            <select
+              value={s.swingMode[piece] ?? 'auto'}
+              onChange={(e) => s.setSwingMode(piece, e.target.value as SwingMode)}
+              className="rounded bg-gray-800 px-1 text-gray-100"
+              data-testid="swingMode"
+            >
+              <option value="auto">{swingMark ? 'Auto: swing' : 'Auto: even'}</option>
+              <option value="swing">Swing</option>
+              <option value="straight">Straight</option>
+            </select>
+          </label>
           <div className="mt-1 border-t border-gray-700 pt-2 text-xs uppercase tracking-wide text-gray-500">Play it for me</div>
           <label
             className="flex items-center justify-between gap-3"

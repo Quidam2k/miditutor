@@ -168,7 +168,36 @@ def test_slow_bars_need_eight_gaps_and_skip_breaks():
         lines += fol(t, step, 1 + step // 4, ["C4"])
     p = th.summarize_day(lines)["sessions"][0]["pieces"][0]
     assert p["slow_bars"] == [[2, 1]]
-    assert th._slow_bars([(500, 1)] * 7) == []
+    assert th._slow_bars([(500, 1, None)] * 7) == []
+
+
+def test_a_good_swing_is_not_slow():
+    """#8586: long-short eighths, the beat logged with each step; one real wait in bar 3."""
+    def lines(beats, wait):
+        out, t = [ev("piece", T0 - 10, piece="Blues")], T0
+        for step in range(1, 32):
+            beat = step // 2 + (0.7 if step % 2 else 0)
+            t += 2000 if wait and step == 20 else 0
+            extra = {"beat": beat} if beats else {}
+            out.append(ev("noteon", t + beat * 1000, note=60, velocity=60, source="hardware"))
+            out.append(ev("follow", t + beat * 1000, result="advance", step=step, bar=1 + step // 8,
+                          note=60, expected=["C4"], **extra))
+        return out[:-2]
+
+    def slow(*a):
+        return th.summarize_day(lines(*a))["sessions"][0]["pieces"][0]["slow_bars"]
+    assert slow(False, False)  # by plain gaps, every long eighth looked slow
+    assert slow(True, False) == []
+    assert slow(True, True) == [[3, 1]]
+
+
+def test_laps_of_a_few_notes_are_not_laps():
+    """#8585 Build outward note by note marks its laps part."""
+    lines = [ev("piece", T0 - 10, piece="Tune")] + note(T0, 41)
+    lines += [ev("celebrate", T0 + 1, what="lap", part=True), ev("lap-spoiled", T0 + 2, first=True, part=True),
+              ev("lap", T0 + 3, lap=2, firstBar=41, lastBar=42, part=True)]
+    p = th.summarize_day(lines)["sessions"][0]["pieces"][0]
+    assert (p["laps"], p["clean_laps"], p["spoiled_laps"], p["loops"]) == (0, 0, 0, [])
 
 
 def _write_lib(tmp_path, match="exact"):

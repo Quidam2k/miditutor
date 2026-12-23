@@ -16,11 +16,12 @@ import { beatMs, clampBpm, closeLap, countInBeats, countInClicks, keepNote, lapB
 import { climbLabel, climbLap, climbPercent, parseTempo, startClimb, type Climb } from '../../engine/TempoClimb';
 import { rolandOffNow, rolandSend, setRolandSink } from '../../engine/RolandMetronome';
 import { markedTempo, playedTempo } from '../../engine/Tempo';
+import { evenBars, measureSwing, newSwingRun, readSwing, swingFigure, swingFor, swingNote, swingSteps } from '../../engine/Swing';
 import { glideMs, glideProgress, letGo } from '../../engine/glide';
 import { slowBars, speedVsMisses } from '../../engine/SpeedMisses';
 import {
   ADVICE_PAUSE_MS, ADVICE_STALE_MS, actionLabel, gapOpen, hotSpotsCard, mayOffer, pauseCard, pedalBlurCard, reshapeCard, speedCard, spotBackCard,
-  velocityCard, worseCard, type AdviceCard, type AdviceRule,
+  swingCard, velocityCard, worseCard, type AdviceCard, type AdviceRule,
 } from '../../engine/Advice';
 import { buildPlan, LESSON_MIN_LAPS, lessonLabel, lessonLapDone, nextLabel, skipStep, type LessonState } from '../../engine/LessonPlan';
 import { hotSpots, loopReshape, pauseBefore, spotBack, velocityOutlier, worseThanBest, type Run, type VelSample } from '../../engine/AdviceRules';
@@ -833,6 +834,8 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
   // #6530 C: climb = the tempo climb riding on this run; roland = the piano's own metronome is clicking.
   const keepRef = useRef<{
     run: KeepRun; timer: number; step: number;
+    /** #8586: the steps on this run's clock: a swing piece's off-beat eighths come later. */
+    steps: ScoreStep[];
     /** #6587: the click grid (count-in first, then the lap) and how far through it we are. */
     clicks: Click[]; ci: number; counting: boolean;
     climb: Climb | null; climbKey: string; roland: boolean; rolandOn: boolean;
@@ -1003,6 +1006,7 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
   const lapsSinceAdviceRef = useRef(0);
   const keepLapsSinceAdviceRef = useRef(0);
   const checkAdviceRef = useRef<(bars: { first: number; last: number }, kind: 'lap' | 'pass' | 'keep') => void>(() => {});
+  const judgeSwingRef = useRef<() => void>(() => {}); // #8586
   const spotPassRef = useRef<() => void>(() => {});
   const checkSpotsRef = useRef<(range: { first: number; last: number }, opening?: boolean) => void>(() => {});
   const [spotTip, setSpotTip] = useState('');
@@ -1047,9 +1051,10 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
     }
     const sound = useSettingsStore.getState().missSound;
     const played = thudMiss();
+    const part = byNote(chunkRef.current) ? { part: true } : {}; // #8585: a few notes, not a lap of those bars
     // #11561: say what the audio context was doing, so "didn't hear it" can be told apart from "never played".
-    if (played) void played.then((audio) => reportEvent('lap-spoiled', { sound, audio, first }));
-    else if (first) reportEvent('lap-spoiled', { sound, audio: undefined, first });
+    if (played) void played.then((audio) => reportEvent('lap-spoiled', { sound, audio, first, ...part }));
+    else if (first) reportEvent('lap-spoiled', { sound, audio: undefined, first, ...part });
   }, [thudMiss]);
   const missSound = useSettingsStore((s) => s.missSound);
   const missVolume = useSettingsStore((s) => s.missVolume);
@@ -1377,6 +1382,13 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
   const markedBpm = useMemo(() => piece.targetBpm ?? markedTempo(piece.xml), [piece.targetBpm, piece.xml]);
   const markedBpmRef = useRef(markedBpm);
   markedBpmRef.current = markedBpm;
+  // #8586: the swing in force here (null = even eighths), from the score's mark and his choice for the piece.
+  const swingMark = useMemo(() => readSwing(piece.xml), [piece.xml]);
+  const swingShare = swingFor(useSettingsStore((s) => s.swingMode[piece.label]), swingMark);
+  const swingShareRef = useRef(swingShare);
+  swingShareRef.current = swingShare;
+  // What he struck since the lap (or his last pause) began, on which steps and for which swing.
+  const swingRunRef = useRef({ steps: [] as ScoreStep[], share: null as number | null, run: newSwingRun() });
   // #6530 C: a tempo JP set for this piece in his homework notes ("♩ = 80"), the climb's default target.
   const [homeworkBpm, setHomeworkBpm] = useState<number | null>(null);
   useEffect(() => {
@@ -1919,6 +1931,7 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
     lapWrongRef.current = 0;
     lapWrongBarsRef.current = new Set();
     lapSkippedRef.current = false;
+    swingRunRef.current.run = newSwingRun(); // #8586
     exprRef.current?.reset();
     exprNewPassRef.current = false;
     setExprFindings([]);
@@ -2039,6 +2052,7 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
     const first = range?.first ?? cursorIndexRef.current;
     const last = range?.last ?? f.steps.length - 1;
     if (!f.steps[first]) return;
+    const steps = swingSteps(f.steps, swingShareRef.current); // #8586
     const bpm = piece.targetBpm ?? 80;
     watchBpmRef.current = bpm;
     setWatching(true);
@@ -2046,15 +2060,15 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
 
     const playStep = (i: number) => {
       if (run !== watchRunRef.current) return;
-      const step = f.steps[i];
-      const nextBeat = i < last ? f.steps[i + 1].beat : step.beat + 1;
+      const step = steps[i];
+      const nextBeat = i < last ? steps[i + 1].beat : step.beat + 1;
       const durationSeconds = (nextBeat - step.beat) * 60 / bpm;
       moveCursorTo(i);
       setMeasure(step.measure);
       setWatchNotes(step.notes);
       // #6425: tied chords and held notes sound their full written length.
       const byEnd = new Map<number, number[]>();
-      for (const [midi, end] of soundUntil(f.steps, i, last, f.steps[last].beat + 1)) {
+      for (const [midi, end] of soundUntil(steps, i, last, steps[last].beat + 1)) {
         byEnd.set(end, [...(byEnd.get(end) ?? []), midi]);
       }
       for (const [end, group] of byEnd) sound(group, (end - step.beat) * 60 / bpm);
@@ -2117,6 +2131,7 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
         seen = ev;
         lastAt = now;
       }
+      if (now - lastAt >= ADVICE_PAUSE_MS) judgeSwingRef.current(); // #8586
       const p = pendingAdviceRef.current;
       // Not over Keep going, Play it for me, Block, Key first or Pause.
       if (!p || !scoreActive.current || keepRef.current || keepStartingRef.current || watchBpmRef.current !== null || blockRef.current ||
@@ -2125,6 +2140,10 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
       const st = useSettingsStore.getState();
       // Stale: another piece, another loop since, or found over 2 minutes ago.
       if (p.piece !== pieceNameRef.current || p.loop !== loopKeyOf() || now - p.at > ADVICE_STALE_MS || !st.adviceOn || !mayOffer(p.card.rule, now, localDay(), lastAdviceAt(), st.adviceQuiet)) return;
+      if (p.card.rule === 'swing') {
+        if (swingShareRef.current === null) return; // he has set it to Straight since
+        st.sayingSwing(pieceLabelRef.current, localDay()); // #8586: once per piece per day
+      }
       adviceShownAtRef.current = now;
       setAdvice(p.card);
       reportEvent('advice', { ...p.card.data, rule: p.card.rule, text: p.card.text, shown: true });
@@ -2159,7 +2178,7 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
       return;
     }
     if (followerRef.current !== f || keepRef.current) return;
-    const steps = f.steps;
+    const steps = swingSteps(f.steps, swingShareRef.current); // #8586
     // His loop, lap after lap; with no loop, the whole piece once from the top.
     const looping = !!f.range;
     const first = f.range?.first ?? 0;
@@ -2181,7 +2200,7 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
     if (followerRef.current !== f || keepRef.current || useMidiStore.getState().pausedAt !== null) return;
     const run = startKeep(first, last, bpm, Date.now() + count * beatMs(bpm));
     // A climb, or a Roland that won't click, always has the app's click (this run only; his Click setting is never changed).
-    keepRef.current = { run, timer: 0, step: -2, clicks: [...countInClicks(steps, first), ...lapClicks(steps, first, last)], ci: 0, counting: true,
+    keepRef.current = { run, steps, timer: 0, step: -2, clicks: [...countInClicks(steps, first), ...lapClicks(steps, first, last)], ci: 0, counting: true,
       climb: climbing, roland, rolandOn: false, climbKey, click: slowerBpm !== undefined || !!climbing || (startPrefs.rolandClick && !roland) };
     setClimb(climbing);
     setClickState(startPrefs.rolandClick ? (roland ? 'roland-wait' : odd ? 'roland-meter' : 'roland-missing') : startPrefs.keepClick || slowerBpm !== undefined || climbing ? 'app' : 'quiet');
@@ -2629,6 +2648,29 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
       });
     }, 300);
   };
+  // #8586: how his eighths swung since the lap (or his last pause) began: logged, and if a run of bars came out
+  // even in a piece that swings, a line that waits for a pause like the other advice.
+  judgeSwingRef.current = () => {
+    const { steps, share, run } = swingRunRef.current;
+    swingRunRef.current = { steps: [], share: null, run: newSwingRun() };
+    // Another piece or hand since: these steps are gone.
+    if (share === null || share !== swingShareRef.current || steps !== followerRef.current?.steps) return;
+    const beats = measureSwing(steps, run);
+    const figure = swingFigure(beats);
+    if (!figure) return;
+    const even = evenBars(steps, beats, share, markedBpmRef.current);
+    reportEvent('swing', { ...figure, want: Math.round(share * 1000) / 1000, marked: markedBpmRef.current, even });
+    // What he just played is the newer word: a swing line still waiting is out of date.
+    if (pendingAdviceRef.current?.card.rule === 'swing') pendingAdviceRef.current = null;
+    const st = useSettingsStore.getState();
+    const day = localDay();
+    if (!even || !st.adviceOn || pendingAdviceRef.current || st.swingSaid[pieceLabelRef.current] === day || !gapOpen(Date.now(), lastAdviceAt())) return;
+    pendingAdviceRef.current = { card: swingCard(even), piece: pieceNameRef.current, loop: loopKeyOf(), at: Date.now() };
+  };
+  // Straight chosen while the line is up: it goes.
+  useEffect(() => {
+    if (swingShare === null) setAdvice((a) => (a?.rule === 'swing' ? null : a));
+  }, [swingShare]);
   const playSlower = async (tryBpm: number) => {
     // The whole piece, from the top, at his clean tempo, with the click. restart() also stops a watch.
     if (followerRef.current?.range) applyLoop(null);
@@ -2668,7 +2710,8 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
   };
   const closeAdvice = (action: 'not-today' | 'close') => {
     const rule = advice?.rule ?? 'speed';
-    if (action === 'not-today') useSettingsStore.getState().quietAdvice(rule, localDay());
+    // The swing line is already done for this piece today; other pieces may still have theirs (#8586).
+    if (action === 'not-today' && rule !== 'swing') useSettingsStore.getState().quietAdvice(rule, localDay());
     setAdvice(null);
     reportEvent('advice', { rule, action });
   };
@@ -3024,7 +3067,7 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
     const prefs = useSettingsStore.getState();
     if (prefs.celebrateChime) void playLapChime();
     if (prefs.celebrateWave && range) startWave(range.first, range.last, 0.45);
-    reportEvent('celebrate', { what: 'lap', chime: prefs.celebrateChime, wave: prefs.celebrateWave && !!range });
+    reportEvent('celebrate', { what: 'lap', chime: prefs.celebrateChime, wave: prefs.celebrateWave && !!range, ...(byNote(chunkRef.current) ? { part: true } : {}) }); // #8585
   }, [startWave]);
 
   // One lap wrapped. Clean (no wrong note in it) counts toward the chunk; enough of
@@ -3733,10 +3776,9 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
     return subscribeMidi((state, prev) => {
       const ev = state.lastNoteOn;
       const k = keepRef.current;
-      const f = followerRef.current;
-      if (!ev || ev === prev.lastNoteOn || !k || !f) return;
+      if (!ev || ev === prev.lastNoteOn || !k) return;
       if (ev.velocity < useSettingsStore.getState().minVelocity) return;
-      const res = keepNote(k.run, f.steps, ev.note, Date.now());
+      const res = keepNote(k.run, k.steps, ev.note, Date.now());
       if (res === 'hit') setKeep((s) => s && { ...s, hit: s.hit + 1 });
       else if (res === 'wrong') {
         setKeep((s) => s && { ...s, wrong: s.wrong + 1 });
@@ -3878,9 +3920,21 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
         pedal,
         sounding: [...sounding],
         lap: f.lap,
+        // #8586: where the step falls when swung, so a long eighth isn't logged as a hesitation.
+        ...(swingShareRef.current !== null && step ? { beat: Math.round(swingSteps(f.steps, swingShareRef.current)[idx].beat * 1000) / 1000 } : {}),
         // #5657 (f): the written fingers of this step, so the roll-up can say which finger misses.
         ...(result.kind === 'wrong' || result.kind === 'stray' ? { fingers: writtenFingers(stepNotesRef.current[idx]) } : {}),
       });
+
+      // #8586: when each note of a swing piece was struck. A lap that wrapped, or a jump back, starts afresh.
+      const swing = swingShareRef.current;
+      if (swing !== null && result.kind !== 'ignored' && !byNote(chunkRef.current)) {
+        const s = swingRunRef.current;
+        if (idx < s.run.last) judgeSwingRef.current();
+        if (s.steps !== f.steps || s.share !== swing || idx < s.run.last) swingRunRef.current = { steps: f.steps, share: swing, run: newSwingRun() };
+        swingNote(swingRunRef.current.run, idx, ev.timestamp, credited);
+        if (result.kind === 'loop' || result.kind === 'complete') judgeSwingRef.current();
+      }
 
       const expr = exprRef.current;
       if (expr && credited) {
@@ -5902,8 +5956,8 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
           <PracticeReport btn={btn} piece={pieceName} onLoopBar={(bar) => applyLoop({ first: bar, last: bar })} onAddSpot={addSpotAt} onBlockBar={(bar) => {
             applyLoop({ first: bar, last: bar });
             startBlock({ first: bar, last: bar });
-          }} disabled={watching || keeping || status !== 'ready'} />
-          <PracticeSettings btn={btn} />
+          }} disabled={watching || keeping || status !== 'ready'} swings={swingShare !== null} />
+          <PracticeSettings btn={btn} piece={piece.label} swingMark={swingMark !== null} />
           {slot('loopBars')}
           {/* While it plays for him, the timer owns the cursor. */}
           {slot('prev')}
@@ -6057,7 +6111,7 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
                     </button>
                     <button
                       onClick={toggleOutward}
-                      disabled={watching || !!block || (!!chunk && !chunk.out) || (!chunk && loopBars.first === firstPieceBar && loopBars.last === lastBar)}
+                      disabled={watching || !!block || (!!chunk && !chunk.out) || (!chunk && growBy === 'bar' && loopBars.first === firstPieceBar && loopBars.last === lastBar)}
                       className={`${btn} ${chunk?.out ? 'bg-yellow-500 text-gray-950 hover:bg-yellow-400' : ''}`}
                       title="Loop just this spot; after enough clean laps, add a bar on each side, until it fills the smallest starred range around it (or the whole piece)"
                       data-testid="build-outward"

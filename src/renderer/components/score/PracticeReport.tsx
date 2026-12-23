@@ -2,15 +2,18 @@
 // The same roll-up is on the tutor API (GET /rollup) for "Bring in the tutor" and the bots.
 import { useState } from 'react';
 import type { PieceRollup, Rollup } from '../../../shared/practiceRollup';
+import { MIN_BEATS } from '../../engine/Swing';
 
 const getBridge = () =>
   (window as unknown as { tutorBridge?: { practiceRollup?: (days: number) => Promise<Rollup | null> } }).tutorBridge;
 const pct = (rate: number) => `${Math.round(rate * 100)}%`;
 const HAND = { L: 'Left', R: 'Right', '?': '' } as const;
 
-export function PracticeReport({ btn, piece, onLoopBar, onBlockBar, onAddSpot, disabled }: {
+export function PracticeReport({ btn, piece, onLoopBar, onBlockBar, onAddSpot, disabled, swings }: {
   btn: string; piece: string; onLoopBar: (bar: number) => void; onBlockBar?: (bar: number) => void;
   onAddSpot?: (bar: number) => void; disabled?: boolean;
+  /** #8586: this piece swings (not when he has set it to Straight). */
+  swings?: boolean;
 }) {
   const [open, setOpen] = useState(false);
   const [data, setData] = useState<PieceRollup | null | 'none'>(null);
@@ -108,6 +111,11 @@ export function PracticeReport({ btn, piece, onLoopBar, onBlockBar, onAddSpot, d
                   </div>
                 ))}
               </div>
+              {swings && data.swing && data.swing.beats >= MIN_BEATS && (
+                <p data-testid="report-swing">
+                  Your swing: the first eighth took {pct(data.swing.share)} of the beat (50% is even, 67% is a full swing).
+                </p>
+              )}
               {data.days.length > 1 && (
                 <div className="text-xs text-gray-400">
                   By day: {data.days.map((d) => `${d.date.slice(5)} ${pct(d.rate)}`).join(' · ')}

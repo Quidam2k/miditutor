@@ -38,6 +38,9 @@ describe('rollup', () => {
       piece('A'), follow('wrong', 41), spoiled, { ...lap, part: true, bpm: 60, wrong: 1, firstBar: 41, lastBar: 42 }, follow('loop', 41), lap,
     ] }]).pieces;
     expect([p.misses, p.laps, p.cleanLaps, p.runs]).toEqual([1, 1, 1, []]);
+    // He misses, leaves the drill before a lap ends, then plays the whole loop clean.
+    const [q] = rollup([{ date: '2026-12-23', entries: [piece('A'), follow('wrong', 41), { ...spoiled, part: true }, follow('loop', 41), lap] }]).pieces;
+    expect([q.laps, q.cleanLaps]).toEqual([1, 1]);
   });
 
   it('attributes strikes and laps before any piece to unknown', () => {
@@ -261,5 +264,39 @@ describe('runs (#6530 D)', () => {
       { date: '2026-11-19', at: 13, kind: 'keep', bpm: 60, wrong: 3, firstBar: 5, lastBar: 8, wrongBars: [] },
     ]);
     expect(p.laps).toBe(3);
+  });
+
+  describe('swing (#8586)', () => {
+    // Eight bars of eighths at a beat a second, two steps a beat; `late` = ms to wait before a step.
+    const played = (share: number, beats: boolean, late: Record<number, number> = {}) => {
+      let shift = 0;
+      return [piece('Blues'), ...Array.from({ length: 64 }, (_, i) => {
+        shift += late[i] ?? 0;
+        const beat = Math.floor(i / 2) + (i % 2 ? share : 0);
+        return { kind: 'follow', result: 'advance', bar: Math.floor(i / 8) + 1, note: 60, step: i, timestamp: 1000 + beat * 1000 + shift, ...(beats ? { beat } : {}) };
+      })];
+    };
+    const slow = (entries: unknown[]) => rollup([{ date: '2026-12-23', entries }]).pieces[0].spotBars.map((b) => [b.bar, b.hesitations]);
+
+    it('a good long-short swing is no hesitation, even a deep one', () => {
+      // From an off-beat pickup: more short eighths than long ones, so a short one is his usual gap.
+      const pickup = (beats: boolean) => played(0.7, beats).filter((e) => !('step' in e) || (e.step > 0 && e.step < 63));
+      expect(slow(pickup(false)).length).toBeGreaterThan(0); // the old way of counting marked every long one
+      expect(slow(pickup(true))).toEqual([]);
+    });
+    it('a real wait still is, before a long or a short eighth', () => {
+      expect(slow(played(2 / 3, true, { 9: 1500 }))).toEqual([[2, 1]]);
+      expect(slow(played(2 / 3, true, { 18: 1000 }))).toEqual([[3, 1]]);
+      expect(slow(played(2 / 3, true, { 18: 400 }))).toEqual([]); // twice the short eighth, but not half a beat late
+    });
+    it('straight pieces log no beat and count as before', () => {
+      expect(slow(played(0.5, false, { 9: 1500 }))).toEqual([[2, 1]]);
+    });
+    it('averages his swing by beats, and says nothing where there is none', () => {
+      const sw = (share: number, beats: number) => ({ kind: 'swing', timestamp: 0, share, beats });
+      const r = rollup([{ date: '2026-12-23', entries: [piece('Blues'), sw(0.5, 10), sw(0.6, 30), sw(NaN, 5), piece('Minuet'), follow('advance')] }]);
+      expect(r.pieces.find((p) => p.piece === 'Blues')?.swing).toEqual({ share: 0.575, beats: 40 });
+      expect(r.pieces.find((p) => p.piece === 'Minuet')).not.toHaveProperty('swing');
+    });
   });
 });

@@ -164,7 +164,9 @@ export function keepNote(run: KeepRun, steps: ScoreStep[], midi: number, t: numb
   const next = i < 0 ? run.first : i + 1;
   if (next <= run.last) {
     const before = next > run.first ? stepStart(run, steps, next) - stepStart(run, steps, next - 1) : Infinity;
-    const early = Math.min(EARLY_MS, before * EARLY_SHARE);
+    // #8586: a swung step still takes a note at its written place: evenly played eighths are right notes.
+    const swung = (steps[next].swungBy ?? 0) * beatMs(run.bpm);
+    const early = swung + Math.min(EARLY_MS, (before - swung) * EARLY_SHARE);
     if (stepStart(run, steps, next) - t <= early && has(next) && !(i >= 0 && has(i))) return strike(next);
   }
   if (i < 0) return 'ignored';

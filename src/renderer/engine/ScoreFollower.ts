@@ -23,6 +23,8 @@ export interface ScoreStep {
   measure: number;
   /** #6587: its bar, for the click: start beat, the time signature's length, the bar's real length (a pickup is shorter), "6/8". */
   bar?: { start: number; beats: number; len: number; sig: string };
+  /** #8586: how far swing moved it past its written place, in beats. */
+  swungBy?: number;
   /** Written notes still sounding here (tied or held over); a re-strike is not wrong. */
   ringing?: number[];
 }

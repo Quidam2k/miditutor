@@ -6,13 +6,15 @@ import { loopEnd, type ChunkState } from './BackwardChunk';
 import type { ScoreStep } from './ScoreFollower';
 
 type Span = { first: number; last: number };
-type Steps = readonly Pick<ScoreStep, 'notes' | 'measure'>[];
+type Steps = readonly Pick<ScoreStep, 'notes' | 'measure' | 'beat'>[];
 /** Each step's struck notes per hand (MIDI). */
 export type HandNotes = readonly { R: number[]; L: number[] }[];
 
 /** A drill that grows by notes: the steps it loops now, and the pair it began with. */
 export interface NoteChunk extends ChunkState {
   notes: { from: number; to: number; start: number; land: number };
+  /** Where the loop's end steps fall in the piece: a corrected score can number its steps differently. */
+  beats: { from: number; to: number };
 }
 
 /** Clean laps before the loop grows by a note, unless he changes it. */
@@ -61,7 +63,9 @@ export function stopRange(loop: Span, whole: Span): Span {
   return { first: Math.max(whole.first, first - BEFORE), last: Math.min(whole.last, last + AFTER) };
 }
 
-const barsOf = (steps: Steps, from: number, to: number) => ({ start: steps[from].measure, end: steps[to].measure });
+const placeOf = (steps: Steps, from: number, to: number) => ({
+  start: steps[from].measure, end: steps[to].measure, beats: { from: steps[from].beat, to: steps[to].beat },
+});
 
 /**
  * The loop that lands on step `land`, from the note before it (or from `start`: with both hands, the other hand may
@@ -73,7 +77,7 @@ export function startNotes(steps: Steps, stop: Span, land: number, need: number,
   if (k < 1) return null;
   const from = start ?? at[k - 1];
   return {
-    first: stop.first, last: stop.last, ...barsOf(steps, from, land),
+    first: stop.first, last: stop.last, ...placeOf(steps, from, land),
     clean: 0, need, done: false, out: true, grown: 0, notes: { from, to: land, start: from, land },
   };
 }
@@ -98,7 +102,7 @@ export function noteLapDone(
     return { state: { ...c, clean, need, done: true }, grew: false, reached: true };
   }
   return {
-    state: { ...c, ...barsOf(steps, from, to), clean: 0, need, grown: (c.grown ?? 0) + 1, notes: { ...c.notes, from, to } },
+    state: { ...c, ...placeOf(steps, from, to), clean: 0, need, grown: (c.grown ?? 0) + 1, notes: { ...c.notes, from, to } },
     grew: true,
     reached: false,
   };
@@ -118,7 +122,8 @@ export function noteRangeEdited(c: NoteChunk, bars: Span, steps: Steps): NoteChu
 /** Does a saved drill still fit this score? (A corrected score can have other steps.) */
 export function notesFit(c: NoteChunk, steps: Steps): boolean {
   const { from, to } = c.notes;
-  return from < to && steps[from]?.measure === c.start && steps[to]?.measure === loopEnd(c);
+  return from < to && steps[from]?.measure === c.start && steps[to]?.measure === loopEnd(c) &&
+    steps[from].beat === c.beats?.from && steps[to].beat === c.beats.to;
 }
 
 const barWord = (a: number, b: number) => (a === b ? `bar ${a}` : `bars ${a}–${b}`);

@@ -5,7 +5,7 @@ import type { SpeedAdvice } from './SpeedMisses';
 // At most one banner every 5 minutes; "Not today" quiets that rule until tomorrow.
 // Banners wait for a pause in his playing (never mid-passage, Karen 13318).
 
-export type AdviceRule = 'speed' | 'spotBack' | 'reshape' | 'worse' | 'pause' | 'velocity' | 'hotSpots' | 'pedalBlur';
+export type AdviceRule = 'speed' | 'spotBack' | 'reshape' | 'worse' | 'pause' | 'velocity' | 'hotSpots' | 'pedalBlur' | 'swing';
 
 /** Fewest milliseconds between two banners. */
 export const ADVICE_GAP_MS = 5 * 60_000;
@@ -135,6 +135,16 @@ export function hotSpotsCard(passes: number, spots: { span: Span; count: number 
     text: `In your last ${passes} play-throughs, the misses were in ${where}. Loop ${barsWord(spots[0].span)}?`,
     action: { kind: 'loop', span: spots[0].span },
     data: { passes, spots: spots.map((s) => ({ ...s.span, count: s.count })) },
+  };
+}
+
+/** #8586: even eighths in a piece that swings. On screen only, once per piece per day (Karen, 81601). */
+export function swingCard(even: { firstBar: number; lastBar: number; beats: number; share: number; bpm: number }): AdviceCard {
+  const where = barsWord({ first: even.firstBar, last: even.lastBar });
+  return {
+    rule: 'swing',
+    text: `${where[0].toUpperCase()}${where.slice(1)} came out even. This piece swings: long, short.`,
+    data: { ...even },
   };
 }
 

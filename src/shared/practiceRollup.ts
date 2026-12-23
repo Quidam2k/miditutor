@@ -9,6 +9,8 @@ export interface PieceRollup {
   spotBars: BarStat[];
   /** #6530 D: each loop lap, whole pass and Keep going lap with its tempo and wrong notes (speed vs misses). */
   runs: RunStat[];
+  /** #8586: the first eighth's share of the beat as he played it (.5 even, .67 full swing), over this many beats. */
+  swing?: { share: number; beats: number };
 }
 export interface RunStat { date: string; at: number; kind: 'lap' | 'pass' | 'keep'; bpm: number; wrong: number; firstBar: number; lastBar: number; wrongBars: number[] }
 export interface Rollup { from: string | null; to: string | null; pieces: PieceRollup[] }
@@ -16,6 +18,8 @@ export interface Rollup { from: string | null; to: string | null; pieces: PieceR
 type Accumulator = PieceRollup & {
   barMap: Map<number, BarStat>;
   gaps: { bar: number; gap: number }[];
+  /** #8586: the same gaps in a swing piece, with the beats they should have taken. */
+  swungGaps: { bar: number; gap: number; beats: number }[];
   fingerMap: Map<string, FingerStat>;
   dayMap: Map<string, DayStat>;
 };
@@ -61,7 +65,7 @@ export function rollup(days: DayLog[], opts?: { topBars?: number; minStrikes?: n
       piece = {
         piece: name, strikes: 0, misses: 0, rate: 0, laps: 0, cleanLaps: 0,
         worstBars: [], fingers: [], days: [], fingerData: false, spotBars: [], runs: [],
-        barMap: new Map(), fingerMap: new Map(), dayMap: new Map(), gaps: [],
+        barMap: new Map(), fingerMap: new Map(), dayMap: new Map(), gaps: [], swungGaps: [],
       };
       pieces.set(name, piece);
     }
@@ -71,7 +75,7 @@ export function rollup(days: DayLog[], opts?: { topBars?: number; minStrikes?: n
   for (const day of ordered) {
     let keepRange: { first: number; last: number } | null = null;
     let spoiled = false;
-    let prev: { piece: string; step: number; at: number } | null = null;
+    let prev: { piece: string; step: number; at: number; beat: number | null } | null = null;
     for (const value of Array.isArray(day.entries) ? day.entries : []) {
       const entry = record(value);
       if (!entry) continue;
@@ -89,7 +93,7 @@ export function rollup(days: DayLog[], opts?: { topBars?: number; minStrikes?: n
         continue;
       }
       if (entry.kind === 'lap-spoiled') {
-        spoiled = true;
+        if (entry.part !== true) spoiled = true;
         continue;
       }
       // #6530 D: a run's tempo and misses. A Keep going lap gets its bars from the 'keep' on event.
@@ -111,6 +115,14 @@ export function rollup(days: DayLog[], opts?: { topBars?: number; minStrikes?: n
             wrongBars: !isKeepLap && Array.isArray(entry.wrongBars) ? entry.wrongBars.filter(bar) : [],
           });
         }
+      }
+      if (entry.kind === 'swing' && typeof entry.share === 'number' && entry.share > 0 && entry.share < 1 &&
+        typeof entry.beats === 'number' && entry.beats > 0) {
+        const piece = getPiece(current);
+        const was = piece.swing ?? { share: 0, beats: 0 };
+        const beats = was.beats + entry.beats;
+        piece.swing = { share: (was.share * was.beats + entry.share * entry.beats) / beats, beats };
+        continue;
       }
       if (entry.kind === 'pass' || entry.kind === 'keep') continue;
       const lap = entry.kind === 'lap';
@@ -149,8 +161,13 @@ export function rollup(days: DayLog[], opts?: { topBars?: number; minStrikes?: n
         if (MOVED_ON.has(entry.result as string) && typeof entry.timestamp === 'number' &&
           Number.isFinite(entry.timestamp) && typeof entry.step === 'number' && Number.isInteger(entry.step)) {
           const gap = prev && prev.piece === current && prev.step !== entry.step ? entry.timestamp - prev.at : 0;
-          if (gap > 0 && gap <= MAX_GAP_MS) piece.gaps.push({ bar: entry.bar, gap });
-          prev = { piece: current, step: entry.step, at: entry.timestamp };
+          const beat = typeof entry.beat === 'number' && Number.isFinite(entry.beat) ? entry.beat : null;
+          const beats = beat !== null && prev && prev.beat !== null ? beat - prev.beat : 0;
+          if (gap > 0 && gap <= MAX_GAP_MS) {
+            if (beats > 0) piece.swungGaps.push({ bar: entry.bar, gap, beats });
+            else if (beat === null && (!prev || prev.beat === null)) piece.gaps.push({ bar: entry.bar, gap });
+          }
+          prev = { piece: current, step: entry.step, at: entry.timestamp, beat };
         }
       }
       if (!miss || !Array.isArray(entry.fingers)) continue;
@@ -186,7 +203,7 @@ export function rollup(days: DayLog[], opts?: { topBars?: number; minStrikes?: n
     from: ordered[0]?.date ?? null,
     to: ordered[ordered.length - 1]?.date ?? null,
     pieces: Array.from(pieces.values(), value => {
-      const { barMap, fingerMap, dayMap, gaps, ...piece } = value;
+      const { barMap, fingerMap, dayMap, gaps, swungGaps, ...piece } = value;
       if (gaps.length >= MIN_GAPS) {
         const usual = median(gaps.map(g => g.gap));
         for (const g of gaps) {
@@ -194,6 +211,17 @@ export function rollup(days: DayLog[], opts?: { topBars?: number; minStrikes?: n
           if (bar && g.gap > HESITATE_FACTOR * usual) bar.hesitations++;
         }
       }
+      // #8586: against the written (swung) length, so the long eighth of a good swing is no hesitation. The short one
+      // must also come half a beat late: twice its own length is only a third of a beat.
+      if (swungGaps.length >= MIN_GAPS) {
+        const beatMs = median(swungGaps.map(g => g.gap / g.beats));
+        for (const g of swungGaps) {
+          const bar = barMap.get(g.bar);
+          const want = g.beats * beatMs;
+          if (bar && g.gap > HESITATE_FACTOR * want && g.gap - want > beatMs / 2) bar.hesitations++;
+        }
+      }
+      if (piece.swing) piece.swing.share = Math.round(piece.swing.share * 1000) / 1000;
       return {
         ...piece,
         runs: piece.runs.slice(-MAX_RUNS),
