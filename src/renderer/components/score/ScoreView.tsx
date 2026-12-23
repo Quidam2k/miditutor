@@ -1058,6 +1058,7 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
   const [bands, setBands] = useState<Band[]>([]);
   const [layoutTick, setLayoutTick] = useState(0);
   const loopRequest = useTutorStore((s) => s.loopRequest);
+  const spotRequest = useTutorStore((s) => s.spotRequest);
   // #7132: the tablet copy has no Two pages view; its slow CPU took tens of seconds to lay one out.
   const savedLayout = useSettingsStore((s) => s.scoreLayout);
   const scoreLayout = TABLET && savedLayout === 'pages' ? 'strip' : savedLayout;
@@ -1450,6 +1451,7 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
       pieces: pieceLabels.split('\n'),
       status,
       hand,
+      bars: wholePiece(),
       measure,
       keep: keep ? { ...keep, last: keepLast } : keepLast ? { last: keepLast } : null,
       remaining: remaining.map(noteName),
@@ -3083,6 +3085,14 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
     else if (loopRequest.outward) beginOutward({ first: loopRequest.firstBar, last: loopRequest.lastBar });
     else applyLoop({ first: loopRequest.firstBar, last: loopRequest.lastBar });
   }, [loopRequest?.seq, ready]);
+  // #8584: a trouble spot asked for through the tutor API (POST /spots), unless he has opened another piece since
+  // or it's on his list already.
+  useEffect(() => {
+    if (!spotRequest || !ready) return;
+    useTutorStore.getState().requestSpot(null);
+    const { piece: title, first, last } = spotRequest;
+    if (title === pieceName && !pieceSpots.some((sp) => !sp.ticked && sp.first === first && sp.last === last)) putSpot({ first, last });
+  }, [spotRequest, ready]);
 
   useEffect(() => {
     if (!pendingOpen || drawnPieceRef.current !== pendingOpen.pieceId || pendingOpen.pieceId !== piece.id) return;

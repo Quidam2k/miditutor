@@ -6,6 +6,7 @@ import { GestureTracker, checkChord, type Gesture } from '../shared/music';
 import type { RecordingStatus, TakeEvent } from './recorder';
 import type { InviteState } from './invite';
 import { rollup, type DayLog, type Rollup } from '../shared/practiceRollup';
+import { MAX_SPOT_BARS } from '../renderer/engine/TroubleSpots';
 
 export type TaskResult = {
   verdict: 'correct' | 'wrong' | 'incomplete';
@@ -37,6 +38,7 @@ export type RendererCommand =
   | { type: 'inject-pedal'; down: boolean }
   | { type: 'loop'; firstBar: number; lastBar: number; backwards?: boolean; outward?: boolean }
   | { type: 'clear-loop' }
+  | { type: 'spot'; piece: string; firstBar: number; lastBar: number }
   | { type: 'recording'; status: RecordingStatus }
   | { type: 'render-take'; id: string; events: TakeEvent[]; durationMs: number }
   | { type: 'invite'; state: InviteState; error?: string }
@@ -412,6 +414,23 @@ export class TutorApi {
       // outward (#6371): Build outward from that loop toward the smallest starred span around it.
       this.opts.sendToRenderer({ type: 'loop', firstBar: firstBar as number, lastBar: lastBar as number,
         ...(backwards === true ? { backwards: true } : {}), ...(outward === true ? { outward: true } : {}) });
+      send({ ok: true });
+    } else if (route === 'POST /spots') {
+      // #8584: a trouble spot on the piece he has open, as his "+ Add" button does. `piece` is its title
+      // as /state shows it, so a spot meant for one piece can't land on another.
+      const { piece, firstBar, lastBar } = await this.body(req);
+      const first = firstBar as number;
+      const last = lastBar as number;
+      if (typeof piece !== 'string' || !Number.isSafeInteger(first) || !Number.isSafeInteger(last) ||
+          first < 1 || last < first || last - first >= MAX_SPOT_BARS) {
+        throw new HttpError(400, `Expected piece (its title), firstBar and lastBar (1-based, at most ${MAX_SPOT_BARS} bars)`);
+      }
+      if (this.screen.status !== 'ready' || this.screen.piece !== piece) throw new HttpError(409, 'That piece is not open on the Score tab');
+      const bars = this.screen.bars as { first: number; last: number } | null | undefined;
+      if (!bars || first < bars.first || last > bars.last) {
+        throw new HttpError(400, bars ? `This piece has bars ${bars.first} to ${bars.last}` : 'This piece has no bars yet');
+      }
+      this.opts.sendToRenderer({ type: 'spot', piece, firstBar: first, lastBar: last });
       send({ ok: true });
     } else if (route === 'DELETE /loop') {
       this.opts.sendToRenderer({ type: 'clear-loop' });

@@ -139,6 +139,9 @@ export function useTutorBridge(onShowScore: () => void) {
           useTutorStore.getState().requestLoop({ firstBar: cmd.firstBar, lastBar: cmd.lastBar, backwards: cmd.backwards === true, outward: cmd.outward === true });
           onShowScore();
           break;
+        case 'spot':
+          useTutorStore.getState().requestSpot({ piece: cmd.piece, first: cmd.firstBar, last: cmd.lastBar });
+          break;
         case 'clear-loop':
           useTutorStore.getState().requestLoop(null);
           break;

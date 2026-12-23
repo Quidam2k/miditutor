@@ -19,6 +19,9 @@ interface TutorState {
   selectPieceId: string | null;
   /** A loop the API asked for (bars, 1-based); null = clear. `seq` makes repeats distinct. */
   loopRequest: { seq: number; firstBar: number; lastBar: number; backwards?: boolean; outward?: boolean } | { seq: number; clear: true } | null;
+  /** #8584: a trouble spot the API asked for on the piece on screen. */
+  spotRequest: { piece: string; first: number; last: number } | null;
+  requestSpot: (spot: { piece: string; first: number; last: number } | null) => void;
   /** #5259: a homework line asked for this piece; the Score view takes it and clears it. */
   pieceRequest: { pieceId: string; backwards: boolean } | null;
   requestPiece: (pieceId: string, backwards: boolean) => void;
@@ -37,6 +40,8 @@ export const useTutorStore = create<TutorState>((set) => ({
   pieces: [],
   selectPieceId: null,
   loopRequest: null,
+  spotRequest: null,
+  requestSpot: (spot) => set({ spotRequest: spot }),
   pieceRequest: null,
   requestPiece: (pieceId, backwards) => set({ pieceRequest: { pieceId, backwards } }),
   clearPieceRequest: () => set({ pieceRequest: null }),

@@ -168,6 +168,27 @@ describe('TutorApi', () => {
     expect((await fetch(`${base}/notebook`)).status).toBe(401);
   });
 
+it('adds a trouble spot only to the piece he has open, and says plainly what is wrong otherwise (#8584)', async () => {
+    const spot = (body: unknown) => request('/spots', 'POST', body);
+    api.onRendererState({ piece: 'Aura Lee', status: 'ready', bars: { first: 1, last: 40 } });
+    expect((await spot({ piece: 'Aura Lee', firstBar: 37, lastBar: 39 })).status).toBe(200);
+    expect(commands).toEqual([{ type: 'spot', piece: 'Aura Lee', firstBar: 37, lastBar: 39 }]);
+    for (const bad of [
+      { firstBar: 1, lastBar: 2 }, { piece: 'Aura Lee', firstBar: 0, lastBar: 2 }, { piece: 'Aura Lee', firstBar: 3, lastBar: 2 },
+      { piece: 'Aura Lee', firstBar: 1, lastBar: 6 }, { piece: 'Aura Lee', firstBar: 1.5, lastBar: 2 }, { piece: 'Aura Lee', firstBar: '1', lastBar: 2 },
+    ]) {
+      const res = await spot(bad);
+      expect(res.status).toBe(400);
+      expect((await res.json() as { error: string }).error).toMatch(/at most 5 bars/);
+    }
+    const past = await spot({ piece: 'Aura Lee', firstBar: 40, lastBar: 41 });
+    expect([past.status, (await past.json() as { error: string }).error]).toEqual([400, 'This piece has bars 1 to 40']);
+    expect((await spot({ piece: 'Amazing Grace', firstBar: 1, lastBar: 2 })).status).toBe(409);
+    api.onRendererState({ piece: 'Aura Lee', status: 'hidden' });
+    expect((await spot({ piece: 'Aura Lee', firstBar: 1, lastBar: 2 })).status).toBe(409);
+    expect(commands).toHaveLength(1);
+  });
+
   it('accepts a photo-only piece', async () => {
     const photo = 'data:image/jpeg;base64,/9j/4AAQ';
     expect((await request('/piece', 'POST', { title: 'Photo only', photo })).status).toBe(200);
