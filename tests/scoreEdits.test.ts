@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { DOMParser, XMLSerializer } from '@xmldom/xmldom';
 import { XmlImpl, marksOf, setMarks } from '../src/shared/fingering';
-import { CopyState, Manifest, Tap, copyLine, crossedLine, parseTap, tapMark, waitingLine, withOwnTaps } from '../src/shared/scoreEdits';
+import { CopyState, Manifest, Tap, copyLine, crossedLine, TapOrder, keepTap, parseTap, tapMark, waitingLine, withOwnTaps } from '../src/shared/scoreEdits';
 import { contentSha256 } from '../src/main/contentSha';
 import { ScoreEdits } from '../src/main/scoreEdits';
 import { UnsavedQueue } from '../src/main/scoreFiles';
@@ -96,6 +96,62 @@ describe('one tap, one file', () => {
     await fs.writeFile(path.join(dir, 'edits'), 'a file where the folder should be');
     await expect(edits.add('tiny', on, [tapMark(C, '3')])).rejects.toThrow();
     await expect(edits.add('../x', on, [tapMark(C, '3')])).rejects.toThrow('bad piece name');
+  });
+
+  it('a tap that is only written at the second try stays older than what he set since', async () => {
+    await put(PLAIN);
+    vi.useFakeTimers({ toFake: ['setTimeout', 'Date'] });
+    const real = fs.rename;
+    let busy = true;
+    const spy = vi.spyOn(fs, 'rename').mockImplementation((from, to) => (busy ? Promise.reject(new Error('busy')) : real(from, to)));
+    const said: string[] = [];
+    const tap = (digit: '3' | '4' | '5') => new Promise<void>((settled) =>
+      keepTap((as) => edits.add('tiny', on, [tapMark(C, digit)], as).then(() => undefined),
+        () => { said.push(`${digit} saved`); settled(); }, (why) => { said.push(`${digit} ${why}`); settled(); }));
+    try {
+      const began = Date.now();
+      await Promise.all([tap('3'), tap('5')]); // not even the device's own name could be written
+      vi.setSystemTime(began + 2000);
+      busy = false;
+      await tap('4');
+      expect(marks((await seen()).musicxml)).toEqual(['60 4']);
+      vi.advanceTimersByTime(5000);
+      await vi.waitFor(() => expect(said).toHaveLength(5), { timeout: 5000 });
+      expect(said).toEqual(['3 busy', '5 busy', '4 saved', '3 saved', '5 saved']);
+      const { taps } = await edits.taps();
+      expect(taps.sort((a, b) => a.counter - b.counter).map((t) => [t.marks[0].value, t.made - began])).toEqual([['3', 0], ['5', 0], ['4', 2000]]);
+      expect(new Set(taps.map((t) => t.counter)).size).toBe(3);
+      expect(marks((await seen()).musicxml)).toEqual(['60 4']);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('never gives a number out twice, though an older tap is still waiting and the clock stands still', () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const order = new TapOrder();
+    order.came('waits');
+    order.came('b');
+    const b = order.counter('b', 0);
+    order.kept('b');
+    order.came('c');
+    const c = order.counter('c', b);
+    expect(order.counter('waits', c)).toBeLessThan(b);
+    expect(c).toBeGreaterThan(b);
+  });
+
+  it('a tap that was written but could not be read back is not written twice', async () => {
+    const as = { id: '0a1b2c3d-0000-4000-8000-000000000000', made: 1000 };
+    const real = fs.readFile;
+    const spy = vi.spyOn(fs, 'readFile').mockImplementation(((file: string, ...rest: []) =>
+      String(file).includes(as.id) ? Promise.reject(new Error('busy')) : real(file, ...rest)) as typeof fs.readFile);
+    await expect(edits.add('tiny', on, [tapMark(C, '3')], as)).rejects.toThrow('busy');
+    spy.mockRestore();
+    await edits.add('tiny', on, [tapMark(C, '4')]);
+    const again = await edits.add('tiny', on, [tapMark(C, '3')], as);
+    const { taps } = await edits.taps();
+    expect(taps.map((t) => t.marks[0].value)).toEqual(['3', '4']);
+    expect(again.made).toBe(1000);
   });
 
   it('a torn file hides no other tap', async () => {
@@ -199,6 +255,7 @@ describe('what he is told', () => {
     ['Nothing has been copied since December 4.', { contact: now - 20 * DAY }],
     ["1 change saved on this Mac, not copied to Solace yet. Nothing has been copied since Tuesday. One of the changes saved on this Mac can't be read back: this needs us.",
       { unsent: 1, oldest: now - DAY, contact: now - 2 * DAY, readBack: false }],
+    ["The changes you made on this tablet can't be read just now, so some may not show. Trying again.", { device: 'tablet', readBack: false }],
   ] as [string, Partial<CopyState>][])('%s', (line, s) => expect(copyLine(at(s), now)).toBe(line));
 
   it('about two edits that crossed', () => {
@@ -213,8 +270,8 @@ describe('keeping and clearing', () => {
   it('60 days after the list has a tap it goes; one it lacks, and the newest, never do', async () => {
     await put(PLAIN);
     const old = Date.now() - 61 * DAY;
-    const [a, b] = [await edits.add('tiny', on, [tapMark(C, '1')], old), await edits.add('tiny', on, [tapMark(C, '2')], old)];
-    const c = await edits.add('tiny', on, [tapMark(C, '3')], old);
+    const [a, b] = [await edits.add('tiny', on, [tapMark(C, '1')], { made: old }), await edits.add('tiny', on, [tapMark(C, '2')], { made: old })];
+    const c = await edits.add('tiny', on, [tapMark(C, '3')], { made: old });
     await put(PLAIN, { got: [...a.marks, ...c.marks].map((m) => m.id) });
     expect(await edits.purge()).toBe(1);
     expect((await edits.taps()).taps.map((t) => t.id)).toEqual([b.id, c.id]);
@@ -238,6 +295,38 @@ describe('keeping and clearing', () => {
       expect(taps.map((t) => t.counter).sort((a, b) => a - b).slice(0, 4)).toEqual([0, 1, 2, 3].map((n) => minuteAgo + n));
       expect(marks((await seen()).musicxml)).toEqual(['60 4', '64 3']);
     }
+  });
+
+  it('takes over what the old way left behind whenever that comes, and after a failed try', async () => {
+    const queue = new UnsavedQueue(path.join(dir, 'unsaved-edits.json'), () => dir);
+    await put(PLAIN);
+    await queue.add('tiny', [{ ...C, digit: '4' }]);
+    const spy = vi.spyOn(fs, 'rename').mockRejectedValueOnce(new Error('busy'));
+    await expect(edits.upkeep(queue)).rejects.toThrow('busy');
+    spy.mockRestore();
+    expect(await queue.stems()).toEqual(['tiny']);
+    await edits.upkeep(queue);
+    await new Promise((r) => setTimeout(r, 5));
+    await queue.add('tiny', [{ ...E, digit: '2' }]); // a score that was on screen since before the list
+    await edits.upkeep(queue);
+    expect(marks((await seen()).musicxml)).toEqual(['60 4', '64 2']);
+    expect(await queue.stems()).toEqual([]);
+  });
+
+  it('an edit that comes while the waiting ones are taken over is not thrown away with them', async () => {
+    const queue = new UnsavedQueue(path.join(dir, 'unsaved-edits.json'), () => dir);
+    await put(PLAIN);
+    await queue.add('tiny', [{ ...C, digit: '4' }]);
+    await new Promise((r) => setTimeout(r, 5));
+    const real = edits.add.bind(edits);
+    vi.spyOn(edits, 'add').mockImplementationOnce(async (...tap) => {
+      await queue.add('tiny', [{ ...E, digit: '2' }]);
+      return real(...tap);
+    });
+    await edits.upkeep(queue);
+    expect(await queue.stems()).toEqual(['tiny']);
+    await edits.upkeep(queue);
+    expect(marks((await seen()).musicxml)).toEqual(['60 4', '64 2']);
   });
 
   it('edits the old way of saving left behind become taps, stale ones too', async () => {

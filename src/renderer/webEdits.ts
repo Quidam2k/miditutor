@@ -3,7 +3,7 @@
 // scores that changed. Off unless the build was given the key: then nothing here runs and the buttons stay away.
 import type { XmlImpl } from '../shared/fingering';
 import { isScoreXml } from '../shared/pieceFiles';
-import { BuiltFrom, CopyState, Manifest, PieceEdits, Tap, TapMark, isTaken, newTap, parseTap, withOwnTaps } from '../shared/scoreEdits';
+import { BuiltFrom, CopyState, Manifest, PieceEdits, Tap, TapMark, TapName, TapOrder, isTaken, newTap, parseTap, withOwnTaps } from '../shared/scoreEdits';
 
 export interface WebPiece {
   file: string;
@@ -60,12 +60,16 @@ async function signer(key: string) {
 
 export class WebEdits {
   private taps: Tap[] = [];
+  /** Taps in the database that can't be read as one. */
+  private bad = 0;
+  private readonly order = new TapOrder();
   /** Scores that came in since this copy was built. */
   private readonly scores = new Map<string, Score>();
   private readonly drawn = new Map<string, { from: string; xml: string; edits: PieceEdits }>();
   private contact: number | null = null;
   private device = '';
   private loading: Promise<void> | null = null;
+  private wasGone = false;
   private last: Promise<unknown> = Promise.resolve();
   private syncing = false;
 
@@ -73,15 +77,21 @@ export class WebEdits {
 
   /** Rejects while the database can't be opened, and tries again at the next call. */
   private ready(): Promise<void> {
-    return (this.loading ??= this.load().catch((err) => {
+    return (this.loading ??= this.load().then(() => {
+      if (this.wasGone) this.o.onChange(); // the pieces were listed without his taps
+      this.wasGone = false;
+    }, (err) => {
       this.loading = null;
+      this.wasGone = true;
       throw err;
     }));
   }
 
   private async load() {
     const { store } = this.o;
-    this.taps = (await store.all('tap:')).flatMap((t) => parseTap(JSON.stringify(t)) ?? []);
+    const kept = await store.all('tap:');
+    this.taps = kept.flatMap((t) => parseTap(JSON.stringify(t)) ?? []);
+    this.bad = kept.length - this.taps.length;
     for (const s of (await store.all('score:')) as (Score & { piece: string })[]) this.scores.set(s.piece, s);
     this.contact = ((await store.get('edits.contact')) as number | undefined) ?? null;
     const known = await store.get('edits.device');
@@ -118,15 +128,17 @@ export class WebEdits {
     });
   }
 
-  /** Keep one tap: resolves once it is on the disk and has been read back. One at a time, in his order. */
-  add(piece: string, on: BuiltFrom, marks: Omit<TapMark, 'id'>[]): Promise<void> {
+  /** Keep one tap: resolves once it is on the disk and has been read back; until then, try again with the same `as`. */
+  add(piece: string, on: BuiltFrom, marks: Omit<TapMark, 'id'>[], as: TapName = { id: crypto.randomUUID(), made: Date.now() }): Promise<void> {
+    this.order.came(as.id);
     const run = this.last.catch(() => undefined).then(async () => {
       await this.ready();
-      const counter = Math.max(Date.now(), ...this.taps.map((t) => t.counter + 1));
-      const tap = newTap({ id: crypto.randomUUID(), piece, device: this.device, counter, made: Date.now() }, on, marks);
+      const counter = this.order.counter(as.id, Math.max(0, ...this.taps.map((t) => t.counter)));
+      const tap = newTap({ id: as.id, piece, device: this.device, counter, made: as.made }, on, marks);
       await this.o.store.put(`tap:${tap.id}`, tap);
       if (JSON.stringify(await this.o.store.get(`tap:${tap.id}`)) !== JSON.stringify(tap)) throw new Error('it did not come back as written');
       this.taps.push(tap);
+      this.order.kept(as.id);
     });
     this.last = run;
     return run;
@@ -143,16 +155,23 @@ export class WebEdits {
     const back = await Promise.all(unsent.map((t) => this.o.store.get(`tap:${t.id}`).then((x) => parseTap(JSON.stringify(x) ?? '')?.id === t.id, () => false)));
     return {
       device: 'tablet',
-      unsent: unsent.reduce((n, t) => n + t.marks.length, 0),
+      unsent: unsent.reduce((n, t) => n + t.marks.length, 0) + this.bad,
       oldest: unsent.length ? Math.min(...unsent.map((t) => t.made)) : null,
       contact: this.contact,
-      readBack: !failed && back.every(Boolean),
+      readBack: !failed && !this.bad && back.every(Boolean),
     };
   }
 
-  private async ask(taps: Tap[]): Promise<Reply> {
+  /** `leave`: scores not to send, by the tag they have there. */
+  private async ask(taps: Tap[], leave: Record<string, string>): Promise<Reply> {
+    // Elsewhere another computer may have this address: nothing of his goes out before Solace has answered.
+    await this.post({ taps: [], have: {}, hello: crypto.randomUUID() });
     const have = Object.fromEntries(this.o.pieces.flatMap((p) => (p.built ? [[stemOf(p), this.scoreOf(p)?.tag ?? '']] : [])));
-    const body = JSON.stringify({ now: Date.now(), taps, have });
+    return this.post({ taps, have: { ...have, ...leave } });
+  }
+
+  private async post(message: object): Promise<Reply> {
+    const body = JSON.stringify({ now: Date.now(), ...message });
     const sign = await signer(this.o.key);
     const signed = await sign('tablet', body);
     const stop = new AbortController();
@@ -174,24 +193,33 @@ export class WebEdits {
     if (this.syncing || !this.o.paused()) return false;
     this.syncing = true;
     let changed = false;
+    const failed: Record<string, string> = {};
     try {
       await this.ready();
       const left = this.unsent();
       let more = true;
       while (more) {
-        const reply = await this.ask(left.splice(0, TAPS_AT_ONCE));
+        const reply = await this.ask(left.splice(0, TAPS_AT_ONCE), failed);
         for (const { piece, tag, manifest, musicxml } of reply.pieces) {
-          if (!isScoreXml(musicxml)) throw new Error(`${piece}: not a score`);
-          const score = { piece, tag, manifest, musicxml };
-          await this.o.store.put(`score:${piece}`, score);
-          this.scores.set(piece, score);
-          changed = true;
+          try {
+            if (!isScoreXml(musicxml)) throw new Error('not a score');
+            const score = { piece, tag, manifest, musicxml };
+            await this.o.store.put(`score:${piece}`, score);
+            this.scores.set(piece, score);
+            changed = true;
+          } catch (err) { // the others and his taps go on; this one is asked for again next time
+            failed[piece] = tag;
+            console.warn(`[edits] the score of ${piece} can't be kept:`, (err as Error).message);
+          }
         }
-        if (reply.contact !== null && reply.contact !== this.contact) await this.o.store.put('edits.contact', this.contact = reply.contact);
+        if (reply.contact !== null && reply.contact !== this.contact) {
+          this.contact = reply.contact;
+          await this.o.store.put('edits.contact', reply.contact).catch(() => undefined); // known until the page closes
+        }
         more = left.length > 0 || (reply.more && reply.pieces.length > 0);
         if (more && !this.o.paused()) return false; // he plays again: the rest at the next pause
       }
-      return true;
+      return !Object.keys(failed).length;
     } catch (err) {
       console.info('[edits] not brought to Solace now:', (err as Error).message);
       return false;

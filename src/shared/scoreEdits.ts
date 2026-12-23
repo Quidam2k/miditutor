@@ -94,6 +94,42 @@ export function newTap(who: Pick<Tap, 'id' | 'piece' | 'device' | 'counter' | 'm
   return tap;
 }
 
+/** What makes a tap the same tap when it is tried again: settled once, as he taps. */
+export interface TapName {
+  id: string;
+  made: number;
+}
+
+/** Tries until the tap is kept. Always as the same tap, or an older one would pass for newer than what he set since. */
+export function keepTap(keep: (as: TapName) => Promise<void>, saved: () => void, failed: (why: string) => void): void {
+  const as = { id: crypto.randomUUID(), made: Date.now() };
+  const go = (): Promise<void> => keep(as).then(saved, (err: unknown) => {
+    failed(err instanceof Error ? err.message : String(err));
+    setTimeout(() => void go(), 5000);
+  });
+  void go();
+}
+
+/** The place of each tap in his order, by when it first came: a tap that couldn't be written yet keeps its place. */
+export class TapOrder {
+  private readonly waiting = new Map<string, { at: number; counter?: number }>();
+
+  /** Call this the moment a tap comes, before anything that can fail. */
+  came(id: string): void {
+    if (!this.waiting.has(id)) this.waiting.set(id, { at: Date.now() });
+  }
+
+  /** `last`: the highest counter kept so far. At least the time: were that put back from a backup, a new tap still counts as the newest. */
+  counter(id: string, last: number): number {
+    for (const w of this.waiting.values()) last = Math.max(last, w.counter ??= Math.max(w.at, last + 1));
+    return this.waiting.get(id)?.counter ?? last + 1;
+  }
+
+  kept(id: string): void {
+    this.waiting.delete(id);
+  }
+}
+
 export const isTaken = (tap: Tap, got: ReadonlySet<string>) => tap.marks.every((m) => got.has(m.id));
 
 /** The score he sees: as built, plus his own taps the list hasn't put in it. */
@@ -137,7 +173,7 @@ export interface CopyState {
   oldest: number | null;
   /** When Solace last reached this device; null = never. */
   contact: number | null;
-  /** Every waiting change was read back from the disk just now. */
+  /** Every waiting change was read back from the disk just now. False with none waiting: we can't tell what there is. */
   readBack: boolean;
 }
 
@@ -157,6 +193,10 @@ export function copyLine(s: CopyState, now: number): string {
     const when = new Date(quietSince).toLocaleDateString('en-US', days < 6 * DAY ? { weekday: 'long' } : { month: 'long', day: 'numeric' });
     parts.push(`Nothing has been copied since ${when}.${s.unsent && s.readBack ? ' Your changes are safe here.' : ''}`);
   }
-  if (s.unsent && !s.readBack) parts.push(`One of the changes saved on ${here} can't be read back: this needs us.`);
+  if (!s.readBack) {
+    parts.push(s.unsent
+      ? `One of the changes saved on ${here} can't be read back: this needs us.`
+      : `The changes you made on ${here} can't be read just now, so some may not show. Trying again.`);
+  }
   return parts.join(' ');
 }

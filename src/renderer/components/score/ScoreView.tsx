@@ -69,7 +69,7 @@ import { PieceTrust, trustBadge, trustMark, trustTitle } from '../../../shared/t
 import type { MixChoice } from '../../../shared/mix';
 import type { PieceGroupRef } from '../../../shared/versions';
 import { sameScore, scoreContentKey } from '../../../shared/scoreContent';
-import { markOf, tapMark, type Crossed, type PieceEdits, type TapMark } from '../../../shared/scoreEdits';
+import { keepTap, markOf, tapMark, type Crossed, type PieceEdits, type TapMark } from '../../../shared/scoreEdits';
 import { pieceFileName } from '../../../shared/pieceFiles';
 import { EditLines } from './EditLines';
 import { reportEvent, reportScreen } from '../tutor/useTutorBridge';
@@ -4470,17 +4470,11 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
     const [slug, on] = [scanSlug, { master: fromList.master, number: fromList.number, notes: fromList.notes }];
     editSeqRef.current += 1;
     savingRef.current += 1;
-    const go = (): Promise<void> => keep(slug, on, marks).then(
-      () => {
-        savingRef.current -= 1;
-        setFingerMsg(`${what}: saved.`);
-        useTutorStore.getState().piecesChanged();
-      },
-      (err: unknown) => {
-        setFingerMsg(`${what}, but it isn't saved yet (${err instanceof Error ? err.message : String(err)}). Trying again.`);
-        window.setTimeout(() => void go(), 5000);
-      });
-    void go();
+    keepTap((as) => keep(slug, on, marks, as), () => {
+      savingRef.current -= 1;
+      setFingerMsg(`${what}: saved.`);
+      useTutorStore.getState().piecesChanged();
+    }, (why) => setFingerMsg(`${what}, but it isn't saved yet (${why}). Trying again.`));
     return true;
   };
   // Two of his edits crossed: he keeps the one that stands or takes the other, and either way that is his latest word.

@@ -25,7 +25,7 @@ import { sendToPaper } from './main/binderPaper';
 import { ScoreEdits } from './main/scoreEdits';
 import { UnsavedQueue, backupOnce, checkPieceStem, resolveScoreFile, serial, writeFileAtomic } from './main/scoreFiles';
 import { applyTrust, mixPlanOf, parseMixes } from './shared/versions';
-import type { BuiltFrom, TapMark } from './shared/scoreEdits';
+import type { BuiltFrom, TapMark, TapName } from './shared/scoreEdits';
 
 if (started) {
   app.quit();
@@ -266,14 +266,10 @@ const listPieces = () => listPiecesIn(piecesDir(), (ev) => tutorApi?.onEvent(ev)
 // #8543: a new score or manifest lands by rename, which changes the folder's own time. The window looks when he pauses.
 const watchScores = () => {
   let last: string | null = null;
-  let adopted = false;
   const look = async () => {
     if (!scoreEdits.on()) return;
-    if (!adopted) {
-      adopted = true;
-      await scoreEdits.adopt(unsaved(), await unsaved().stems());
-      await scoreEdits.purge();
-    }
+    // Tried again at the next look; new scores are seen all the same.
+    await scoreEdits.upkeep(unsaved()).catch((err) => console.warn('[edits]', (err as Error).message));
     // Both folders: the score lands a moment after its manifest, and a look in between must not be the last one.
     const at = (await Promise.all([path.join(piecesDir(), 'master'), piecesDir()].map((d) => fs.stat(d)))).map((s) => s.mtimeMs).join();
     if (last !== null && at !== last) mainWindow?.webContents.send('tutor:command', { type: 'pieces-changed' });
@@ -479,8 +475,8 @@ const startTutorApi = () => {
   handle('pieces:list', listPieces);
   handle('pieces:saveMix', (_e, slug: string, mix) => saveMix(slug, mix));
   handle('pieces:writeScore', (_e, slug: string, musicxml: string) => writeScore(slug, musicxml));
-  handle('edits:add', async (_e, piece: string, on: BuiltFrom, marks: Omit<TapMark, 'id'>[]) => {
-    await scoreEdits.add(piece, on, marks);
+  handle('edits:add', async (_e, piece: string, on: BuiltFrom, marks: Omit<TapMark, 'id'>[], as: TapName) => {
+    await scoreEdits.add(piece, on, marks, as);
   });
   handle('edits:state', () => (scoreEdits.on() ? scoreEdits.state() : null));
   watchScores();

@@ -7,7 +7,7 @@ import path from 'node:path';
 import { DOMParser, XMLSerializer } from '@xmldom/xmldom';
 import type { NoteMark, XmlImpl } from '../shared/fingering';
 import { isScoreXml } from '../shared/pieceFiles';
-import { BuiltFrom, CopyState, Manifest, PieceEdits, Tap, TapMark, isTaken, newTap, parseTap, tapMark, withOwnTaps } from '../shared/scoreEdits';
+import { BuiltFrom, CopyState, Manifest, PieceEdits, Tap, TapMark, TapName, TapOrder, isTaken, newTap, parseTap, tapMark, withOwnTaps } from '../shared/scoreEdits';
 import { contentSha256 } from './contentSha';
 import { UnsavedQueue, checkPieceStem, serial } from './scoreFiles';
 
@@ -40,6 +40,8 @@ async function writeForGood(file: string, text: string) {
 
 export class ScoreEdits {
   private readonly run = serial();
+  private readonly order = new TapOrder();
+  private purged = false;
   /** Tap files never change once written. */
   private readonly read = new Map<string, Tap>();
 
@@ -84,30 +86,42 @@ export class ScoreEdits {
   }
 
   /**
-   * Keep one tap. Resolves once it is on the disk and has been read back. `old`: an edit from before, with an id
-   * and a place in the order of its own, so it never counts as newer than a tap made since.
+   * Keep one tap. Resolves once it is on the disk and has been read back; until then, try again with the same `as`.
+   * `counter`: only for an edit from before, so it never counts as newer than a tap made since.
    */
-  add(piece: string, on: BuiltFrom, marks: Omit<TapMark, 'id'>[], made = Date.now(), old?: { id: string; counter: number }): Promise<Tap> {
+  add(piece: string, on: BuiltFrom, marks: Omit<TapMark, 'id'>[], as: Partial<TapName> & { counter?: number } = {}): Promise<Tap> {
+    const { id = randomUUID(), made = Date.now() } = as;
+    if (as.counter === undefined) this.order.came(id);
     return this.run(async () => {
       checkPieceStem(piece);
       await fs.mkdir(this.dir(), { recursive: true });
       const device = await this.device();
       const { taps } = await this.taps();
-      const id = old?.id ?? randomUUID();
       const known = taps.find((t) => t.id === id);
-      if (known) return known;
-      // At least the time now: were this folder put back from a backup, the next tap still counts as the newest.
-      const counter = old?.counter ?? Math.max(Date.now(), ...taps.filter((t) => t.device === device).map((t) => t.counter + 1));
+      if (known) {
+        this.order.kept(id);
+        return known;
+      }
+      const counter = as.counter ?? this.order.counter(id, Math.max(0, ...taps.filter((t) => t.device === device).map((t) => t.counter)));
       const tap = newTap({ id, piece, device, counter, made }, on, marks);
       const text = JSON.stringify(tap);
       const file = path.join(this.dir(), this.fileOf(tap));
       await writeForGood(file, text);
       if (await fs.readFile(file, 'utf8') !== text) throw new Error('it did not come back from the disk as written');
+      this.order.kept(id);
       return tap;
     });
   }
 
-  /** Edits the old way of saving left waiting (unsaved-edits.json) become taps. `stale`: made on other notes than these. */
+  /** At each look: edits the old way of saving left waiting are taken over, whenever they came; old taps go once. */
+  async upkeep(queue: UnsavedQueue): Promise<void> {
+    await this.adopt(queue, await queue.stems());
+    if (this.purged) return;
+    await this.purge();
+    this.purged = true;
+  }
+
+  /** Edits in unsaved-edits.json become taps. `stale`: made on other notes than these. */
   async adopt(queue: UnsavedQueue, stems: string[]): Promise<void> {
     for (const stem of stems) {
       const { edits, stale } = await queue.for(stem);
@@ -118,10 +132,11 @@ export class ScoreEdits {
           // The same each time: were the app stopped before the queue is cleared, this finds the tap already here.
           const id = `old-${sha256(Buffer.from(JSON.stringify([stem, e.at, e.measure, e.staff, e.onset, e.midi, e.digit]))).slice(0, 32)}`;
           const counter = e.at + list.slice(0, i).filter((x) => x.at === e.at).length; // kept together, still in order
-          await this.add(stem, { master: '', number: 0, notes: on }, [tapMark(e, e.digit as NoteMark)], e.at, { id, counter });
+          await this.add(stem, { master: '', number: 0, notes: on }, [tapMark(e, e.digit as NoteMark)], { id, made: e.at, counter });
         }
       }
-      await queue.clear(stem, null);
+      // Only what was read: one that came in meanwhile is taken over at the next look.
+      await queue.clear(stem, Math.max(...[...edits, ...stale].map((e) => e.at)));
     }
   }
 

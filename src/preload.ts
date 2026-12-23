@@ -22,7 +22,7 @@ contextBridge.exposeInMainWorld('tutorBridge', {
   // #9988: overwrite <slug>.musicxml in the pieces folder (his fingering edit).
   writeScore: (slug: string, musicxml: string) => ipcRenderer.invoke('pieces:writeScore', slug, musicxml),
   // #8543: one tap (fingers, ties), kept on this computer until Solace has it; where all of them stand.
-  editMarks: (piece: string, on: unknown, marks: unknown) => ipcRenderer.invoke('edits:add', piece, on, marks),
+  editMarks: (piece: string, on: unknown, marks: unknown, as: unknown) => ipcRenderer.invoke('edits:add', piece, on, marks, as),
   editState: () => ipcRenderer.invoke('edits:state'),
   // #6654: finger edits a save refused, kept by main until a save works.
   unsavedAdd: (stem: string, edits: unknown) => ipcRenderer.invoke('pieces:unsavedAdd', stem, edits),

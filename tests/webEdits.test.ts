@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createHash, createHmac } from 'node:crypto';
 import { DOMParser, XMLSerializer } from '@xmldom/xmldom';
 import { XmlImpl, marksOf, setMarks } from '../src/shared/fingering';
-import { Manifest, Tap, tapMark } from '../src/shared/scoreEdits';
+import { Manifest, Tap, copyLine, tapMark } from '../src/shared/scoreEdits';
 import { Store, WebEdits, WebPiece } from '../src/renderer/webEdits';
 
 const impl: XmlImpl = {
@@ -48,8 +48,9 @@ function solace(reply: (asked: { taps: Tap[]; have: Record<string, string> }) =>
   vi.stubGlobal('fetch', async (_url: string, init: { body: string }) => {
     const [signed, body] = [init.body.slice(0, 64), init.body.slice(65)];
     expect(signed).toBe(sign('tablet', body));
-    asked.push(JSON.parse(body));
-    const out = JSON.stringify({ contact: 123, pieces: [], more: false, ...reply(asked[asked.length - 1]) });
+    const message = JSON.parse(body);
+    if (!message.hello) asked.push(message);
+    const out = JSON.stringify({ contact: 123, pieces: [], more: false, ...(message.hello ? {} : reply(message)) });
     return new Response(`${sign('solace', forge ? 'another question' : signed, out)}\n${out}`);
   });
   return asked;
@@ -144,6 +145,71 @@ describe('fingers and ties on the tablet', () => {
     expect(marks((await seen(edits)).musicxml)).toEqual(['60 2']);
   });
 
+  it('away from home not one tap or title goes out, whoever answers', async () => {
+    const { store } = disk();
+    const pieces = [{ file: 'my secret waltz.musicxml', title: 'My secret waltz', musicxml: PLAIN, built: built(PLAIN) }];
+    const { edits } = open(store, { pieces });
+    await edits.add('my secret waltz', on, [tapMark(C, '2')]);
+    const out: string[] = [];
+    let last = '';
+    const answers = [
+      () => new Response('<html>Welcome to our hotel</html>'),
+      () => new Response(`${'0'.repeat(64)}\n{"contact":1,"pieces":[],"more":false}`),
+      () => new Response(last), // what Solace once answered, overheard at home
+      () => new Response(null, { status: 401 }),
+    ];
+    for (const answer of answers) {
+      solace(() => ({}));
+      const home = globalThis.fetch as unknown as (url: string, init: { body: string }) => Promise<Response>;
+      last = await (await home('', { body: `${sign('tablet', '{"hello":"x"}')}\n{"hello":"x"}` })).text();
+      vi.stubGlobal('fetch', async (_url: string, init: { body: string }) => {
+        out.push(init.body);
+        return answer();
+      });
+      expect(await edits.sync()).toBe(false);
+    }
+    expect(out).toHaveLength(answers.length);
+    for (const body of out) {
+      expect(Object.keys(JSON.parse(body.slice(65))).sort()).toEqual(['have', 'hello', 'now', 'taps']);
+      expect(body).toContain('"taps":[],"have":{}');
+      expect(body).not.toContain('waltz');
+    }
+    expect(new Set(out.map((b) => JSON.parse(b.slice(65)).hello)).size).toBe(out.length);
+    expect((await edits.state()).unsent).toBe(1);
+  });
+
+  it('one score that cannot be kept holds up neither the others nor his taps', async () => {
+    const { store } = disk();
+    const names = ['bad', 'full', 'good'];
+    const pieces = names.map((n) => ({ file: `${n}.musicxml`, title: n, musicxml: PLAIN, built: built(PLAIN) }));
+    const { edits } = open({ ...store, put: async (key, value) => (key === 'score:full' ? Promise.reject(new Error('full')) : store.put(key, value)) }, { pieces });
+    for (let i = 0; i < 45; i++) await edits.add('good', on, [tapMark(C, i % 2 ? '1' : '2')]);
+    const xml = withMark(E, '3');
+    const asked = solace(({ have }) => { // as tablet_edits.news: whatever the tablet lacks, two at a time
+      const lacks = names.filter((n) => have[n] !== '5-0');
+      return { pieces: lacks.slice(0, 2).map((piece) => ({ piece, musicxml: piece === 'bad' ? '<torn' : xml, ...built(xml, 5) })), more: lacks.length > 2 };
+    });
+    expect(await edits.sync()).toBe(false);
+    expect(asked.map((a) => a.taps.length)).toEqual([20, 20, 5]);
+    expect((await edits.list()).map((p) => p.edits!.number)).toEqual([4, 4, 5]);
+    await edits.sync();
+    expect(asked[3].have).toEqual({ bad: '4-0', full: '4-0', good: '5-0' }); // asked for again
+  });
+
+  it('a tap that is only written at the second try stays older than what he set since', async () => {
+    const { store } = disk();
+    let gone = true;
+    const maybe = <A extends unknown[], R>(f: (...a: A) => Promise<R>) => async (...a: A) => (gone ? Promise.reject(new Error('no database')) : f(...a));
+    const { edits } = open({ get: maybe(store.get), all: maybe(store.all), put: maybe(store.put) });
+    const as = { id: crypto.randomUUID(), made: Date.now() };
+    await expect(edits.add('tiny', on, [tapMark(C, '3')], as)).rejects.toThrow('no database');
+    gone = false;
+    await edits.add('tiny', on, [tapMark(C, '2')]);
+    await edits.add('tiny', on, [tapMark(C, '3')], as);
+    expect(marks((await seen(edits)).musicxml)).toEqual(['60 2']);
+    expect(marks((await seen(open(store).edits)).musicxml)).toEqual(['60 2']);
+  });
+
   it('sends nothing while he plays, and stops between two parts when he starts', async () => {
     const { store } = disk();
     let quiet = false;
@@ -193,13 +259,28 @@ describe('fingers and ties on the tablet', () => {
     const { store } = disk();
     let there = false;
     const maybe = <A extends unknown[], R>(f: (...a: A) => Promise<R>) => async (...a: A) => (there ? f(...a) : Promise.reject(new Error('no database')));
-    const { edits } = open({ get: maybe(store.get), all: maybe(store.all), put: maybe(store.put) });
+    await open(store).edits.add('tiny', on, [tapMark(E, '1')]); // yesterday's
+    const { edits, onChange } = open({ get: maybe(store.get), all: maybe(store.all), put: maybe(store.put) });
     expect(marks((await seen(edits)).musicxml)).toEqual([]);
+    expect(copyLine(await edits.state(), Date.now())).toContain("The changes you made on this tablet can't be read just now");
     await expect(edits.add('tiny', on, [tapMark(C, '2')])).rejects.toThrow('no database');
     expect((await edits.state()).readBack).toBe(false);
+    expect(onChange).not.toHaveBeenCalled();
     there = true;
+    expect(await edits.state()).toMatchObject({ unsent: 1, readBack: true }); // asked every 15 seconds
+    expect(onChange).toHaveBeenCalledTimes(1); // the pieces are listed again
+    expect(marks((await seen(edits)).musicxml)).toEqual(['64 1']);
     await edits.add('tiny', on, [tapMark(C, '2')]);
-    expect(await edits.state()).toMatchObject({ unsent: 1, readBack: true });
+    expect(await edits.state()).toMatchObject({ unsent: 2, readBack: true });
+    expect(onChange).toHaveBeenCalledTimes(1);
+  });
+
+  it('names a tap in its database that is no longer whole', async () => {
+    const { store, kept } = disk();
+    kept.set('tap:torn', { id: 'torn' });
+    const state = await open(store).edits.state();
+    expect(state).toMatchObject({ unsent: 1, readBack: false });
+    expect(copyLine(state, Date.now())).toContain("can't be read back");
   });
 
   it('signs as Solace does (the same line is in test_tablet_edits.py)', () => {
