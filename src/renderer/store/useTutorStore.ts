@@ -18,7 +18,7 @@ interface TutorState {
   /** Bumped when a piece is pushed, so the Score view selects it. */
   selectPieceId: string | null;
   /** A loop the API asked for (bars, 1-based); null = clear. `seq` makes repeats distinct. */
-  loopRequest: { seq: number; firstBar: number; lastBar: number; backwards?: boolean; outward?: boolean } | { seq: number; clear: true } | null;
+  loopRequest: { seq: number; firstBar: number; lastBar: number; backwards?: boolean; outward?: boolean; by?: 'bar' | 'note' } | { seq: number; clear: true } | null;
   /** #8584: a trouble spot the API asked for on the piece on screen. */
   spotRequest: { piece: string; first: number; last: number } | null;
   requestSpot: (spot: { piece: string; first: number; last: number } | null) => void;
@@ -28,7 +28,7 @@ interface TutorState {
   clearPieceRequest: () => void;
   clearLoopRequest: () => void;
   setTask: (task: Task | null) => void;
-  requestLoop: (bars: { firstBar: number; lastBar: number; backwards?: boolean; outward?: boolean } | null) => void;
+  requestLoop: (bars: { firstBar: number; lastBar: number; backwards?: boolean; outward?: boolean; by?: 'bar' | 'note' } | null) => void;
   addPiece: (p: Omit<PushedPiece, 'id'>) => void;
 }
 

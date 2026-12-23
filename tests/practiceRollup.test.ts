@@ -33,6 +33,13 @@ describe('rollup', () => {
     ]);
   });
 
+  it('a lap of a few notes (#8585) is no lap of those bars, and its miss does not spoil the next one', () => {
+    const [p] = rollup([{ date: '2026-12-23', entries: [
+      piece('A'), follow('wrong', 41), spoiled, { ...lap, part: true, bpm: 60, wrong: 1, firstBar: 41, lastBar: 42 }, follow('loop', 41), lap,
+    ] }]).pieces;
+    expect([p.misses, p.laps, p.cleanLaps, p.runs]).toEqual([1, 1, 1, []]);
+  });
+
   it('attributes strikes and laps before any piece to unknown', () => {
     const result = rollup([{
       date: '2026-01-01',

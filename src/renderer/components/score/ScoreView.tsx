@@ -46,6 +46,9 @@ import { renderBinderHtml } from './binderRender';
 import { BinderPreview, type BinderPreviewData } from './BinderPreview';
 import { fingersLowToHigh, nextFinger, passLoopEdge, prevPlayable, stepForWheel, stepOfBar, wheelNotch } from './noteEdit';
 import { chunkLabel, grewLabel, lapDone, loopEnd, parseTargets, rangeEdited, reachedLabel, startChunk, type ChunkState } from '../../engine/BackwardChunk';
+import {
+  byNote, moveStart, noteGrewLabel, noteLabel, noteLapDone, noteRangeEdited, notesFit, playable, startNotes, stopRange, widestLeap, type NoteChunk,
+} from '../../engine/NoteOutward';
 import { outerFor, outwardGrewLabel, outwardLabel, outwardLapDone, outwardRangeEdited, starsInOrder, starsOf, startOutward } from '../../engine/OutwardChunk';
 import { addSpot, AUTO_MAX_PER_CHECK, AUTO_OPEN_CAP, autoSpots, clearedThisWeek, countPass, MAX_SPOT_BARS, prune, regroupSpots, spotAround, spotForLoop, spotLabel, type Spot } from '../../engine/TroubleSpots';
 import { parseBars } from '../../engine/Homework';
@@ -75,6 +78,7 @@ import { TaskPanel } from '../tutor/TaskPanel';
 import { Band, PlayedOverlay, PlayedMark } from './PlayedOverlay';
 import { ZoneOverlay, type ZoneBand, type ZoneMark } from './ZoneOverlay';
 import { fishingShifts, handZones, type Shift } from '../../engine/HandZones';
+import { NoteLoopOverlay, type NoteRing } from './NoteLoopOverlay';
 import { ChordOverlay, type ChordRing, type ChordTag } from './ChordOverlay';
 import { chordChanges, movedBy } from '../../engine/ChordMoves';
 import { MixBuilder } from './MixBuilder';
@@ -923,7 +927,7 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
   const [bareMsg, setBareMsg] = useState('');
   const bumpBare = useCallback((fn: (r: BareRun) => BareRun) => {
     const r = bareRef.current;
-    if (!r || r.pieceId !== drawnPieceRef.current) return;
+    if (!r || byNote(chunkRef.current) || r.pieceId !== drawnPieceRef.current) return;
     bareRef.current = fn(r);
     setBare(bareRef.current);
   }, []);
@@ -976,6 +980,7 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
   // #7230: the piece went back to bar 1 by itself; the finish line (its wrong count) stays until his first note.
   const [endWrap, setEndWrap] = useState<{ wrong: number } | null>(null);
   const [grewTip, setGrewTip] = useState('');
+  const [noteRings, setNoteRings] = useState<NoteRing[]>([]); // #8585
   const grewTipTimerRef = useRef<number | undefined>(undefined);
   useEffect(() => () => window.clearTimeout(grewTipTimerRef.current), []);
   // The whole range he chose; with Build backwards the loop itself is only the end of it.
@@ -1055,6 +1060,8 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
   const allSpots = useSettingsStore((s) => s.troubleSpots);
   const spotClean = useSettingsStore((s) => s.spotClean);
   const setBackwardTargets = useSettingsStore((s) => s.setBackwardTargets);
+  const growBy = useSettingsStore((s) => s.growBy); // #8585
+  const noteClean = useSettingsStore((s) => s.noteClean);
   const [bands, setBands] = useState<Band[]>([]);
   const [layoutTick, setLayoutTick] = useState(0);
   const loopRequest = useTutorStore((s) => s.loopRequest);
@@ -1227,9 +1234,11 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
   // #6530 E/F: one lap of this loop ended: its miss bars (a scroll-skipped lap doesn't count).
   const noteAdviceLap = () => {
     const d = adviceData();
-    if (!lapSkippedRef.current) d.laps = [...d.laps.slice(-5), [...lapWrongBarsRef.current]];
+    // #8585: a lap of a few notes says nothing about whole bars.
+    const partial = byNote(chunkRef.current);
+    if (!lapSkippedRef.current && !partial) d.laps = [...d.laps.slice(-5), [...lapWrongBarsRef.current]];
     d.velLap++;
-    d.lapCount++;
+    if (!partial) d.lapCount++;
     blurStepRef.current = -1; // #7840: the next lap judges its changes afresh
     d.prev = null;
   };
@@ -1474,7 +1483,7 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
       clickReadout,
       backwards: chunk
         ? { firstBar: chunk.first, lastBar: chunk.last, startBar: chunk.start, endBar: loopEnd(chunk), outward: chunk.out === true,
-            clean: chunk.clean, need: chunk.need, done: chunk.done, reached: reached !== null }
+            clean: chunk.clean, need: chunk.need, done: chunk.done, reached: reached !== null, notes: chunk.notes ?? null }
         : null,
       // #5657c: blocking on his loop, one hand position at a time.
       block: block
@@ -2142,7 +2151,7 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
   const beginKeep = async (slowerBpm?: number) => {
     const f = followerRef.current;
     // [Play it slower] has just stopped any watch; this render's `watching` can still say true.
-    if (!f?.steps.length || status !== 'ready' || (watching && slowerBpm === undefined) || blockRef.current || keyGateRef.current) return;
+    if (!f?.steps.length || status !== 'ready' || (watching && slowerBpm === undefined) || blockRef.current || keyGateRef.current || byNote(chunkRef.current)) return;
     try {
       await initAudio();
     } catch (err) {
@@ -2269,10 +2278,12 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
   // --- loop range (#5004) ---
   // keepChunk: Build backwards moving its own loop. Any other loop change ends it.
   const applyLoop = useCallback(
-    (bars: { first: number; last: number } | null, keepChunk = false) => {
+    // notes (#8585): the steps to loop inside those bars, when it isn't all of them.
+    (bars: { first: number; last: number } | null, keepChunk = false, notes?: { from: number; to: number }) => {
       const f = followerRef.current;
       if (!f) return;
       if (!keepChunk) {
+        chunkRef.current = null; // now, for a Keep going started in this same click
         setChunk(null);
         setBlock(null);
         if (lessonRef.current) {
@@ -2284,7 +2295,7 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
       if (bars) {
         const first = Math.min(bars.first, bars.last);
         const last = Math.max(bars.first, bars.last);
-        const range = stepRangeOf(f.steps, first, last);
+        const range = notes ? { first: notes.from, last: notes.to } : stepRangeOf(f.steps, first, last);
         if (!range) return;
         f.setRange(range.first, range.last);
         setLoopBars({ first, last });
@@ -2309,7 +2320,7 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
 
   const chunkEvent = (c: ChunkState, extra: Record<string, unknown> = {}) =>
     reportEvent('chunk', {
-      firstBar: c.first, lastBar: c.last, startBar: c.start, endBar: loopEnd(c), ...(c.out ? { outward: true } : {}),
+      firstBar: c.first, lastBar: c.last, startBar: c.start, endBar: loopEnd(c), ...(c.out ? { outward: true } : {}), ...(c.notes ? { notes: c.notes } : {}),
       clean: c.clean, need: c.need, done: c.done, ...extra,
     });
 
@@ -2346,6 +2357,39 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
     useSettingsStore.getState().setPieceLoop(pieceLabelRef.current, { first: c.first, last: c.last });
     chunkEvent(c, { on: true });
   };
+  // #8585 Build outward note by note: from the widest leap in his loop, a note each side at a time.
+  const putNotes = (c: NoteChunk, extra: Record<string, unknown>) => {
+    chunkRef.current = c;
+    setChunk(c);
+    applyLoop({ first: c.start, last: loopEnd(c) }, true, c.notes);
+    chunkEvent(c, extra);
+  };
+  // The drill from the widest leap in `core`, growing to `stop`; null with under two notes there.
+  const notesFrom = (core: { first: number; last: number }, stop: { first: number; last: number }) => {
+    const steps = followerRef.current?.steps ?? [];
+    const hands = steps.map((_, i) => {
+      const of = (staff: number) => (stepNotesRef.current[i] ?? []).filter((n) => !n.IsGraceNote && (staffOf(n) === 0 ? 0 : 1) === staff).map(toMidi);
+      return { R: of(0), L: of(1) };
+    });
+    const leap = widestLeap(steps, hands, core);
+    return leap && startNotes(steps, stop, leap.land, useSettingsStore.getState().noteClean, leap.start);
+  };
+  const beginNotes = (range: { first: number; last: number }) => {
+    const whole = wholePiece();
+    if (!whole) return;
+    const core = { first: Math.min(range.first, range.last), last: Math.max(range.first, range.last) };
+    const c = notesFrom(core, stopRange(core, whole));
+    if (!c) {
+      flashTip('Pick a loop with at least two notes in it.');
+      return;
+    }
+    endLesson('outward');
+    setBlock(null);
+    putNotes(c, { on: true });
+    useSettingsStore.getState().setPieceLoop(pieceLabelRef.current, { first: c.first, last: c.last });
+  };
+  const stepNames = (i: number) => [...new Set((stepNotesRef.current[i] ?? []).map(writtenOf).filter((w): w is WrittenNote => w !== null).map(writtenName))].join('+');
+  const pairNames = (c: NoteChunk) => `${stepNames(c.notes.from)} → ${stepNames(c.notes.to)}`;
   // #6460 trouble spots. The 3 s line under the toolbar for added / ticked-off spots.
   const showSpotTip = (text: string) => {
     setSpotTip((prev) => (prev ? `${prev} · ${text}` : text)); // a tick-off and an add in one lap both show
@@ -2374,8 +2418,8 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
     const skipped = lapSkippedRef.current;
     lapWrongBarsRef.current = new Set();
     lapSkippedRef.current = false;
-    // #6530 F: a lesson plan's laps leave his trouble-spot list alone (Jarvis 13356).
-    if (!f || skipped || !f.steps.length || lessonRef.current) return;
+    // #6530 F: a lesson plan's laps leave his trouble-spot list alone (Jarvis 13356). So do laps of a few notes (#8585).
+    if (!f || skipped || !f.steps.length || lessonRef.current || byNote(chunkRef.current)) return;
     const r = f.range;
     const lapBars = r ? { first: f.steps[r.first].measure, last: f.steps[r.last].measure } : wholePiece();
     if (!lapBars) return;
@@ -2674,7 +2718,7 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
     if (chunk) {
       chunkEvent(chunk, { on: false });
       applyLoop({ first: chunk.first, last: chunk.last });
-    } else if (loopBars) beginOutward(lessonRef.current?.main ?? loopBars);
+    } else if (loopBars) (growBy === 'note' ? beginNotes : beginOutward)(lessonRef.current?.main ?? loopBars);
   };
 
   // #5657c: the loop's notes grouped into hand positions; `at` resumes after a fingering reload.
@@ -2796,6 +2840,26 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
     }
   }, [zonesOn, status, layoutTick, stepsVersion, blockSteps, view, zoneTick]);
 
+  // #8585: note by note loops part of a bar, so ring the notes it loops now; the pair it began with stands out.
+  useEffect(() => {
+    const osmd = osmdRef.current;
+    const layer = layerRef.current;
+    if (!byNote(chunk) || !osmd || !layer || status !== 'ready' || view !== 'score') {
+      setNoteRings((r) => (r.length ? [] : r));
+      return;
+    }
+    const layerRect = layer.getBoundingClientRect();
+    const { from, to, start, land } = chunk.notes;
+    const out: NoteRing[] = [];
+    for (let i = from; i <= to; i++) {
+      for (const n of stepNotesRef.current[i] ?? []) {
+        const r = headOf(osmd.EngravingRules.GNote(n as never) as unknown as OsmdGraphicalNote | undefined)?.getBoundingClientRect();
+        if (r) out.push({ x: r.left + r.width / 2 - layerRect.left, y: r.top + r.height / 2 - layerRect.top, r: 8 * osmd.Zoom, start: i === start || i === land });
+      }
+    }
+    setNoteRings(out);
+  }, [chunk, status, layoutTick, stepsVersion, view, zoneTick]);
+
   // #11354 item 6 (JP 10/23, Sorcerer's Apprentice: "Who's moving where? Who stays the same? Is
   // there a bigger pattern across multiple chords?").
   useEffect(() => {
@@ -2879,6 +2943,20 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
     const c = chunkRef.current;
     if (!c) {
       applyLoop(next);
+      return;
+    }
+    if (byNote(c)) {
+      const kept = noteRangeEdited(c, next, followerRef.current?.steps ?? []);
+      if (!kept) {
+        flashTip('Those bars have too few notes to build from.');
+        return;
+      }
+      useSettingsStore.getState().setPieceLoop(pieceLabelRef.current, next);
+      if (kept.notes.from !== c.notes.from || kept.notes.to !== c.notes.to || (reached && !kept.done)) putNotes(kept, { edited: true });
+      else {
+        setChunk(kept);
+        chunkEvent(kept, { edited: true });
+      }
       return;
     }
     const targets = parseTargets(useSettingsStore.getState().backwardTargets);
@@ -3002,13 +3080,15 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
       return false;
     }
     const targets = parseTargets(useSettingsStore.getState().backwardTargets);
-    const { state, grew, reached: hit } = c.out ? outwardLapDone(c, wrong, targets) : lapDone(c, wrong, targets);
+    const { state, grew, reached: hit } = byNote(c)
+      ? noteLapDone(c, wrong, followerRef.current?.steps ?? [], useSettingsStore.getState().noteClean)
+      : c.out ? outwardLapDone(c, wrong, targets) : lapDone(c, wrong, targets);
     chunkRef.current = state;
     setChunk(state);
     chunkEvent(state, { grew, wrongInLap: wrong, ...(hit ? { reached: true } : {}) });
     if (grew) {
-      applyLoop({ first: state.start, last: loopEnd(state) }, true);
-      setGrewTip(state.out ? outwardGrewLabel(state) : grewLabel(state));
+      applyLoop({ first: state.start, last: loopEnd(state) }, true, state.notes);
+      setGrewTip(byNote(state) ? noteGrewLabel(state) : state.out ? outwardGrewLabel(state) : grewLabel(state));
       window.clearTimeout(grewTipTimerRef.current);
       grewTipTimerRef.current = window.setTimeout(() => setGrewTip(''), 3000);
     }
@@ -3082,7 +3162,7 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
     useTutorStore.getState().clearLoopRequest();
     if ('clear' in loopRequest) applyLoop(null);
     else if (loopRequest.backwards) startBackwards({ first: loopRequest.firstBar, last: loopRequest.lastBar });
-    else if (loopRequest.outward) beginOutward({ first: loopRequest.firstBar, last: loopRequest.lastBar });
+    else if (loopRequest.outward) (loopRequest.by === 'note' ? beginNotes : beginOutward)({ first: loopRequest.firstBar, last: loopRequest.lastBar });
     else applyLoop({ first: loopRequest.firstBar, last: loopRequest.lastBar });
   }, [loopRequest?.seq, ready]);
   // #8584: a trouble spot asked for through the tutor API (POST /spots), unless he has opened another piece since
@@ -3359,6 +3439,16 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
     buildFollower(osmdRef.current);
     if (range) followerRef.current?.setRange(range.first, range.last);
     restart();
+    // #8585: the notes he was building on may be the other hand's: start again on this hand's widest leap.
+    const c = chunkRef.current;
+    if (byNote(c)) {
+      const at = playable(followerRef.current?.steps ?? [], c);
+      if (!at.includes(c.notes.land) || at.filter((i) => i >= c.notes.from && i <= c.notes.to).length < 2) {
+        const next = notesFrom(c, c);
+        if (next) putNotes(next, { hand });
+        else applyLoop({ first: c.first, last: c.last });
+      }
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [hand]);
 
@@ -3534,14 +3624,20 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
         setBlockState(null);
         if (resume !== null && followerRef.current) {
           // Keep his loop too (#10134): Restart then still goes to the loop's first bar.
-          const range = resumeLoop && stepRangeOf(followerRef.current.steps, resumeLoop.first, resumeLoop.last);
+          // #8585: note by note, only its own steps, if they are still the same ones in this score.
+          const drill = restored ? restored.chunk : chunkRef.current;
+          const fits = !byNote(drill) || notesFit(drill, followerRef.current.steps);
+          const range = resumeLoop && (fits && drill?.notes
+            ? { first: drill.notes.from, last: drill.notes.to }
+            : stepRangeOf(followerRef.current.steps, resumeLoop.first, resumeLoop.last));
+          if (!fits) setChunk(null);
           if (range) {
             followerRef.current.setRange(range.first, range.last);
             setLoopBars(resumeLoop);
           }
           if (restored) {
             // After restart(), which zeroes these. A loop that no longer fits ends the drill quietly.
-            setChunk(range ? restored.chunk : null);
+            setChunk(range && fits ? restored.chunk : null);
             if (range) {
               followerRef.current.restoreLap(restored.lap);
               setLap(restored.lap);
@@ -3866,10 +3962,11 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
             // #6530 B: this lap's tempo and misses (chunkLap resets them just below), for speed-vs-misses.
             bpm, ms: lapMs || null, wrong: lapWrongRef.current, wrongBars: [...lapWrongBarsRef.current].sort((a, b) => a - b),
             marked: markedBpmRef.current, skipped: lapSkippedRef.current,
+            ...(byNote(chunkRef.current) ? { part: true } : {}), // #8585: a few notes, not those bars
           });
           // #6530 D: every 3rd lap, does he miss more when this loop goes faster?
           noteAdviceLap(); // #6530 E/F
-          if (range && ++lapsSinceAdviceRef.current >= 3) {
+          if (range && !byNote(chunkRef.current) && ++lapsSinceAdviceRef.current >= 3) {
             lapsSinceAdviceRef.current = 0;
             checkAdviceRef.current({ first: f.steps[range.first].measure, last: f.steps[range.last].measure }, 'lap');
           }
@@ -4651,7 +4748,8 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
       setLooking(false);
       const from = cursorIndexRef.current;
       // With looking on the plain wheel, Shift is the stepping, so it keeps the loop's edges (#5560 pause).
-      const range = (!wheelSteps || !ev.shiftKey) && loopBars ? stepRangeOf(f.steps, loopBars.first, loopBars.last) : null;
+      const range = (!wheelSteps || !ev.shiftKey) && loopBars
+        ? (byNote(chunkRef.current) ? f.range : stepRangeOf(f.steps, loopBars.first, loopBars.last)) : null;
       let step = stepForWheel(f.steps, from, way, range || null);
       const past = range && step === null ? stepForWheel(f.steps, from, way, null) : null;
       if (past !== null) {
@@ -4861,9 +4959,13 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
   };
   // #8380: why the cursor waits where it does, while it waits there.
   const startF = followerRef.current;
-  const startWhy = status === 'ready' && startF && !showPhoto && !finished && !watching && !keeping && !block && !lesson && !looking
+  const startWhy = status === 'ready' && startF && !showPhoto && !finished && !watching && !keeping && !block && !lesson && !looking && !byNote(chunk)
     ? startNote(startF.steps, { index: startF.index, range: startF.range, lap: startF.lap }, staffCount < 2 ? 'both' : hand, loopBars)
     : null;
+  // #8585: the pairs Start earlier / Start later go to.
+  const noteMoves = byNote(chunk) && startF
+    ? ([-1, 1] as const).map((by) => ({ by, to: moveStart(chunk, startF.steps, by) }))
+    : [];
   const loopBtn = loopOn ? 'bg-yellow-500 text-gray-950 hover:bg-yellow-400' : '';
 
   // #6062: which controls are ON, whether or not they are on the front row (the "N on" count on More).
@@ -5025,7 +5127,7 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
           >
             <button
               onClick={toggleKeep}
-              disabled={status !== 'ready' || watching || !!block}
+              disabled={status !== 'ready' || watching || !!block || byNote(chunk)}
               className={`${btn} ${keeping ? 'ring-2 ring-amber-400' : ''}`}
               data-testid="keep-going"
             >
@@ -5962,7 +6064,56 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
                     >
                       {chunk?.out ? 'Outward: on' : 'Build outward'}
                     </button>
-                    {chunk && (
+                    {!block && (!chunk || chunk.out) && (
+                      <span className="flex items-center gap-1 text-sm text-gray-300" title="What Build outward adds each time: a bar on each side, or (for a big jump) one note on each side">
+                        Grow by:
+                        {(['bar', 'note'] as const).map((by) => {
+                          const on = (chunk ? (chunk.notes ? 'note' : 'bar') : growBy) === by;
+                          return (
+                            <button
+                              key={by}
+                              onClick={() => useSettingsStore.getState().setGrowBy(by)}
+                              disabled={watching || keeping || !!chunk}
+                              aria-pressed={on}
+                              className={`rounded px-1.5 ${on ? 'bg-sky-600 text-white' : 'bg-gray-800 text-gray-300 hover:bg-gray-700'}`}
+                              data-testid={`grow-by-${by}`}
+                            >
+                              {by}
+                            </button>
+                          );
+                        })}
+                      </span>
+                    )}
+                    {byNote(chunk) && (
+                      <span className="flex items-center gap-1 text-sm" data-testid="note-start">
+                        {noteMoves.map(({ by, to }) => (
+                          <button
+                            key={by}
+                            onClick={() => to && putNotes(to, { moved: by })}
+                            disabled={watching || !to}
+                            className={btn}
+                            title={by < 0 ? 'The hard jump is before this one: start the drill there' : 'The hard jump is after this one: start the drill there'}
+                            data-testid={by < 0 ? 'start-earlier' : 'start-later'}
+                          >
+                            {by < 0 ? 'Start earlier' : 'Start later'}{to ? `: ${pairNames(to)}` : ''}
+                          </button>
+                        ))}
+                      </span>
+                    )}
+                    {byNote(chunk) && (
+                      <label className="flex items-center gap-1 text-sm text-gray-300" title="How many clean laps before it adds a note on each side">
+                        Clean laps
+                        <select
+                          value={noteClean}
+                          onChange={(e) => useSettingsStore.getState().setNoteClean(Number(e.target.value))}
+                          className="rounded bg-gray-800 px-1 font-mono text-gray-100"
+                          data-testid="note-clean"
+                        >
+                          {[1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((n) => <option key={n}>{n}</option>)}
+                        </select>
+                      </label>
+                    )}
+                    {chunk && !chunk.notes && (
                       <label className="flex items-center gap-1 text-sm text-gray-300" title="How many clean laps before the loop grows: the first number is for the first chunk, the second for every later one">
                         Clean laps
                         <input
@@ -6014,7 +6165,7 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
           )}
           {chunk && (
             <span className="font-semibold text-yellow-300" data-testid="backwards-status">
-              {chunk.out ? outwardLabel(chunk) : chunkLabel(chunk)}
+              {byNote(chunk) ? noteLabel({ ...chunk, need: noteClean }, followerRef.current?.steps ?? []) : chunk.out ? outwardLabel(chunk) : chunkLabel(chunk)}
             </span>
           )}
           {keyGateNow && (
@@ -6334,6 +6485,7 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
           {zones && <ZoneOverlay bands={zones.bands} marks={zones.marks} />}
           {blockBands && <ZoneOverlay bands={blockBands} marks={[]} prefix="block" tint="#facc15" />}
           {chords && <ChordOverlay rings={chords.rings} tags={chords.tags} />}
+          {noteRings.length > 0 && <NoteLoopOverlay rings={noteRings} />}
           <PlayedOverlay marks={marks} bands={bands} />
           {wave && <WaveOverlay key={wave.key} dots={wave.dots} peak={wave.peak} />}
         </div>

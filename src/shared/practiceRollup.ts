@@ -83,6 +83,11 @@ export function rollup(days: DayLog[], opts?: { topBars?: number; minStrikes?: n
         }
         continue;
       }
+      // #8585 note by note: a lap of a few notes is no lap of those bars, for his tempos or his clean laps.
+      if (entry.kind === 'lap' && entry.part === true) {
+        spoiled = false;
+        continue;
+      }
       if (entry.kind === 'lap-spoiled') {
         spoiled = true;
         continue;

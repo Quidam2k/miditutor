@@ -37,7 +37,12 @@ function parseChunk(v: unknown): ChunkState | null {
   if (c.out !== true) return base;
   // #6371 Build outward: start..end inside first..last.
   if (!isBar(c.end) || c.end < c.start || c.end > c.last) return null;
-  return { ...base, out: true, end: c.end, grown: isCount(c.grown) ? c.grown : 0 };
+  const out = { ...base, out: true as const, end: c.end, grown: isCount(c.grown) ? c.grown : 0 };
+  if (c.notes === undefined) return out;
+  // #8585 note by note: whether these steps are still the same notes is checked against the score (notesFit).
+  const { from, to, start, land } = c.notes ?? {};
+  return isCount(from) && isCount(to) && isCount(start) && isCount(land) && from <= start && start < land && land <= to
+    ? { ...out, notes: { from, to, start, land } } : null;
 }
 
 /** The snapshot to restore, or null: nothing saved, too old, or not something we wrote. */

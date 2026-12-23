@@ -76,6 +76,15 @@ describe('practice tally (#10240)', () => {
   });
 });
 
+describe('a note-by-note drill (#8585)', () => {
+  const c = { first: 40, last: 44, start: 41, end: 42, clean: 1, need: 3, done: false, out: true, grown: 0, notes: { from: 3, to: 4, start: 3, land: 4 } };
+  const of = (notes: unknown) => restorable({ ...snap, loop: { first: 41, last: 42 }, chunk: { ...c, notes } }, false, NOW)?.chunk;
+  it('comes back with its notes; a damaged one does not come back as a bar drill', () => {
+    expect(of(c.notes)).toEqual(c);
+    for (const bad of [null, {}, { from: 4, to: 3, start: 3, land: 4 }, { from: 3, to: 4, start: 3, land: 3 }, { from: 'x', to: 4, start: 3, land: 4 }]) expect(of(bad)).toBeNull();
+  });
+});
+
 describe('typed bars (#10236)', () => {
   const T = [3, 5];
   it('a new first bar keeps his progress', () => {

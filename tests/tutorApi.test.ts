@@ -168,7 +168,21 @@ describe('TutorApi', () => {
     expect((await fetch(`${base}/notebook`)).status).toBe(401);
   });
 
-it('adds a trouble spot only to the piece he has open, and says plainly what is wrong otherwise (#8584)', async () => {
+  it('starts Build outward note by note, only together with outward (#8585)', async () => {
+    const loop = (extra: object) => request('/loop', 'POST', { firstBar: 41, lastBar: 42, ...extra });
+    expect((await loop({ outward: true, by: 'note' })).status).toBe(200);
+    expect((await loop({ outward: true, by: 'bar' })).status).toBe(200);
+    expect(commands).toEqual([
+      { type: 'loop', firstBar: 41, lastBar: 42, outward: true, by: 'note' },
+      { type: 'loop', firstBar: 41, lastBar: 42, outward: true },
+    ]);
+    for (const bad of [{ by: 'note' }, { outward: true, by: 'beat' }, { outward: true, by: 1 }]) {
+      const res = await loop(bad);
+      expect([res.status, (await res.json() as { error: string }).error]).toEqual([400, 'by must be "bar" or "note", together with outward: true']);
+    }
+  });
+
+  it('adds a trouble spot only to the piece he has open, and says plainly what is wrong otherwise (#8584)', async () => {
     const spot = (body: unknown) => request('/spots', 'POST', body);
     api.onRendererState({ piece: 'Aura Lee', status: 'ready', bars: { first: 1, last: 40 } });
     expect((await spot({ piece: 'Aura Lee', firstBar: 37, lastBar: 39 })).status).toBe(200);

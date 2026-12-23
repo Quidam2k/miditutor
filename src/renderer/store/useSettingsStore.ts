@@ -6,6 +6,7 @@ import { starsOf, toggleSpan } from '../engine/OutwardChunk';
 import type { AdviceQuiet, AdviceRule } from '../engine/Advice';
 import { quietToday } from '../engine/Advice';
 import { removeSpot, SPOT_KEEP_DAYS, undoMerge, type Dismissed, type Spot, type SpotMerge, type Unjoined } from '../engine/TroubleSpots';
+import { NOTE_CLEAN } from '../engine/NoteOutward';
 import { persist } from 'zustand/middleware';
 import { Clef } from '../types/music';
 import { ExerciseType } from '../types/exercise';
@@ -35,6 +36,9 @@ interface SettingsState {
   homeworkPracticed: Record<string, string>;
   /** #10133 Build backwards: clean laps each chunk needs, e.g. "3,5" (3 first, then 5). */
   backwardTargets: string;
+  /** #8585 Build outward: what it adds each time, and the clean laps it takes note by note. */
+  growBy: 'bar' | 'note';
+  noteClean: number;
   /** #10160: the Score tab's piece at last look (id, and its title for a pushed piece). */
   lastPiece: { id: string; label: string } | null;
   /** #10162: the tab he was on, so a restart reopens it. */
@@ -171,6 +175,8 @@ interface SettingsState {
   /** #6373: P: Pages, or back to the layout he came from. */
   togglePages: () => void;
   setBackwardTargets: (text: string) => void;
+  setGrowBy: (by: 'bar' | 'note') => void;
+  setNoteClean: (n: number) => void;
   setLastPiece: (piece: { id: string; label: string }) => void;
   setLastView: (view: string) => void;
   setPieceLoop: (title: string, bars: { first: number; last: number }) => void;
@@ -212,6 +218,8 @@ export const useSettingsStore = create<SettingsState>()(
       intervalGoal: { day: '', correct: 0 },
       homeworkPracticed: {},
       backwardTargets: '3,5',
+      growBy: 'bar',
+      noteClean: NOTE_CLEAN,
       lastPiece: null,
       lastView: 'practice',
       pieceLoops: {},
@@ -315,6 +323,8 @@ export const useSettingsStore = create<SettingsState>()(
           ? { scoreLayout: s.layoutBeforePages ?? 'strip' }
           : { scoreLayout: 'pages', layoutBeforePages: s.scoreLayout })),
       setBackwardTargets: (text) => set({ backwardTargets: text }),
+      setGrowBy: (by) => set({ growBy: by }),
+      setNoteClean: (n) => set({ noteClean: n }),
       setLastPiece: (piece) => set({ lastPiece: piece }),
       setLastView: (view) => set({ lastView: view }),
       setPieceLoop: (title, bars) => set((s) => ({ pieceLoops: { ...s.pieceLoops, [title]: bars } })),
