@@ -115,10 +115,22 @@ export class ScoreEdits {
 
   /** At each look: edits the old way of saving left waiting are taken over, whenever they came; old taps go once. */
   async upkeep(queue: UnsavedQueue): Promise<void> {
-    await this.adopt(queue, await queue.stems());
+    const mixes = await this.mixes();
+    if (mixes) await this.adopt(queue, (await queue.stems()).filter((s) => !mixes(s)));
     if (this.purged) return;
     await this.purge();
     this.purged = true;
+  }
+
+  /** Whether a piece is a mix: this computer's own, still saved the old way, and unknown to the list. Null when we can't tell now. */
+  private async mixes(): Promise<((stem: string) => boolean) | null> {
+    try {
+      const mixes = JSON.parse(await fs.readFile(path.join(this.piecesDir(), 'mixes.json'), 'utf8')) as Record<string, { file: string }>;
+      const files = new Set(Object.values(mixes).map((m) => m.file));
+      return (stem) => stem.endsWith('-my-mix') || files.has(`${stem}.musicxml`);
+    } catch (err) {
+      return missing(err) ? (stem) => stem.endsWith('-my-mix') : null;
+    }
   }
 
   /** Edits in unsaved-edits.json become taps. `stale`: made on other notes than these. */

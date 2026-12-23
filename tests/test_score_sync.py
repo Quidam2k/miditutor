@@ -707,7 +707,7 @@ def test_the_heartbeat_says_who_was_reached_and_since_when_it_runs(tmp_path, mon
     beat = json.loads(db.with_suffix(".beat.json").read_text())
     assert before <= beat["started"] <= beat["reached"]["pc"] <= beat["at"] <= time.time()
     assert beat["reached"].keys() == {"pc", "library"}
-    assert len(beat["stuck"]) == 1 and beat["stuck"][0].startswith("mac: not reached")
+    assert beat["stuck"] == beat["waiting"] == []  # a Mac that sleeps is no trouble: `reached` says it
     assert [p.name for p in tmp_path.glob("list*beat*")] == ["list.beat.json"]
 
 
@@ -762,6 +762,33 @@ def test_what_is_stuck_is_named_until_it_is_solved(f):
     f.master.seen_to("p")
     f.sync.round()
     assert f.sync.stuck() == []
+
+
+def test_a_mark_that_waits_for_its_note_is_named(f):
+    f.sync.round()
+    f.on_mac.tap(A1, "3")
+    tap = next((f.mac_dir / "edits").glob("0*.json"))
+    tap.write_text(tap.read_text().replace(notes_hash(PLAIN), "notes nobody has"))
+    f.sync.round()
+    assert f.sync.waiting() == ["p: bar 1 finger 3"] and f.sync.stuck() == []
+
+
+def test_the_tablets_folder_can_be_taken_over_too(tmp_path, monkeypatch, capsys):
+    home, db = tmp_path / "home", tmp_path / "list.db"
+    box = tmp_path / "tablet"
+    for d in (home / "MidiTutor Pieces", box):
+        d.mkdir(parents=True)
+    theirs = with_marks(PLAIN, {(A2, FINGER): "3"})
+    (box / "p.musicxml").write_bytes(theirs)
+    m = opened(db)
+    m.start("p", PLAIN, "mac")
+    m.db.close()
+    monkeypatch.setattr(score_sync.Path, "home", lambda: home)
+    monkeypatch.setattr(score_sync, "mac", lambda host: Folder("mac", tmp_path / "away"))
+    for name, value in {"PINOCCHIO_HOST": "nowhere", "MIDITUTOR_LIBRARY": str(home), "APPDATA": str(tmp_path), "MIDITUTOR_TABLET_BOX": str(box)}.items():
+        monkeypatch.setenv(name, value)
+    assert score_sync.main(["--db", str(db), "take-over", "tablet", "--anyway", "p"]) == 0
+    assert "p will be replaced" in capsys.readouterr().out
 
 
 def test_of_our_own_scores_one_a_day_is_kept_and_of_others_each(s):

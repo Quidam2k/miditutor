@@ -269,13 +269,14 @@ class Mac:
     def swap(self, rel: str, data: bytes, was: bytes | None, ours: bool = False) -> None:
         bring, name = self._bring(data)
         kept = shlex.quote(kept_name(rel, ours))
-        file, stop = shlex.quote("./" + rel), f'{{ rm -f {name} ${{made:+"$made"}}; echo {shlex.quote(rel)}; exit 91; }}'
+        file, stop = shlex.quote("./" + rel), f'{{ rm -f {name} {name}.was ${{made:+"$made"}}; echo {shlex.quote(rel)}; exit 91; }}'
         if was is None:
             check = f"made=\n[ ! -e {file} ] || {stop}\n"
         else:
             old = hashlib.md5(was).hexdigest()
-            check = (f'made={kept}\n[ ! -e {kept} ] || made=\n'
-                     f'if [ -n "$made" ]; then cp -p {file} {kept} && [ "$(md5 -q {kept})" = {old} ] || {stop}; fi\n'
+            # Under its own name only once it is whole: the day's copy is made once.
+            check = (f'made=\nif [ ! -e {kept} ]; then cp -p {file} {name}.was && [ "$(md5 -q {name}.was)" = {old} ] && '
+                     f'mv {name}.was {kept} && made={kept} || {stop}; fi\n'
                      f'[ "$(md5 -q {file})" = {old} ] || {stop}\n')
         self._run(f"{bring}{check}mv {name} {file}", 300)
 
@@ -324,7 +325,11 @@ class Sync:
                     for v in self.master.held()]
         except sqlite3.Error:  # the round has said so
             held = []
-        return [f"{name}: {line}" for (name, _), line in self.now.items()] + held
+        return [f"{name}: {line}" for (name, what), line in self.now.items() if what != "away"] + held  # away: `reached` says so
+
+    def waiting(self) -> list[str]:
+        """Marks of his that are kept, but whose note we can't tell: he was told that we put them in."""
+        return [f"{piece}: bar {w['measure']} {w['kind']} {w['value'] or 'taken away'}" for piece, (_, _, m) in sorted(self.built.items()) for w in m["waiting"]]
 
     def note(self, box, line: str) -> None:
         self.say(f"{datetime.now():%Y-%m-%d %H:%M:%S} {getattr(box, 'name', box)}: {line}")
@@ -691,7 +696,7 @@ def main(argv=None) -> int:
     sub.add_parser("run")
     sub.add_parser("once")
     over = sub.add_parser("take-over")
-    over.add_argument("box", choices=["mac", "pc", "library"])
+    over.add_argument("box", choices=["mac", "pc", "library", "tablet"])
     over.add_argument("--anyway", action="append", default=[], metavar="PIECE")
     sub.add_parser("shadow").add_argument("out", type=Path)
     args = ap.parse_args(argv)
@@ -715,6 +720,8 @@ def main(argv=None) -> int:
         boxes.append(Tablet("tablet", Path(tablet)))
     sync = Sync(master, boxes, lambda line: print(line, flush=True))
     if args.what == "take-over":
+        if args.box not in (b.name for b in boxes):
+            ap.error("no tablet_box in scripts/local_config.json")
         sync.take_over(args.box, tuple(args.anyway))
         return 0
     started, reached_at = time.time(), {}  # `started`: a box not reached yet is only news some time after it
@@ -722,7 +729,7 @@ def main(argv=None) -> int:
         began = time.time()
         reached = sync.round()
         reached_at |= {name: began for name, ok in reached.items() if ok}
-        write_beat(db.with_suffix(".beat.json"), {"started": started, "at": time.time(), "reached": reached_at, "stuck": sync.stuck()})
+        write_beat(db.with_suffix(".beat.json"), {"started": started, "at": time.time(), "reached": reached_at, "stuck": sync.stuck(), "waiting": sync.waiting()})
         if args.what == "once":
             return 0 if all(reached.values()) else 1
         time.sleep(max(0.5, ROUND_S - (time.time() - began)))

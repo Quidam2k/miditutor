@@ -3,7 +3,7 @@
     score_backup.py [--db FILE] save DEST [--fewer]   write what changed into DEST, commit only that, push. Refused when
                                                    the copy has edits this list lacks; --fewer: yes, an older one was put back
     score_backup.py [--db FILE] check DEST         fetch what was pushed (the other disk), put it back into a scratch file
-                                                   and compare with the list now
+                                                   and compare with the list now. Not for a repo at GitHub
     score_backup.py restore DEST NEW.db            a new list file from DEST; never over one that is there
 
 One line per edit, so git keeps every step; the notes of each version as an ordinary score. sums.json is written
@@ -58,14 +58,19 @@ def own_folder(dest: Path) -> None:
 
 
 def lacks(master: Master, dest: Path) -> int:
-    """How many edits the copy has that the list has not. They only ever grow, so then this is not the list it was."""
-    copy, ids = dest / "edits.jsonl", set()
-    for line in copy.read_text(encoding="utf-8").splitlines() if copy.is_file() else ():
-        try:
-            ids.add(json.loads(line)["id"])
-        except ValueError:  # a save that was cut off: the rest of it says enough, and this one makes it whole
-            pass
-    return len(ids - {r["id"] for r in master.db.execute("SELECT id FROM edits")})
+    """How many edits and versions of the notes the copy has that the list has not. Both only ever grow, so then this is
+    not the list it was."""
+    count = 0
+    for table, key in (("edits", ("id",)), ("versions", ("piece", "notes"))):
+        copy, there = dest / f"{table}.jsonl", set()
+        for line in copy.read_text(encoding="utf-8", errors="replace").splitlines() if copy.is_file() else ():
+            try:
+                row = json.loads(line)
+                there.add(tuple(row[k] for k in key))
+            except (ValueError, KeyError, TypeError):  # a save that was cut off: the rest of it says enough, and this one makes it whole
+                pass
+        count += len(there - {tuple(r) for r in master.db.execute(f"SELECT {', '.join(key)} FROM {table}")})
+    return count
 
 
 def pushed(dest: Path, to: Path) -> Path:
@@ -131,7 +136,8 @@ def restore(dest: Path, new: Path) -> Master:
 
 
 def check(master: Master, dest: Path) -> list[str]:
-    """What a restore from DEST would lack. Whatever came in after the last save is named too."""
+    """What a restore from DEST would lack. Whatever came in after the last save is named too, but not each score handed
+    over since: a restore looks at those afresh."""
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         back = restore(dest, Path(tmp) / "list.db")
         try:
@@ -140,7 +146,7 @@ def check(master: Master, dest: Path) -> list[str]:
                 if master.build(piece) != back.build(piece):
                     wrong.append(f"{piece}: another score")
             now, then = as_files(master), as_files(back)
-            return wrong + [f"{n}: differs" for n in now if n != "masters.jsonl" and now[n] != then.get(n)]
+            return wrong + [f"{n}: differs" for n in now if n not in ("masters.jsonl", "placed.jsonl") and now[n] != then.get(n)]
         finally:
             back.db.close()
 
@@ -174,7 +180,7 @@ def main(argv=None) -> int:
             return 1 if wrong else 0
         own_folder(dest)  # before anything is written there
         if (n := lacks(master, dest)) and not a.fewer:
-            raise ValueError(f"the copy has {n} edit(s) this list lacks, so it was left as it is. Is this the right list?")
+            raise ValueError(f"the copy has {n} edit(s) or corrected scores this list lacks, so it was left as it is. Is this the right list?")
         done = keep(dest, write(as_files(master), dest), "miditutor score list")
         done["ok"] = done["ok"] and done["pushed"] is not False  # only on this disk is no backup
         print(json.dumps(done))

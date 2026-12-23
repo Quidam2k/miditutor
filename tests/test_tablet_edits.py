@@ -209,6 +209,14 @@ def test_a_key_holder_can_change_nothing_but_fingers_and_ties(home, tmp_path, mo
         (d / "p.musicxml").write_bytes(PLAIN)
     (release / "current.txt").write_text("r1")
     (tmp_path / "his.txt").write_text("his")
+    log = library / "review" / "p.events.jsonl"
+    log.parent.mkdir()
+    log.write_text('{"kind":"confirm_system"}\n')
+    roots = {Path.cwd(), Path(Path.cwd().anchor), Path(tmp_path.anchor), tmp_path.parent}  # where the walks below would come out
+
+    def outside():
+        return {p for root in roots for name in ("*his*", "*evil*") for p in root.glob(name)}
+    around = outside()
     monkeypatch.setattr(tablet_beacon.Handler, "RELEASE_ROOT", release)
     master = opened(tmp_path / "list.db")
     master.start("p", PLAIN, "pc")
@@ -239,8 +247,12 @@ def test_a_key_holder_can_change_nothing_but_fingers_and_ties(home, tmp_path, mo
     assert all(json.loads(v)["id"] in {*kept, old["id"]} for name, v in after.items() if re.search(r"/edits/[0-9]", name))
     assert home.post(b"x" * (tablet_edits.MOST_BYTES + 1))[0] == 413
 
+    assert outside() == around
     sync.round()
     end = everything()
+    # A finger from the tablet is one like any other: his confirmed lines in Review go on standing, by one more line.
+    said = end.pop("library/review/p.events.jsonl").splitlines()
+    assert said[0] == after.pop("library/review/p.events.jsonl").strip() and [json.loads(x)["kind"] for x in said[1:]] == ["fingered"]
     assert master.pieces() == ["p"] and master.head("p") == notes
     changed = {name for name in after.keys() | end.keys() if after.get(name) != end.get(name)}
     for name in changed:
@@ -248,7 +260,7 @@ def test_a_key_holder_can_change_nothing_but_fingers_and_ties(home, tmp_path, mo
     for d in (pc, library, home.root):
         data = (d / "p.musicxml").read_bytes()
         assert notes_hash(data) == notes and list(marks(data).values()) == ["3"]
-    assert end["his.txt"] == b"his" and end["release/current.txt"] == b"r1"
+    assert outside() == around and end["his.txt"] == b"his" and end["release/current.txt"] == b"r1"
     (library / "p.musicxml").chmod(0o666)
     master.db.close()
 

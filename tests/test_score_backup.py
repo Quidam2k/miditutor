@@ -142,16 +142,19 @@ def a_repo(folder: Path):
     return git
 
 
-@pytest.mark.parametrize("harm", ["empty", "a new one", "an older one"])
+@pytest.mark.parametrize("harm", ["empty", "a new one", "an older one", "one without the last repair"])
 def test_a_list_that_lost_something_never_takes_the_place_of_a_good_copy(full, tmp_path, capsys, harm):
     git, dest = a_repo(tmp_path / "repo"), tmp_path / "repo" / "list"
     db = full.db.execute("PRAGMA database_list").fetchone()["file"]
     older = opened(tmp_path / "older.db")
     full.db.backup(older.db)
-    full.receive(Device(full, "late").tap(A1, "5", made=9000))
+    if harm == "one without the last repair":
+        full.put("p", full.get("p").replace(b"<step>B</step>", b"<step>E</step>"), "tool")
+    else:
+        full.receive(Device(full, "late").tap(A1, "5", made=9000))
     assert main(["--db", db, "save", str(dest)]) == 0
     copy, head = {p: p.read_bytes() for p in dest.rglob("*") if p.is_file()}, git("rev-parse", "HEAD")
-    if harm == "an older one":
+    if harm.startswith(("an older", "one without")):
         now = tmp_path / "older.db"
     else:
         now = tmp_path / "now.db"

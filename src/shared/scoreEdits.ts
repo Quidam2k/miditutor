@@ -135,7 +135,12 @@ export const isTaken = (tap: Tap, got: ReadonlySet<string>) => tap.marks.every((
 /** The score he sees: as built, plus his own taps the list hasn't put in it. */
 export function withOwnTaps(xml: string, notes: string, built: Manifest | null, taps: readonly Tap[], impl?: XmlImpl): { xml: string; edits: PieceEdits } {
   const got = new Set(built?.got);
-  const own = taps.filter((t) => !isTaken(t, got)).sort((a, b) => a.counter - b.counter).flatMap((t) => t.marks.map((m) => ({ ...m, on: t.notes })));
+  const note = (t: Tap, m: TapMark) => [t.device, t.notes, m.kind, m.measure, m.staff, m.onset, m.midi].join();
+  // One that was only written at a later try may still be on its way when the score already has what he set after it.
+  const newest = new Map<string, number>();
+  for (const t of taps) for (const m of t.marks) if (got.has(m.id)) newest.set(note(t, m), Math.max(t.counter, newest.get(note(t, m)) ?? 0));
+  const own = taps.filter((t) => !isTaken(t, got)).sort((a, b) => a.counter - b.counter)
+    .flatMap((t) => t.marks.filter((m) => t.counter >= (newest.get(note(t, m)) ?? 0)).map((m) => ({ ...m, on: t.notes })));
   const edits: PieceEdits = {
     master: built?.master ?? '', number: built?.number ?? 0, notes, waiting: [...(built?.waiting ?? [])], crossed: built?.crossed ?? [],
   };
