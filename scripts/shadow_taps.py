@@ -63,7 +63,7 @@ def taps_in(log: bytes, since: int | None) -> tuple[list[dict], int]:
                 title = event["piece"]
             elif event["kind"] == SPREAD:
                 taps.append({**{k: event[k] for k in ("kind", "timestamp", "measure", "staff", "onset", "midi", "applied")}, "title": title})
-            else:
+            elif event["kind"] in TAPS:
                 value = ("hold" if event["on"] else "") if event["kind"] == "hold" else event["digit"] or ""
                 taps.append({**{k: event[k] for k in ("kind", "timestamp", "measure", "staff", "onset", "midi")}, "value": value,
                              "name": event.get("name", event["midi"]), "title": title})
