@@ -1096,13 +1096,31 @@ def test_a_list_of_titles_that_is_there_but_cant_be_read_stops_the_run(week, nam
     assert week.run() == 3 and name in week.said[0]
 
 
-def test_same_fingering_on_a_score_new_since_the_last_run_accuses_nothing(week):
-    """It only knows the fingers at the end: what was there to spread at the time can't be told."""
-    A, C = "1/1/0/69", "1/1/0/72"
+def test_same_fingering_on_a_score_new_since_the_last_run_is_not_judged_and_accuses_nothing(week):
+    """It only knows the fingers at the end: what the spread put in, or lost, can't be told, and that is said."""
+    A, C, C_ = "1/1/0/69", "1/1/0/72", "1/1/1/72"
     chords = score("A4q +C5q A4q +C5q")
-    week.write(with_marks(chords, {(A, FINGER): "1", (C, FINGER): "5", ("1/1/1/69", FINGER): "1"}), "new")
-    logged(week.s, on_screen("new"), tapped(A, "1"), spread(A, 1), tapped(C, "5"))
+    week.write(with_marks(chords, {(A, FINGER): "1", (C, FINGER): "5", ("1/1/1/69", FINGER): "1", (C_, FINGER): "3"}), "new")
+    logged(week.s, on_screen("new"), tapped(C_, None), tapped(A, "1"), tapped(C, "3"), spread(A, 2), tapped(C, "5"))
+    assert week.run() == 1
+    assert week.said[1:] == [f'  new: {A}: "Same fingering" on a score new since the last run: what it put in is not judged']
+
+
+def test_same_fingering_that_put_nothing_in_needs_no_judging(week):
+    week.write(with_marks(PLAIN, {(A1, FINGER): "3", (A2, FINGER): "2"}), "new")
+    logged(week.s, on_screen("new"), tapped(A2, "2"), tapped(A1, "3"), spread(A1, 0))
     assert week.run() == 0, week.said
+
+
+def test_a_fresh_tune_has_no_file_and_is_only_said(week):
+    logged(week.s, on_screen("Fresh tune 3 (A minor)"), tapped(A1, "3"))
+    assert week.run() == 0
+    assert week.said[1:] == ['  not compared: 1 taps in "Fresh tune 3 (A minor)", which is a made-up tune that is never saved']
+
+
+def test_a_mixes_file_that_cant_be_read_is_said_and_nothing_is_compared(week):
+    (week.s.mac_dir / "mixes.json").write_text("{")
+    assert week.run() == 3 and "mixes.json can't be read" in week.said[0]
 
 
 def test_same_fingering_spreads_only_what_the_app_spreads():

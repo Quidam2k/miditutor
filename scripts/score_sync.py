@@ -41,7 +41,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import localcfg  # noqa: E402
 from score_master import Master, pieces_of  # noqa: E402
 from score_notes import Sheet, match, notes_hash  # noqa: E402
-from shadow_taps import BUILT_IN, KINDS, differences, taps_in, titles  # noqa: E402
+from shadow_taps import BUILT_IN, FRESH, KINDS, differences, taps_in, titles  # noqa: E402
 
 ROUND_S = 5
 CONTACT_S = 60
@@ -672,7 +672,11 @@ def shadow(master: Master, box, out: Path, say=print) -> int:
     at = int(time.time() * 1000) + box.clock_ahead()
     look = box.look()
     mixes = mixes_there(box, look)
-    rels = pieces_of(look, mixes)
+    try:
+        rels = pieces_of(look, mixes)
+    except ValueError as err:
+        say(f"{when} {err}. Nothing was compared")
+        return 3
     naming = ("versions.json", "trust.json")  # they say what a score is called on screen
     found = box.read([*rels.values(), *naming])
     if unread := [name for name in naming if name not in found and box.has(name)]:
@@ -706,6 +710,8 @@ def shadow(master: Master, box, out: Path, say=print) -> int:
             untold.append(f"{count} taps in \"{title}\": it may be {' or '.join(sorted(named[title]))}")
         elif title in BUILT_IN:
             skipped.append(f"{count} taps in \"{title}\", which comes with the app and has no file")
+        elif title and FRESH.fullmatch(title):
+            skipped.append(f"{count} taps in \"{title}\", which is a made-up tune that is never saved")
         elif title and title.endswith(" (My mix)"):
             skipped.append(f"{count} taps in \"{title}\", which is a mix: the list keeps none")
         else:  # a mark of his may be lost there, and nothing has looked

@@ -20,6 +20,7 @@ KINDS = ("piece", *TAPS)
 # The tunes that come with the app (PIECES in ScoreView.tsx): no file, so nothing of theirs to compare.
 BUILT_IN = ("Minuet in G (simplified) \u2014 Petzold", "A minor scale (natural, hands together)", "Sample: C scale + Ode to Joy",
             "Expression test (p, f, cresc., rit.)")
+FRESH = re.compile(r"Fresh tune \d+ \(.+\)")  # freshTune() there: made up on the spot, never saved
 
 
 def _words(title: str) -> list[str]:
@@ -129,9 +130,13 @@ def differences(data: bytes, before: dict[tuple[str, str], str] | None, taps: li
             wrong.append(f"he tapped {what} in bar {tap['measure']} on {tap.get('name', tap['midi'])}: {err}")
             continue
         if tap["kind"] == SPREAD:
-            # On a score new since the last run, what was there to spread then can't be told.
-            put = {} if before is None else _same_fingering(sheet, marks, key)
-            if before is not None and len(put) != tap["applied"]:
+            if before is None:  # new since the last run: what was there to spread then can't be told, and that is said
+                if tap["applied"]:
+                    wrong.append(f"{key}: \"Same fingering\" on a score new since the last run: what it put in is not judged")
+                    marks |= {at: now[at] for at, value in marks.items() if not value and at in now}  # it may have refilled these
+                continue
+            put = _same_fingering(sheet, marks, key)
+            if len(put) != tap["applied"]:
                 wrong.append(f"{key}: \"Same fingering\" put in {tap['applied']} fingers, by our count {len(put)}")
         else:
             put = {(key, TIE if tap["kind"] == "hold" else FINGER): tap["value"]}
