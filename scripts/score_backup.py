@@ -150,6 +150,9 @@ def restore(dest: Path, new: Path) -> Master:
         finally:
             master.db.close()
         free(new)
+        journal = new.with_name(f"{new.name}-journal")
+        if journal.exists():  # of a write that was killed: sqlite would put its old pages into this list
+            os.replace(journal, f"{journal}.{uuid.uuid4().hex[:8]}.old")
         os.replace(tmp, new)
     finally:
         with contextlib.suppress(OSError):

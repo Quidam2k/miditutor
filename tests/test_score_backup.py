@@ -150,6 +150,30 @@ def test_a_restore_that_is_killed_halfway_leaves_nothing_that_passes_for_a_list(
     back.db.close()
 
 
+@pytest.mark.parametrize("there", [True, False], ids=["beside an empty file", "where nothing is"])
+def test_what_a_killed_write_left_never_gets_into_the_restored_list(full, tmp_path, there):
+    """sqlite would put the old pages of a left-over journal into whatever list lies beside it."""
+    dest, new, old = tmp_path / "copy", tmp_path / "there.db", sqlite3.connect(tmp_path / "old.db", isolation_level=None)
+    old.execute("CREATE TABLE t (a)")
+    old.executemany("INSERT INTO t VALUES (?)", [("x" * 900,)] * 300)
+    old.execute("PRAGMA cache_size = 2")
+    old.execute("BEGIN")
+    old.execute("UPDATE t SET a = ?", ("y" * 900,))
+    journal = (tmp_path / "old.db-journal").read_bytes()
+    old.close()
+    assert len(journal) > 100_000 and any(journal[:8])
+    write(as_files(full), dest)
+    if there:
+        new.touch()
+    (tmp_path / "there.db-journal").write_bytes(journal)
+    assert main(["restore", str(dest), str(new)]) == 0
+    back = opened(new)
+    assert back.pieces() == full.pieces() and back.build("p") == full.build("p")
+    assert back.db.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+    back.db.close()
+    assert [p.read_bytes() for p in tmp_path.glob("there.db-journal.*")] == [journal]  # kept, for whoever looks into it
+
+
 def test_a_full_disk_is_said_in_words(full, tmp_path, monkeypatch, capsys):
     dest = tmp_path / "copy"
     write(as_files(full), dest)
