@@ -6,7 +6,8 @@
     score_sync.py take-over BOX [--anyway PIECE ...]
                                        put our scores in place of files there that we never built, each kept first.
                                        One with other notes or marks is named and left alone, unless we looked and say so
-    score_sync.py shadow OUT           read the Mac's scores, take in what changed, build into OUT and compare.
+    score_sync.py shadow OUT           read the Mac's scores, take in what changed, build into OUT and compare;
+                                       and compare what changed with the taps in the log of its app.
                                        Writes nothing on the Mac.
 
 A box is a folder of scores: `mac` (over the ssh Review uses, outgoing from here), `pc` (this computer's own
@@ -38,16 +39,19 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import localcfg  # noqa: E402
-from score_master import Master, pieces_of  # noqa: E402
+from score_master import HIS, Master, pieces_of  # noqa: E402
 from score_notes import Sheet, match, notes_hash  # noqa: E402
+from shadow_taps import KINDS, differences, taps_in, titles  # noqa: E402
 
 ROUND_S = 5
 CONTACT_S = 60
 PLAYING_S = 60  # a note this recently, on any computer: he is at the piano
+SAVED_MS = 10_000  # a tap is in the score long before this
 FAILED_ROUNDS = 5  # a score that couldn't be replaced this often in a row is worth a line; once is only a clash
 BACKUP_S = 600  # between two goes at the backup, and longer than either takes
 CHECK_HOUR = 4  # the first round after this reads the copy back
 MANIFEST = re.compile(r"master/.+\.[0-9a-f]{16}\.json")
+LOGS = "Library/Application Support/MidiTutor/logs"
 API = "http://127.0.0.1:47800/state"
 
 
@@ -230,7 +234,7 @@ class Shell:
 
 
 class Mac:
-    """The piano Mac's Pieces folder. Only sh, stat, openssl, md5, mv, cp, rm, date and curl run there: python3, git
+    """The piano Mac's Pieces folder. Only sh, stat, openssl, md5, mv, cp, rm, date, grep and curl run there: python3, git
     and cc would put a dialog on his screen."""
 
     read_only = False
@@ -301,6 +305,11 @@ class Mac:
         there = int(self._run("date +%s"))
         # `date` gives whole seconds: half of one is the best guess, and far less than two taps are apart.
         return round((there + 0.5 - (before + time.time()) / 2) * 1000)
+
+    def log(self) -> bytes:
+        """The lines of the app's log that shadow_taps.py reads, oldest first."""
+        # grep's 1 is "no such line", which is an answer; 2, a log that isn't there, is none.
+        return self._run(f"""grep -hE '^[{{]"kind":"({'|'.join(KINDS)})"' "$HOME/{LOGS}"/20*.jsonl || [ $? = 1 ]""")
 
     def last_note(self) -> float | None:
         out = self._run('T=$(tr -d "[:space:]" < "$HOME/Library/Application Support/MidiTutor/api-token") && '
@@ -645,33 +654,65 @@ def mixes_there(box, look: dict[str, str]) -> bytes | None:
 
 
 def shadow(master: Master, box, out: Path, say=print) -> int:
-    """The week beside the live files: what the Mac's own scores say, taken in and built here. Only reads there."""
+    """The week beside the live files: what the Mac's own scores say, taken in and built here, and whether his taps in
+    its log account for every change. Only reads there. 0: nothing wrong. 1: named. 3: nothing was compared."""
+    at = int(time.time() * 1000) + box.clock_ahead()
+    when = f"{datetime.now():%Y-%m-%d %H:%M} shadow:"
     look = box.look()
     rels = pieces_of(look, mixes_there(box, look))
-    files = box.read(list(rels.values()))
+    found = box.read([*rels.values(), "versions.json"])
+    files = {piece: found.get(rel, b"") for piece, rel in rels.items()}
+    try:
+        taps, named = taps_in(box.log()), titles(files, found.get("versions.json"))  # the log after the scores: see below
+    except (OSError, ValueError, KeyError, TypeError) as err:
+        say(f"{when} the log of the Mac's app can't be read ({err!r}). Nothing was compared")
+        return 3
+    if any(tap["timestamp"] > at - SAVED_MS for tap in taps):  # in the log, and perhaps not yet in the score we read
+        say(f"{when} he is changing marks right now. Nothing was compared: run it again later")
+        return 3
+    db = master.db
+    db.execute("CREATE TABLE IF NOT EXISTS looked (piece TEXT PRIMARY KEY, at INTEGER NOT NULL)")  # only in this trial list
+    looked = dict(db.execute("SELECT piece, at FROM looked").fetchall())
+    latest = max(looked.values(), default=at)
     out.mkdir(parents=True, exist_ok=True)
-    new = edits = 0
-    wrong = []
-    for piece, rel in rels.items():
-        data = files.get(rel, b"")
+    new = edits = his = 0
+    wrong, untold, beside = [], [], {}
+    of: dict[str, list[dict]] = {}
+    for tap in taps:
+        meant = named.get(tap["title"], set())
+        if len(meant) == 1:
+            of.setdefault(next(iter(meant)), []).append(tap)
+        elif tap["timestamp"] > latest:  # a score that comes with the app has no file; two with one title we can't tell apart
+            beside[tap["title"]] = beside.get(tap["title"], 0) + 1
+    for piece, data in files.items():
         try:
-            if piece not in master.pieces():
-                master.start(piece, data, "mac")
-                new += 1
-            else:
-                edits += master.observe(piece, data, "mac")
+            with master.writing():  # with the time we looked, or not at all: else the next run would miss taps
+                if piece not in master.pieces():
+                    master.start(piece, data, "mac")
+                    new += 1
+                else:
+                    before = db.execute("SELECT coalesce(max(n), 0) FROM edits").fetchone()[0]
+                    edits += master.observe(piece, data, "mac")
+                    changed = {(key, kind): value for key, kind, value in
+                               db.execute("SELECT key, kind, value FROM edits WHERE piece = ? AND source = ? AND n > ?", (piece, HIS, before))}
+                    since_then = [tap for tap in of.get(piece, ()) if tap["timestamp"] > looked[piece]]
+                    his += len(since_then)
+                    untold += [f"{piece}: {what}" for what in differences(data, changed, since_then)]
+                db.execute("INSERT OR REPLACE INTO looked VALUES (?, ?)", (piece, at))
             built = master.build(piece)
-            (out / rel).write_bytes(built)
+            (out / rels[piece]).write_bytes(built)
             if Sheet(built).marks() != Sheet(data).marks() or notes_hash(built) != notes_hash(data):
                 wrong.append(f"{piece}: built differently")
         except ValueError as err:
             wrong.append(f"{piece}: {err}")
     gone = sorted(set(master.pieces()) - set(rels))
-    say(f"{datetime.now():%Y-%m-%d %H:%M} shadow: {len(rels)} scores, {new} new, {edits} edits taken in, {len(wrong)} wrong"
-        + (f", gone from the Mac: {', '.join(gone)}" if gone else ""))
-    for line in wrong:
+    say(f"{when} {len(rels)} scores, {new} new, {edits} edits taken in, {len(wrong)} wrong; "
+        f"his log: {his} taps, {len(untold)} not as in the scores" + (f"; gone from the Mac: {', '.join(gone)}" if gone else ""))
+    for line in wrong + untold:
         say(f"  {line}")
-    return 1 if wrong else 0
+    for title, count in beside.items():
+        say(f"  not compared: {count} taps in \"{title}\", " + ("a title of two scores" if named.get(title) else "which is none of these scores"))
+    return 1 if wrong or untold else 0
 
 
 def mac(host: str) -> Mac:

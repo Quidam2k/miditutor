@@ -58,6 +58,13 @@ class App:
         return marks(self.on_screen(piece)[0])
 
 
+class Box(Folder):
+    """The Mac without the ssh: with the log of its app too."""
+
+    def log(self) -> bytes:
+        return b"".join(day.read_bytes() for day in sorted((self.root.parent / score_sync.LOGS).iterdir()) or [self.root / "no log"])
+
+
 class Setup:
     def __init__(self, tmp: Path, over_ssh: bool):
         self.home, self.said = tmp / "home", []
@@ -65,13 +72,14 @@ class Setup:
         for d in (self.mac_dir, self.pc_dir, self.lib_dir):
             d.mkdir(parents=True)
             (d / "p.musicxml").write_bytes(PLAIN)
-        self.shell = None
+        self.shell, self.log = None, self.home / "Library/Application Support/MidiTutor/logs/2026-12-28.jsonl"
+        self.log.parent.mkdir(parents=True)
+        self.log.write_text('{"kind":"noteon","timestamp":1,"midi":60,"seq":1}\n')
         if over_ssh:
             self.token = self.home / "Library/Application Support/MidiTutor/api-token"
-            self.token.parent.mkdir(parents=True)
             self.token.write_text("t")
             self.shell = Shell([BASH, "-c", f"export HOME='{self.home.as_posix()}' PATH=\"$(cygpath -u '{shims(tmp / 'bin').as_posix()}' 2>/dev/null || echo '{(tmp / 'bin').as_posix()}'):$PATH\"; exec sh"])
-        self.mac = Mac("mac", self.shell) if over_ssh else Folder("mac", self.mac_dir)
+        self.mac = Mac("mac", self.shell) if over_ssh else Box("mac", self.mac_dir)
         self.boxes = [self.mac, Folder("pc", self.pc_dir), Folder("library", self.lib_dir, read_only=True)]
         self.master = opened(tmp / "list.db")
         self.master.start("p", PLAIN, "mac")
@@ -691,11 +699,152 @@ def test_shadow_only_reads_and_takes_in_what_the_old_app_writes(s, tmp_path):
     assert shadow(list2, s.mac, out, said.append) == 0
     his = with_marks(PLAIN, {(A1, FINGER): "5", (A2, TIE): "hold"})
     (s.mac_dir / "p.musicxml").write_bytes(his)
+    logged(s, on_screen("p"), tapped(A1, "5"), tied(A2, True))
+    log = s.log.read_bytes()
+    list2.db.execute("UPDATE looked SET at = at - 3600000")  # the first run was an hour ago
     assert shadow(list2, s.mac, out, said.append) == 0
-    assert "1 new, 0 edits" in said[0] and "0 new, 2 edits taken in, 0 wrong" in said[1]
+    assert "1 new, 0 edits" in said[0] and "0 new, 2 edits taken in, 0 wrong; his log: 2 taps, 0 not" in said[1]
     assert Sheet((out / "p.musicxml").read_bytes()).marks() == Sheet(his).marks()
-    assert {p for p in s.mac_dir.rglob("*") if p.is_file()} == set(before)
+    assert {p for p in s.mac_dir.rglob("*") if p.is_file()} == set(before) and s.log.read_bytes() == log
     list2.db.close()
+
+
+# The lines the app of before the list writes (reportEvent in ScoreView.tsx); `ago` in seconds.
+def on_screen(title, ago=60):
+    return {"kind": "piece", "timestamp": int((time.time() - ago) * 1000), "piece": title, "steps": 3, "bars": 1}
+
+
+def tapped(key, digit, ago=30):
+    bar, staff, onset, midi = key.split("/")
+    return {"kind": "fingering", "timestamp": int((time.time() - ago) * 1000), "measure": int(bar), "staff": int(staff), "onset": float(onset),
+            "midi": int(midi), "digit": digit, "name": "A4"}
+
+
+def tied(key, on, ago=30):
+    return {**tapped(key, None, ago), "kind": "hold", "on": on, "via": "previous"}
+
+
+def spread(key, applied, ago=30):
+    return {**tapped(key, None, ago), "kind": "fingering-spread", "applied": applied, "skipped": 0, "spots": applied}
+
+
+def logged(s, *events):
+    with s.log.open("a", newline="\n") as f:
+        f.writelines(json.dumps(e, separators=(",", ":")) + "\n" for e in events)
+
+
+class Days:
+    """The shadow week's runs, on one pretend Mac. The first day is over; `ago` counts from now, so it is put an hour back."""
+
+    def __init__(self, setup, tmp_path, start=PLAIN):
+        self.s, self.out, self.list, self.said = setup, tmp_path / "out", opened(tmp_path / "shadow.db"), []
+        self.write(start)
+        assert self.run() == 0
+        self.earlier()
+
+    def earlier(self):
+        self.list.db.execute("UPDATE looked SET at = at - 3600000")
+
+    def write(self, data, name="p"):
+        (self.s.mac_dir / f"{name}.musicxml").write_bytes(data)
+
+    def run(self):
+        self.said.clear()
+        return shadow(self.list, self.s.mac, self.out, self.said.append)
+
+
+@pytest.fixture
+def week(f, tmp_path):
+    days = Days(f, tmp_path)
+    yield days
+    days.list.db.close()
+
+
+C5 = "1/1/2/72"
+
+
+def test_only_the_last_tap_on_a_note_counts_and_one_set_back_is_no_change(week):
+    week.write(with_marks(PLAIN, {(A1, FINGER): "4"}))
+    logged(week.s, on_screen("p"), tapped(A1, "3"), tapped(A1, "4"), tapped(A2, "2"), tapped(A2, None), tied(A2, True), tied(A2, False))
+    assert week.run() == 0
+    assert "1 edits taken in, 0 wrong; his log: 6 taps, 0 not" in week.said[0] and len(week.said) == 1
+    assert week.run() == 0 and "0 edits taken in, 0 wrong; his log: 0 taps" in week.said[0]
+
+
+@pytest.mark.parametrize("score_has, taps, says", [
+    ({}, [("f", A1, "3")], f"{A1}: he tapped finger 3, the score has none"),
+    ({(A1, FINGER): "2"}, [("f", A1, "3")], f"{A1}: he tapped finger 3, the score has 2"),
+    ({(A1, FINGER): "2"}, [], f"{A1}: finger 2, and he didn't tap it"),
+    ({(A2, TIE): "hold"}, [("t", A2, False)], f"{A2}: he tapped tie away, the score has hold"),
+    ({(A2, TIE): "hold", (C5, FINGER): "1"}, [("s", A1, 1)], f"{A2}: tie hold, and he didn't tap it"),
+    ({(A1, FINGER): "3"}, [("f", A1, "3"), ("s", A1, 1)], '"Same fingering" put in 1 fingers, 0 came'),
+    ({(A1, FINGER): "3", (A2, FINGER): "3", (C5, FINGER): "1"}, [("f", A1, "3"), ("s", A1, 1)], '"Same fingering" put in 1 fingers, 2 came'),
+    ({}, [("f", "9/1/0/69", "3")], "he tapped finger 3 in bar 9 on A4: no such note"),
+], ids=["lost", "another finger", "nobody's", "tie came back", "tie on a spread day", "spread lost", "one too many", "no such note"])
+def test_a_tap_and_a_score_that_do_not_agree_are_named(week, score_has, taps, says):
+    week.write(with_marks(PLAIN, score_has))
+    make = {"f": tapped, "t": tied, "s": spread}
+    logged(week.s, on_screen("p"), *(make[k](*rest) for k, *rest in taps))
+    assert week.run() == 1
+    assert "0 wrong" in week.said[0] and week.said[1:] == [f"  p: {says}"] and "1 not as in the scores" in week.said[0]
+    assert week.run() == 0  # named once: the next day starts from what the score says now
+
+
+def test_a_mark_of_his_that_went_is_named(f, tmp_path):
+    days = Days(f, tmp_path, with_marks(PLAIN, {(A1, FINGER): "3"}))
+    days.write(PLAIN)
+    assert days.run() == 1 and days.said[1] == f"  p: {A1}: finger taken away, and he didn't tap it"
+    days.list.db.close()
+
+
+def test_same_fingering_is_counted_with_what_he_did_after_it(week):
+    week.write(with_marks(PLAIN, {(A1, FINGER): "3", (A2, FINGER): "3", (C5, FINGER): "1"}))
+    logged(week.s, on_screen("p"), tapped(A2, "2"), tapped(A2, None), tapped(A1, "3"), spread(A1, 2), tapped(C5, "1"))
+    assert week.run() == 0, week.said
+
+
+def test_a_tap_belongs_to_the_score_that_was_on_screen(week):
+    title = PLAIN.replace(b"<part-list", b"<work><work-title>Rock &amp; Roll</work-title></work><part-list", 1)
+    assert title != PLAIN
+    for name in ("rock", "easy", "hard"):
+        week.write(title if name == "rock" else PLAIN, name)
+    (week.s.mac_dir / "versions.json").write_text(json.dumps({"o": {"title": "O", "versions": [
+        {"file": "easy.musicxml", "label": "Easy"}, {"file": "hard.musicxml", "label": "Harder"}]}}))
+    assert week.run() == 0
+    week.earlier()
+    week.write(with_marks(title, {(A1, FINGER): "1"}), "rock")
+    week.write(with_marks(PLAIN, {(A1, FINGER): "2"}), "hard")
+    logged(week.s, on_screen("Rock & Roll"), tapped(A1, "1"), on_screen("O (Harder)"), tapped(A1, "2"), on_screen("Greensleeves"), tapped(A1, "5"))
+    assert week.run() == 0
+    assert "2 edits taken in, 0 wrong; his log: 2 taps, 0 not" in week.said[0]
+    assert week.said[1:] == ['  not compared: 1 taps in "Greensleeves", which is none of these scores']
+
+
+def test_a_run_while_he_is_changing_marks_takes_nothing_in(week):
+    his = with_marks(PLAIN, {(A1, FINGER): "3"})
+    week.write(his)
+    logged(week.s, on_screen("p"), tapped(A1, "3", ago=2))
+    assert week.run() == 3 and "right now" in week.said[0]
+    assert week.list.db.execute("SELECT count(*) FROM edits").fetchone()[0] == 0
+
+
+def test_without_a_log_nothing_is_compared(s, tmp_path):
+    days = Days(s, tmp_path)
+    days.write(with_marks(PLAIN, {(A1, FINGER): "3"}))
+    s.log.write_text('{"kind":"piece","timest\n')
+    assert days.run() == 3 and "can't be read" in days.said[0]
+    s.log.unlink()
+    assert days.run() == 3 and "can't be read" in days.said[0]
+    assert days.list.db.execute("SELECT count(*) FROM edits").fetchone()[0] == 0
+    days.list.db.close()
+
+
+def test_a_score_that_is_refused_keeps_its_taps_for_the_next_run(week):
+    logged(week.s, on_screen("p"), tapped(A1, "3"))
+    week.write(b"")
+    assert week.run() == 1 and "1 wrong" in week.said[0]
+    week.write(with_marks(PLAIN, {(A1, FINGER): "3"}))
+    assert week.run() == 0 and "1 edits taken in, 0 wrong; his log: 1 taps, 0 not" in week.said[0]
 
 
 def test_the_heartbeat_says_who_was_reached_and_since_when_it_runs(tmp_path, monkeypatch):
