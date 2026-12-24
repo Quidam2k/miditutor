@@ -192,7 +192,13 @@ class Master:
         self.db.execute("INSERT OR IGNORE INTO versions VALUES (?, ?, ?, ?, ?)", (piece, notes, data, source, now_ms()))
 
     def _link(self, piece: str, old: str, new: str, pairs: dict, source: str) -> None:
-        self.db.execute("INSERT OR REPLACE INTO maps VALUES (?, ?, ?, ?, ?, ?)", (piece, old, new, json.dumps(pairs), source, now_ms()))
+        at = self._later("SELECT at FROM maps WHERE piece = ? AND old = ? AND new = ?", piece, old, new)
+        self.db.execute("INSERT OR REPLACE INTO maps VALUES (?, ?, ?, ?, ?, ?)", (piece, old, new, json.dumps(pairs), source, at))
+
+    def _later(self, sql: str, *key: str) -> int:
+        """Now, but after the line this one replaces, whatever our clock says: score_backup.py tells the newer by it."""
+        was = self.db.execute(sql, key).fetchone()
+        return max(now_ms(), was["at"] + 1 if was else 0)
 
     def _add(self, piece, source, kind, value, notes, key, *, id=None, spot=None, device="", counter=0, made=0, master=None, seen=0) -> int:
         mine = self.ids[-1]
@@ -242,7 +248,8 @@ class Master:
             if sheet.only(key) is None:
                 bar = [n.key for n in sheet.notes if n.key.split("/")[0] == key.split("/")[0] and sheet.only(n.key)]
                 raise Refused(f"no single note at {key}; in that bar: {', '.join(bar) or 'none'}")
-            self.db.execute("INSERT OR REPLACE INTO found VALUES (?, ?, ?, ?, ?)", (edit, piece, head, key, now_ms()))
+            at = self._later("SELECT at FROM found WHERE edit = ?", edit)
+            self.db.execute("INSERT OR REPLACE INTO found VALUES (?, ?, ?, ?, ?)", (edit, piece, head, key, at))
             after = self.settle(piece)
         return "in the score" if edit not in after.replaced else "not in the score: a newer one of his is on that note"
 

@@ -166,11 +166,15 @@ class Tablet(Folder):
 
     def clock(self) -> dict[str, int]:
         """`ahead`, and `at`: to which answer of ours the tablet said so. Empty: it never did."""
-        try:
-            said = json.loads((self.root / "clock.json").read_bytes())
-            return {name: int(said[name]) for name in ("ahead", "at")}
-        except (OSError, ValueError, KeyError, TypeError):
-            return {}
+        for _ in range(20):
+            try:
+                said = json.loads((self.root / "clock.json").read_bytes())
+                return {name: int(said[name]) for name in ("ahead", "at")}
+            except PermissionError:  # Windows, while a new one is put in its place
+                time.sleep(0.01)
+            except (OSError, ValueError, KeyError, TypeError):
+                break
+        return {}
 
     def clock_ahead(self) -> int:
         return self.clock().get("ahead", 0)
@@ -802,7 +806,11 @@ def main(argv=None) -> int:
     except ValueError as err:
         sys.exit(f"REFUSED: {err}")
     if args.what == "shadow":
-        return shadow(master, mac(host), args.out)
+        try:
+            return shadow(master, mac(host), args.out)
+        except Away as err:
+            print(f"{datetime.now():%Y-%m-%d %H:%M} shadow: the Mac doesn't answer ({err}). Nothing was compared")
+            return 3
     token = Path(os.environ.get("APPDATA", "")) / "MidiTutor" / "api-token"
     boxes = [mac(host), Folder("pc", Path.home() / "MidiTutor Pieces", token=token), Folder("library", Path(library), read_only=True)]
     if tablet := localcfg.get("tablet_box", "MIDITUTOR_TABLET_BOX"):

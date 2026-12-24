@@ -675,6 +675,15 @@ def test_any_order_of_taps_rounds_outages_and_restarts_ends_the_same_everywhere(
         s.end()
 
 
+def test_a_shadow_run_without_the_mac_says_so_and_starts_nothing(tmp_path, monkeypatch, capsys):
+    for name, value in (("PINOCCHIO_HOST", "nowhere"), ("MIDITUTOR_LIBRARY", str(tmp_path))):
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr(score_sync, "mac", lambda host: Folder("mac", tmp_path / "asleep"))
+    assert score_sync.main(["--db", str(tmp_path / "shadow.db"), "shadow", str(tmp_path / "out")]) == 3
+    out = capsys.readouterr().out
+    assert "shadow: the Mac doesn't answer" in out and len(out.splitlines()) == 1
+
+
 def test_shadow_only_reads_and_takes_in_what_the_old_app_writes(s, tmp_path):
     before = {p: p.read_bytes() for p in s.mac_dir.rglob("*") if p.is_file()}
     said, out = [], tmp_path / "out"

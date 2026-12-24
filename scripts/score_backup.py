@@ -14,13 +14,17 @@ DEST is a folder of its own inside the repo. The push takes along whatever else 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import io
 import json
+import os
+import sqlite3
 import subprocess
 import sys
 import tarfile
 import tempfile
+import uuid
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -111,8 +115,15 @@ def write(files: dict[str, bytes], dest: Path) -> int:
     return changed
 
 
+def free(new: Path) -> None:
+    """Raises FileExistsError unless there is nothing at `new`, or an empty file: what a full disk leaves."""
+    if new.exists() and (not new.is_file() or new.stat().st_size):
+        raise FileExistsError(f"there is a file at {new}. Nothing was done: rename it first (and {new.name}-journal, if that is there), then "
+                              "do this again")
+
+
 def restore(dest: Path, new: Path) -> Master:
-    """Raises ValueError, leaving no file, when anything in DEST isn't as it was written."""
+    """Raises ValueError when anything in DEST isn't as it was written. `new` is as it was until all of it is in."""
     sums = json.loads((dest / "sums.json").read_bytes())
     files = {}
     for name, was in sums.items():
@@ -122,29 +133,28 @@ def restore(dest: Path, new: Path) -> Master:
             raise ValueError(f"{name} is not as it was saved: take another commit of this folder")
     if missing := {f"{t}.jsonl" for t in TABLES} - sums.keys():
         raise ValueError(f"not a whole copy: no {', '.join(sorted(missing))}")
-    empty = new.is_file() and not new.stat().st_size  # what a full disk leaves: there is nothing in it to lose
-    if new.exists() and not empty:
-        raise FileExistsError(f"there is a file at {new}. Nothing was done: rename it first (and {new.name}-journal, if that is there), then "
-                              "do this again")
-    if not empty:
-        with new.open("xb"):
-            pass
-    master = Master(new, new=True)
+    free(new)
+    tmp = new.with_name(f".{new.name}.{uuid.uuid4().hex[:8]}.tmp")  # half a list would pass for one
     try:
-        with master.writing():
-            for table in TABLES:
-                master.db.execute(f"DELETE FROM {table}")
-                for line in files[f"{table}.jsonl"].decode().splitlines():
-                    row = json.loads(line)
-                    if table == "versions":
-                        row["data"] = files[row.pop("file")]
-                    master.db.execute(f"INSERT INTO {table} ({', '.join(row)}) VALUES ({', '.join('?' * len(row))})", list(row.values()))
-        master.renew()  # numbers given out after this copy was made mean nothing any more
-    except BaseException:
-        master.db.close()
-        new.write_bytes(b"") if empty else new.unlink()  # with no file there `import` would start another list
-        raise
-    return master
+        master = Master(tmp, new=True)
+        try:
+            with master.writing():
+                for table in TABLES:
+                    master.db.execute(f"DELETE FROM {table}")
+                    for line in files[f"{table}.jsonl"].decode().splitlines():
+                        row = json.loads(line)
+                        if table == "versions":
+                            row["data"] = files[row.pop("file")]
+                        master.db.execute(f"INSERT INTO {table} ({', '.join(row)}) VALUES ({', '.join('?' * len(row))})", list(row.values()))
+            master.renew()  # numbers given out after this copy was made mean nothing any more
+        finally:
+            master.db.close()
+        free(new)
+        os.replace(tmp, new)
+    finally:
+        with contextlib.suppress(OSError):
+            tmp.unlink(missing_ok=True)
+    return Master(new)
 
 
 def check(master: Master, dest: Path) -> list[str]:
@@ -197,7 +207,7 @@ def main(argv=None) -> int:
         done["ok"] = done["ok"] and done["pushed"] is not False  # only on this disk is no backup
         print(json.dumps(done))
         return 0 if done["ok"] else 1
-    except (ValueError, OSError) as err:
+    except (ValueError, OSError, sqlite3.Error) as err:
         print(f"REFUSED: {err}", file=sys.stderr)
         return 2
 

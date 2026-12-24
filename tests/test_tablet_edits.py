@@ -247,7 +247,10 @@ def test_a_key_holder_can_change_nothing_but_fingers_and_ties(home, tmp_path, mo
             assert re.fullmatch(r"tablet/(edits/[0-9]+-[0-9a-f-]{36}\.json|clock\.json)", name), name
     # Those that were kept name a piece or a list nobody has: words, not a way.
     assert all(json.loads(v)["id"] in {*kept, old["id"]} for name, v in after.items() if re.search(r"/edits/[0-9]", name))
-    assert home.post(b"x" * (tablet_edits.MOST_BYTES + 1))[0] == 413
+    try:
+        assert home.post(b"x" * (tablet_edits.MOST_BYTES + 1))[0] == 413
+    except ConnectionError:  # refused before it was all sent
+        pass
 
     assert outside() == around
     sync.round()
@@ -289,6 +292,27 @@ def test_an_old_message_sent_again_never_sets_the_clock_back(home, monkeypatch, 
     before = Tablet("tablet", home.root).clock_ahead()
     monkeypatch.setattr(tablet_edits.time, "time", lambda: real() + later)
     assert post(old)[0] == 200 and Tablet("tablet", home.root).clock_ahead() == before
+
+
+def test_after_our_own_clock_was_put_back_the_tablets_is_learned_again(home, monkeypatch):
+    home.sync(at=home.sync()["at"])
+    real = time.time
+    monkeypatch.setattr(tablet_edits.time, "time", lambda: real() - 3600)
+    home.sync(now=round(real() * 1000), at=home.sync()["at"])
+    assert abs(Tablet("tablet", home.root).clock_ahead() - HOUR) < 5000
+
+
+def test_a_clock_being_written_just_now_is_not_taken_for_none(home, monkeypatch):
+    (home.root / "clock.json").write_text('{"ahead": 7, "at": 1}')
+    real, busy = Path.read_bytes, [1, 1, 1]
+
+    def read(path):
+        if path.name == "clock.json" and busy:
+            busy.pop()
+            raise PermissionError("in use")
+        return real(path)
+    monkeypatch.setattr(Path, "read_bytes", read)
+    assert Tablet("tablet", home.root).clock_ahead() == 7
 
 
 def test_a_message_kept_back_on_the_way_says_nothing_of_the_clock(home, monkeypatch):

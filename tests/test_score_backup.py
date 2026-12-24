@@ -12,6 +12,8 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path[:0] = [str(ROOT / "scripts"), str(ROOT / "tests")]
 import backup_review  # noqa: E402
 from score_backup import TABLES, as_files, check, main, restore, write  # noqa: E402
+import score_master  # noqa: E402
+from score_master import Master, now_ms  # noqa: E402
 from score_notes import FINGER, TIE  # noqa: E402
 from test_score_master import A1, A2, Device, a_waiting_one, marks, opened, score  # noqa: E402
 
@@ -126,6 +128,39 @@ def test_over_an_empty_file_a_restore_needs_nobody(full, tmp_path):
     back.db.close()
 
 
+@pytest.mark.parametrize("there", [True, False], ids=["over an empty file", "where nothing is"])
+def test_a_restore_that_is_killed_halfway_leaves_nothing_that_passes_for_a_list(full, tmp_path, there):
+    dest, new = tmp_path / "copy", tmp_path / "there.db"
+    write(as_files(full), dest)
+    if there:
+        new.touch()
+    code = ("import os, sys; sys.path.insert(0, sys.argv[1])\n"
+            "import score_backup as b\n"
+            "real, calls = b.Master.renew, []\n"
+            "def renew(self):\n"
+            "    calls.append(1)\n"
+            "    return real(self) if len(calls) == 1 else os._exit(9)  # the second time everything is in\n"
+            "b.Master.renew = renew\n"
+            "b.main(['restore', sys.argv[2], sys.argv[3]])")
+    assert subprocess.run([sys.executable, "-c", code, str(ROOT / "scripts"), str(dest), str(new)]).returncode == 9
+    assert (new.read_bytes() == b"") if there else not new.exists()
+    assert main(["restore", str(dest), str(new)]) == 0
+    back = opened(new)
+    assert back.pieces() == full.pieces() and len(back.ids) == len(full.ids) + 1
+    back.db.close()
+
+
+def test_a_full_disk_is_said_in_words(full, tmp_path, monkeypatch, capsys):
+    dest = tmp_path / "copy"
+    write(as_files(full), dest)
+
+    def no_room(self, *a):
+        raise sqlite3.OperationalError("database or disk is full")
+    monkeypatch.setattr(Master, "renew", no_room)
+    assert main(["restore", str(dest), str(tmp_path / "new.db")]) == 2
+    assert "REFUSED: database or disk is full" in capsys.readouterr().err and not (tmp_path / "new.db").exists()
+
+
 def test_the_refusal_says_what_to_move_first(full, tmp_path, capsys):
     dest, new = tmp_path / "copy", tmp_path / "there.db"
     write(as_files(full), dest)
@@ -216,8 +251,12 @@ def test_a_list_that_lost_something_never_takes_the_place_of_a_good_copy(full, t
     older.db.close()
 
 
-def test_the_list_that_goes_on_is_never_refused(full, tmp_path):
-    """Each repair and each placing done once more takes the place of the one before."""
+@pytest.mark.parametrize("clock", ["goes on", "is put back"])
+def test_the_list_that_goes_on_is_never_refused(full, tmp_path, monkeypatch, clock):
+    """Each repair and each placing done once more takes the place of the one before, whatever the time is by then."""
+    if clock == "is put back":
+        times = iter(range(now_ms(), 0, -60_000))
+        monkeypatch.setattr(score_master, "now_ms", lambda: next(times))
     a_repo(tmp_path / "repo")
     dest, db = tmp_path / "repo" / "list", full.db.execute("PRAGMA database_list").fetchone()["file"]
     save = lambda: main(["--db", db, "save", str(dest)])  # noqa: E731
