@@ -39,7 +39,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import localcfg  # noqa: E402
-from score_master import HIS, Master, pieces_of  # noqa: E402
+from score_master import Master, pieces_of  # noqa: E402
 from score_notes import Sheet, match, notes_hash  # noqa: E402
 from shadow_taps import KINDS, differences, taps_in, titles  # noqa: E402
 
@@ -309,7 +309,7 @@ class Mac:
     def log(self) -> bytes:
         """The lines of the app's log that shadow_taps.py reads, oldest first."""
         # grep's 1 is "no such line", which is an answer; 2, a log that isn't there, is none.
-        return self._run(f"""grep -hE '^[{{]"kind":"({'|'.join(KINDS)})"' "$HOME/{LOGS}"/20*.jsonl || [ $? = 1 ]""")
+        return self._run(f"""grep -ahE '^[{{]"kind":"({'|'.join(KINDS)})"' "$HOME/{LOGS}"/20*.jsonl || [ $? = 1 ]""")
 
     def last_note(self) -> float | None:
         out = self._run('T=$(tr -d "[:space:]" < "$HOME/Library/Application Support/MidiTutor/api-token") && '
@@ -656,63 +656,73 @@ def mixes_there(box, look: dict[str, str]) -> bytes | None:
 def shadow(master: Master, box, out: Path, say=print) -> int:
     """The week beside the live files: what the Mac's own scores say, taken in and built here, and whether his taps in
     its log account for every change. Only reads there. 0: nothing wrong. 1: named. 3: nothing was compared."""
+    db, when = master.db, f"{datetime.now():%Y-%m-%d %H:%M} shadow:"
+    if master.pieces() and not db.execute("SELECT 1 FROM sqlite_master WHERE name = 'looked'").fetchone():
+        say(f"{when} this list was not made by a shadow run, so it isn't the trial list. Nothing was compared")
+        return 3
+    db.execute("CREATE TABLE IF NOT EXISTS looked (piece TEXT PRIMARY KEY, at INTEGER NOT NULL)")
+    looked = dict(db.execute("SELECT piece, at FROM looked").fetchall())
+    latest = max(looked.values(), default=None)
     at = int(time.time() * 1000) + box.clock_ahead()
-    when = f"{datetime.now():%Y-%m-%d %H:%M} shadow:"
     look = box.look()
     rels = pieces_of(look, mixes_there(box, look))
     found = box.read([*rels.values(), "versions.json"])
     files = {piece: found.get(rel, b"") for piece, rel in rels.items()}
     try:
-        taps, named = taps_in(box.log()), titles(files, found.get("versions.json"))  # the log after the scores: see below
+        (taps, torn), named = taps_in(box.log(), latest), titles(files, found.get("versions.json"))  # the log after the scores: see below
     except (OSError, ValueError, KeyError, TypeError) as err:
-        say(f"{when} the log of the Mac's app can't be read ({err!r}). Nothing was compared")
+        say(f"{when} the log of the Mac's app or its versions.json can't be read ({err!r}). Nothing was compared")
         return 3
     if any(tap["timestamp"] > at - SAVED_MS for tap in taps):  # in the log, and perhaps not yet in the score we read
         say(f"{when} he is changing marks right now. Nothing was compared: run it again later")
         return 3
-    db = master.db
-    db.execute("CREATE TABLE IF NOT EXISTS looked (piece TEXT PRIMARY KEY, at INTEGER NOT NULL)")  # only in this trial list
-    looked = dict(db.execute("SELECT piece, at FROM looked").fetchall())
-    latest = max(looked.values(), default=at)
     out.mkdir(parents=True, exist_ok=True)
     new = edits = his = 0
     wrong, untold, beside = [], [], {}
     of: dict[str, list[dict]] = {}
-    for tap in taps:
+    for tap in taps if looked else ():
         meant = named.get(tap["title"], set())
         if len(meant) == 1:
             of.setdefault(next(iter(meant)), []).append(tap)
-        elif tap["timestamp"] > latest:  # a score that comes with the app has no file; two with one title we can't tell apart
+        elif tap["timestamp"] > latest:
             beside[tap["title"]] = beside.get(tap["title"], 0) + 1
-    for piece, data in files.items():
-        try:
-            with master.writing():  # with the time we looked, or not at all: else the next run would miss taps
-                if piece not in master.pieces():
-                    master.start(piece, data, "mac")
-                    new += 1
-                else:
-                    before = db.execute("SELECT coalesce(max(n), 0) FROM edits").fetchone()[0]
-                    edits += master.observe(piece, data, "mac")
-                    changed = {(key, kind): value for key, kind, value in
-                               db.execute("SELECT key, kind, value FROM edits WHERE piece = ? AND source = ? AND n > ?", (piece, HIS, before))}
-                    since_then = [tap for tap in of.get(piece, ()) if tap["timestamp"] > looked[piece]]
-                    his += len(since_then)
-                    untold += [f"{piece}: {what}" for what in differences(data, changed, since_then)]
-                db.execute("INSERT OR REPLACE INTO looked VALUES (?, ?)", (piece, at))
-            built = master.build(piece)
-            (out / rels[piece]).write_bytes(built)
-            if Sheet(built).marks() != Sheet(data).marks() or notes_hash(built) != notes_hash(data):
-                wrong.append(f"{piece}: built differently")
-        except ValueError as err:
-            wrong.append(f"{piece}: {err}")
-    gone = sorted(set(master.pieces()) - set(rels))
-    say(f"{when} {len(rels)} scores, {new} new, {edits} edits taken in, {len(wrong)} wrong; "
-        f"his log: {his} taps, {len(untold)} not as in the scores" + (f"; gone from the Mac: {', '.join(gone)}" if gone else ""))
-    for line in wrong + untold:
-        say(f"  {line}")
-    for title, count in beside.items():
-        say(f"  not compared: {count} taps in \"{title}\", " + ("a title of two scores" if named.get(title) else "which is none of these scores"))
-    return 1 if wrong or untold else 0
+    either = {piece for title in beside for piece in named.get(title, ())}  # of these we can't say what he tapped
+    if torn:
+        untold.append(f"{torn} new lines in the log can't be read: a tap in them looks like a change he didn't tap")
+    untold += [f"{count} taps in \"{title}\": it may be {' or '.join(sorted(named[title]))}" for title, count in beside.items() if title in named]
+    with master.writing():  # kept only once everything is said: after a run that broke off, the next one says it all again
+        for piece, data in files.items():
+            try:
+                with master.writing():
+                    since = [tap for tap in of.get(piece, ()) if tap["timestamp"] > looked.get(piece, latest)]
+                    if piece not in master.pieces():
+                        master.start(piece, data, "mac")
+                        new += 1
+                        before = None
+                    else:
+                        last = db.execute("SELECT notes, marks FROM files WHERE piece = ? AND device = 'mac'", (piece,)).fetchone()
+                        edits += master.observe(piece, data, "mac")
+                        notes, maps = notes_hash(data), master._maps(piece)  # the notes may have been corrected since
+                        before = {(master._carry(piece, last["notes"], key, notes, maps), kind): v for key, kind, v in json.loads(last["marks"])}
+                    if looked and piece not in either:
+                        untold += [f"{piece}: {what}" for what in differences(data, before, since)]
+                    his += len(since)
+                    db.execute("INSERT OR REPLACE INTO looked VALUES (?, ?)", (piece, at))
+                built = master.build(piece)
+                (out / rels[piece]).write_bytes(built)
+                if Sheet(built).marks() != Sheet(data).marks() or notes_hash(built) != notes_hash(data):
+                    wrong.append(f"{piece}: built differently")
+            except ValueError as err:
+                wrong.append(f"{piece}: {err}")
+        gone = sorted(set(master.pieces()) - set(rels))
+        say(f"{when} {len(rels)} scores, {new} new, {edits} edits taken in, {len(wrong)} wrong; "
+            f"his log: {his} taps, {len(untold)} not as in the scores" + (f"; gone from the Mac: {', '.join(gone)}" if gone else ""))
+        for line in wrong + untold:
+            say(f"  {line}")
+        for title, count in beside.items():
+            if title not in named:  # one that comes with the app has no file
+                say(f"  not compared: {count} taps in \"{title}\", which is none of these scores")
+    return 1 if wrong or untold or gone else 0
 
 
 def mac(host: str) -> Mac:

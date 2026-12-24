@@ -776,11 +776,12 @@ def test_only_the_last_tap_on_a_note_counts_and_one_set_back_is_no_change(week):
     ({(A1, FINGER): "2"}, [("f", A1, "3")], f"{A1}: he tapped finger 3, the score has 2"),
     ({(A1, FINGER): "2"}, [], f"{A1}: finger 2, and he didn't tap it"),
     ({(A2, TIE): "hold"}, [("t", A2, False)], f"{A2}: he tapped tie away, the score has hold"),
-    ({(A2, TIE): "hold", (C5, FINGER): "1"}, [("s", A1, 1)], f"{A2}: tie hold, and he didn't tap it"),
-    ({(A1, FINGER): "3"}, [("f", A1, "3"), ("s", A1, 1)], '"Same fingering" put in 1 fingers, 0 came'),
-    ({(A1, FINGER): "3", (A2, FINGER): "3", (C5, FINGER): "1"}, [("f", A1, "3"), ("s", A1, 1)], '"Same fingering" put in 1 fingers, 2 came'),
+    ({(A1, FINGER): "3", (A2, FINGER): "3", (A2, TIE): "hold"}, [("f", A1, "3"), ("s", A1, 1)], f"{A2}: tie hold, and he didn't tap it"),
+    ({(A1, FINGER): "3", (C5, TIE): "hold"}, [("f", A1, "3"), ("s", A1, 1), ("t", C5, True)], f"{A2}: he tapped finger 3, the score has none"),
+    ({(A1, FINGER): "3", (A2, FINGER): "3", (C5, FINGER): "1"}, [("f", A1, "3"), ("s", A1, 1)], f"{C5}: finger 1, and he didn't tap it"),
+    ({(A1, FINGER): "3", (A2, FINGER): "3"}, [("f", A1, "3"), ("s", A1, 2)], f'{A1}: "Same fingering" put in 2 fingers, by our count 1'),
     ({}, [("f", "9/1/0/69", "3")], "he tapped finger 3 in bar 9 on A4: no such note"),
-], ids=["lost", "another finger", "nobody's", "tie came back", "tie on a spread day", "spread lost", "one too many", "no such note"])
+], ids=["lost", "another finger", "nobody's", "tie came back", "tie on a spread day", "spread lost", "one too many", "another count", "no such note"])
 def test_a_tap_and_a_score_that_do_not_agree_are_named(week, score_has, taps, says):
     week.write(with_marks(PLAIN, score_has))
     make = {"f": tapped, "t": tied, "s": spread}
@@ -797,9 +798,9 @@ def test_a_mark_of_his_that_went_is_named(f, tmp_path):
     days.list.db.close()
 
 
-def test_same_fingering_is_counted_with_what_he_did_after_it(week):
+def test_same_fingering_is_done_over_again_between_his_other_taps(week):
     week.write(with_marks(PLAIN, {(A1, FINGER): "3", (A2, FINGER): "3", (C5, FINGER): "1"}))
-    logged(week.s, on_screen("p"), tapped(A2, "2"), tapped(A2, None), tapped(A1, "3"), spread(A1, 2), tapped(C5, "1"))
+    logged(week.s, on_screen("p"), tapped(A2, "2"), tapped(A2, None), tapped(A1, "3"), spread(A1, 1), tapped(C5, "1"))
     assert week.run() == 0, week.said
 
 
@@ -831,8 +832,6 @@ def test_a_run_while_he_is_changing_marks_takes_nothing_in(week):
 def test_without_a_log_nothing_is_compared(s, tmp_path):
     days = Days(s, tmp_path)
     days.write(with_marks(PLAIN, {(A1, FINGER): "3"}))
-    s.log.write_text('{"kind":"piece","timest\n')
-    assert days.run() == 3 and "can't be read" in days.said[0]
     s.log.unlink()
     assert days.run() == 3 and "can't be read" in days.said[0]
     assert days.list.db.execute("SELECT count(*) FROM edits").fetchone()[0] == 0
@@ -994,3 +993,75 @@ def test_of_our_own_scores_one_a_day_is_kept_and_of_others_each(s):
         s.sync.round()
         assert s.on_mac.on_screen()[0] == built[-1]
         assert theirs in kept(s.mac_dir) and len(kept(s.mac_dir)) == i + 2
+
+
+def test_same_fingering_never_goes_over_another_finger(f, tmp_path):
+    """As in fingering.ts."""
+    days = Days(f, tmp_path, with_marks(score("A4q A4q A4q C5q"), {("1/1/1/69", FINGER): "2"}))
+    days.write(with_marks(score("A4q A4q A4q C5q"), {("1/1/0/69", FINGER): "3", ("1/1/1/69", FINGER): "2", ("1/1/2/69", FINGER): "3"}))
+    logged(f, on_screen("p"), tapped(A1, "3"), spread(A1, 1))
+    assert days.run() == 0, days.said
+    days.list.db.close()
+
+
+def test_a_score_new_since_the_last_run_has_its_taps_held_against_it(week):
+    week.write(with_marks(PLAIN, {(A1, FINGER): "3", (C5, FINGER): "1"}), "q")  # the 1 came with it
+    logged(week.s, on_screen("q"), tapped(A1, "3"), tapped(A2, "2"))
+    assert week.run() == 1 and "1 new" in week.said[0]
+    assert week.said[1:] == [f"  q: {A2}: he tapped finger 2, the score has none"]
+
+
+def test_after_a_run_that_broke_off_the_next_one_says_it_all(week, monkeypatch):
+    week.write(PLAIN, "z")
+    assert week.run() == 0
+    week.earlier()
+    logged(week.s, on_screen("p"), tapped(A1, "3"))
+    real = Path.write_bytes
+    monkeypatch.setattr(Path, "write_bytes", lambda p, data: real(p, data) if p.name != "z.musicxml" else (_ for _ in ()).throw(OSError(28, "no space left")))
+    with pytest.raises(OSError):
+        week.run()
+    monkeypatch.undo()
+    assert week.run() == 1 and week.said[1:] == [f"  p: {A1}: he tapped finger 3, the score has none"]
+
+
+@pytest.mark.parametrize("old", [True, False])
+def test_a_torn_line_in_the_log_is_named_unless_it_is_from_before(week, old):
+    torn = '{"kind":"fingering","timest\n'
+    lines = [json.dumps(e, separators=(",", ":")) + "\n" for e in (on_screen("p", ago=7200), on_screen("p"), tapped(A1, "3"))]
+    week.s.log.write_text("".join([torn, *lines] if old else [*lines, torn]))
+    week.write(with_marks(PLAIN, {(A1, FINGER): "3"}))
+    assert week.run() == (0 if old else 1)
+    assert any("can't be read" in line for line in week.said) != old and "1 edits taken in" in week.said[0]
+
+
+def test_a_title_of_two_scores_is_said_and_neither_is_accused(week):
+    twin = PLAIN.replace(b"<part-list", b"<work><work-title>Twin</work-title></work><part-list", 1)
+    week.write(twin, "a")
+    week.write(twin, "b")
+    assert week.run() == 0
+    week.earlier()
+    week.write(with_marks(twin, {(A1, FINGER): "3"}), "b")
+    logged(week.s, on_screen("Twin"), tapped(A1, "3"))
+    assert week.run() == 1 and week.said[1:] == ['  1 taps in "Twin": it may be a or b']
+
+
+def test_a_version_that_stands_alone_goes_by_its_own_title(week):
+    """The app drops a hidden version, and one left over goes by the title in its file."""
+    week.write(PLAIN.replace(b"<part-list", b"<work><work-title>O (from O)</work-title></work><part-list", 1), "easy")
+    (week.s.mac_dir / "versions.json").write_text(json.dumps({"o": {"title": "O", "versions": [{"file": "easy.musicxml", "label": "Easy"}]}}))
+    assert week.run() == 0
+    week.earlier()
+    logged(week.s, on_screen("O (from O)"), tapped(A1, "3"))
+    assert week.run() == 1 and week.said[1:] == [f"  easy: {A1}: he tapped finger 3, the score has none"]
+
+
+def test_a_score_that_went_is_no_good_day(week):
+    (week.s.mac_dir / "p.musicxml").unlink()
+    week.write(PLAIN, "q")
+    assert week.run() == 1 and "gone from the Mac: p" in week.said[0]
+
+
+def test_only_a_trial_list_is_used(f, tmp_path):
+    said = []
+    assert shadow(f.master, f.mac, tmp_path / "out", said.append) == 3 and "isn't the trial list" in said[0]
+    assert not f.master.db.execute("SELECT 1 FROM sqlite_master WHERE name = 'looked'").fetchone()
