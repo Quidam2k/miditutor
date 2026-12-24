@@ -15,6 +15,7 @@ sys.path[:0] = [str(ROOT / "scripts"), str(ROOT / "tests")]
 import score_sync  # noqa: E402
 from score_notes import FINGER, TIE, Sheet, notes_hash, with_marks  # noqa: E402
 from score_sync import Away, Folder, Mac, Shell, Sync, shadow  # noqa: E402
+from shadow_taps import differences  # noqa: E402
 from test_score_master import A1, A2, marks, opened, score  # noqa: E402
 
 BASH = "C:/Program Files/Git/bin/bash.exe" if os.name == "nt" else "/bin/bash"
@@ -815,10 +816,12 @@ def test_a_tap_belongs_to_the_score_that_was_on_screen(week):
     week.earlier()
     week.write(with_marks(title, {(A1, FINGER): "1"}), "rock")
     week.write(with_marks(PLAIN, {(A1, FINGER): "2"}), "hard")
-    logged(week.s, on_screen("Rock & Roll"), tapped(A1, "1"), on_screen("O (Harder)"), tapped(A1, "2"), on_screen("Greensleeves"), tapped(A1, "5"))
+    logged(week.s, on_screen("Rock & Roll"), tapped(A1, "1"), on_screen("O (Harder)"), tapped(A1, "2"), on_screen("Sample: C scale + Ode to Joy"), tapped(A1, "5"),
+           on_screen("Gone (My mix)"), tapped(A1, "4"))
     assert week.run() == 0
     assert "2 edits taken in, 0 wrong; his log: 2 taps, 0 not" in week.said[0]
-    assert week.said[1:] == ['  not compared: 1 taps in "Greensleeves", which is none of these scores']
+    assert week.said[1:] == ['  not compared: 1 taps in "Sample: C scale + Ode to Joy", which comes with the app and has no file',
+                             '  not compared: 1 taps in "Gone (My mix)", which is a mix: the list keeps none']
 
 
 def test_a_run_while_he_is_changing_marks_takes_nothing_in(week):
@@ -1053,6 +1056,80 @@ def test_a_version_that_stands_alone_goes_by_its_own_title(week):
     week.earlier()
     logged(week.s, on_screen("O (from O)"), tapped(A1, "3"))
     assert week.run() == 1 and week.said[1:] == [f"  easy: {A1}: he tapped finger 3, the score has none"]
+
+
+@pytest.mark.parametrize("title", ["Old name", None])
+def test_a_tap_under_a_title_we_dont_know_is_no_good_day(week, title):
+    """A renamed score, a pushed one, or no `piece` line: the mark may be lost, and nobody has looked."""
+    logged(week.s, *([on_screen(title)] if title else []), tapped(A1, "3"))
+    assert week.run() == 1 and "1 not as in the scores" in week.said[0]
+    assert week.said[1:] == [f'  1 taps in "{title or "?"}", which is none of these scores: not judged']
+
+
+def test_a_score_is_also_known_by_its_file_name(week):
+    """A pushed score is logged by its label, which may be the file's name; its marks still go to that file."""
+    week.write(PLAIN.replace(b"<part-list", b"<work><work-title>Fur Elise</work-title></work><part-list", 1), "fur-elise")
+    assert week.run() == 0
+    week.earlier()
+    logged(week.s, on_screen("fur-elise"), tapped(A1, "3"))
+    assert week.run() == 1 and week.said[1:] == [f"  fur-elise: {A1}: he tapped finger 3, the score has none"]
+
+
+def test_a_hidden_version_takes_no_title(week):
+    """trust.json took Harder out of the app, so "O" on screen is the Easy one."""
+    titled = PLAIN.replace(b"<part-list", b"<work><work-title>O</work-title></work><part-list", 1)
+    week.write(titled, "easy")
+    week.write(titled, "hard")
+    (week.s.mac_dir / "versions.json").write_text(json.dumps({"o": {"title": "O", "versions": [
+        {"file": "easy.musicxml", "label": "Easy"}, {"file": "hard.musicxml", "label": "Harder"}]}}))
+    (week.s.mac_dir / "trust.json").write_text(json.dumps({"hard.musicxml": {"status": "issues", "hide": True}}))
+    assert week.run() == 0
+    week.earlier()
+    logged(week.s, on_screen("O"), tapped(A1, "3"))
+    assert week.run() == 1 and week.said[1:] == [f"  easy: {A1}: he tapped finger 3, the score has none"]
+
+
+@pytest.mark.parametrize("name", ["versions.json", "trust.json"])
+def test_a_list_of_titles_that_is_there_but_cant_be_read_stops_the_run(week, name):
+    (week.s.mac_dir / name).mkdir()
+    logged(week.s, on_screen("p"), tapped(A1, "3"))
+    assert week.run() == 3 and name in week.said[0]
+
+
+def test_same_fingering_on_a_score_new_since_the_last_run_accuses_nothing(week):
+    """It only knows the fingers at the end: what was there to spread at the time can't be told."""
+    A, C = "1/1/0/69", "1/1/0/72"
+    chords = score("A4q +C5q A4q +C5q")
+    week.write(with_marks(chords, {(A, FINGER): "1", (C, FINGER): "5", ("1/1/1/69", FINGER): "1"}), "new")
+    logged(week.s, on_screen("new"), tapped(A, "1"), spread(A, 1), tapped(C, "5"))
+    assert week.run() == 0, week.said
+
+
+def test_same_fingering_spreads_only_what_the_app_spreads():
+    A, C, A_, C_ = "1/1/0/69", "1/1/0/72", "1/1/1/69", "1/1/1/72"
+    chords = score("A4q +C5q A4q +C5q")
+    printed = {(A, FINGER): "1", (C, FINGER): "0"}  # a printed 0 is no finger to spread
+    taps = [{**spread(A, 1), "title": "p"}]
+    assert differences(with_marks(chords, {**printed, (A_, FINGER): "1"}), printed, taps) == []
+    # an empty <fingering/> counts as fingered already
+    empty = with_marks(chords, {(A, FINGER): "1", (A_, FINGER): "9"}).replace(b">9</fingering>", b"></fingering>")
+    assert b"9</fingering>" not in empty
+    assert differences(empty, {(A, FINGER): "1"}, [{**spread(A, 0), "title": "p"}]) == []
+
+
+def test_a_trial_run_never_makes_the_real_list(tmp_path, monkeypatch):
+    real = tmp_path / "real" / "scores.db"
+    real.parent.mkdir()
+    monkeypatch.setattr(score_sync.localcfg, "get", lambda key, env: str(real) if key in ("score_master", "library") else "nobody")
+
+    def away(*a, **k):
+        raise Away("no Mac here")
+
+    monkeypatch.setattr(score_sync, "shadow", away)
+    for argv in (["shadow", str(tmp_path / "out")], ["--db", str(real), "shadow", str(tmp_path / "out")]):
+        with pytest.raises(SystemExit) as stop:
+            score_sync.main(argv)
+        assert "real list" in str(stop.value) and not real.exists()
 
 
 def test_a_score_that_went_is_no_good_day(week):

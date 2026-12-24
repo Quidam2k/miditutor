@@ -11,12 +11,15 @@ import json
 import re
 from pathlib import Path
 
-from annotate_scan import _child
+from annotate_scan import _child, _children
 from score_notes import FINGER, TIE, Sheet
 
 SPREAD = "fingering-spread"
 TAPS = ("fingering", "hold", SPREAD)
 KINDS = ("piece", *TAPS)
+# The tunes that come with the app (PIECES in ScoreView.tsx): no file, so nothing of theirs to compare.
+BUILT_IN = ("Minuet in G (simplified) \u2014 Petzold", "A minor scale (natural, hands together)", "Sample: C scale + Ode to Joy",
+            "Expression test (p, f, cresc., rit.)")
 
 
 def _words(title: str) -> list[str]:
@@ -35,20 +38,36 @@ def _own_title(piece: str, data: bytes) -> str:
     return piece if fuller or not own else own
 
 
-def titles(files: dict[str, bytes], versions: bytes | None) -> dict[str, set[str]]:
+def _hidden(versions: dict, trust: dict, mixes: dict) -> set[str]:
+    """The files trust.json takes out of the app: the same rule as applyTrust in src/shared/versions.ts (#9794)."""
+    kept = {mix.get("harder") for mix in mixes.values()}
+    out = set()
+    for song in versions.values():
+        for version in song["versions"]:
+            entry = trust.get(version["file"])
+            if (version["label"] not in ("Easy", "My mix") and version["file"] not in kept and isinstance(entry, dict)
+                    and entry.get("status") in ("checked", "issues", "unverified") and entry.get("hide") is True):
+                out.add(Path(version["file"]).stem)
+    return out
+
+
+def titles(files: dict[str, bytes], versions: bytes | None, trust: bytes | None = None, mixes: bytes | None = None) -> dict[str, set[str]]:
     """Title as the app logs it -> the pieces it may mean. A version of a song is "Song (Easy)", but goes by its own title
-    when the app shows no other version of it (a hidden one, #9794): so by that too, unless it is another score's."""
+    when the app shows no other version of it (a hidden one, #9794): so by that too, unless it is another score's. A hidden
+    one goes by none. A pushed score is logged by its label, which may be its file's name: the last thing tried."""
+    songs, marked, saved = (json.loads(data) if data else {} for data in (versions, trust, mixes))
+    shown = {piece: files[piece] for piece in files.keys() - _hidden(songs, marked, saved)}
     named: dict[str, str] = {}
-    for song in (json.loads(versions) if versions else {}).values():
+    for song in songs.values():
         for version in song["versions"]:
             named.setdefault(Path(version["file"]).stem, f"{song['title']} ({version['label']})")
     out: dict[str, set[str]] = {}
-    for piece, data in files.items():
+    for piece, data in shown.items():
         out.setdefault(named.get(piece) or _own_title(piece, data), set()).add(piece)
     alone: dict[str, set[str]] = {}
-    for piece in named.keys() & files.keys():
-        alone.setdefault(_own_title(piece, files[piece]), set()).add(piece)
-    return alone | out
+    for piece in named.keys() & shown.keys():
+        alone.setdefault(_own_title(piece, shown[piece]), set()).add(piece)
+    return {piece: {piece} for piece in shown} | alone | out
 
 
 def taps_in(log: bytes, since: int | None) -> tuple[list[dict], int]:
@@ -83,10 +102,17 @@ def _same_fingering(sheet: Sheet, marks: dict, key: str) -> dict[tuple[str, str]
         if note.staff == source.staff and _child(note.element, "grace") is None and not note.tied_in_print:
             spots.setdefault((note.bar, note.onset), []).append(note)
     picked = spots.get((source.bar, source.onset), [])
-    fingers = {n.midi: marks[n.key, FINGER] for n in picked if marks.get((n.key, FINGER))}
+    fingers = {n.midi: marks[n.key, FINGER] for n in picked if re.fullmatch("[1-5]", marks.get((n.key, FINGER), ""))}
     chord = sorted(n.midi for n in picked)
     return {(n.key, FINGER): fingers[n.midi] for spot in spots.values() if spot is not picked and sorted(n.midi for n in spot) == chord
-            for n in spot if n.midi in fingers and not marks.get((n.key, FINGER))}
+            for n in spot if n.midi in fingers and not marks.get((n.key, FINGER))
+            and not ((n.key, FINGER) not in marks and _empty_finger(n))}
+
+
+def _empty_finger(note) -> bool:
+    """A <fingering/> with nothing in it: the app counts that note as fingered."""
+    return not note.finger and any(_child(technical, "fingering") is not None
+                                   for notations in _children(note.element, "notations") for technical in _children(notations, "technical"))
 
 
 def differences(data: bytes, before: dict[tuple[str, str], str] | None, taps: list[dict]) -> list[str]:
@@ -103,7 +129,8 @@ def differences(data: bytes, before: dict[tuple[str, str], str] | None, taps: li
             wrong.append(f"he tapped {what} in bar {tap['measure']} on {tap.get('name', tap['midi'])}: {err}")
             continue
         if tap["kind"] == SPREAD:
-            put = _same_fingering(sheet, marks, key)
+            # On a score new since the last run, what was there to spread then can't be told.
+            put = {} if before is None else _same_fingering(sheet, marks, key)
             if before is not None and len(put) != tap["applied"]:
                 wrong.append(f"{key}: \"Same fingering\" put in {tap['applied']} fingers, by our count {len(put)}")
         else:

@@ -41,7 +41,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import localcfg  # noqa: E402
 from score_master import Master, pieces_of  # noqa: E402
 from score_notes import Sheet, match, notes_hash  # noqa: E402
-from shadow_taps import KINDS, differences, taps_in, titles  # noqa: E402
+from shadow_taps import BUILT_IN, KINDS, differences, taps_in, titles  # noqa: E402
 
 ROUND_S = 5
 CONTACT_S = 60
@@ -108,6 +108,9 @@ class Folder:
             except OSError:
                 pass
         return out
+
+    def has(self, rel: str) -> bool:
+        return (self.root / rel).exists()
 
     def write(self, rel: str, data: bytes) -> None:
         path = self.root / rel
@@ -270,6 +273,9 @@ class Mac:
                 if b"!" not in part:  # else it couldn't be read
                     out[rel] = base64.b64decode(part)
         return out
+
+    def has(self, rel: str) -> bool:
+        return b"1" in self._run(f"[ ! -e {shlex.quote('./' + rel)} ] || echo 1")
 
     @staticmethod
     def _bring(data: bytes) -> tuple[str, str]:
@@ -665,13 +671,18 @@ def shadow(master: Master, box, out: Path, say=print) -> int:
     latest = max(looked.values(), default=None)
     at = int(time.time() * 1000) + box.clock_ahead()
     look = box.look()
-    rels = pieces_of(look, mixes_there(box, look))
-    found = box.read([*rels.values(), "versions.json"])
+    mixes = mixes_there(box, look)
+    rels = pieces_of(look, mixes)
+    naming = ("versions.json", "trust.json")  # they say what a score is called on screen
+    found = box.read([*rels.values(), *naming])
+    if unread := [name for name in naming if name not in found and box.has(name)]:
+        say(f"{when} {' and '.join(unread)} on the Mac can't be read. Nothing was compared")
+        return 3
     files = {piece: found.get(rel, b"") for piece, rel in rels.items()}
     try:
-        (taps, torn), named = taps_in(box.log(), latest), titles(files, found.get("versions.json"))  # the log after the scores: see below
-    except (OSError, ValueError, KeyError, TypeError) as err:
-        say(f"{when} the log of the Mac's app or its versions.json can't be read ({err!r}). Nothing was compared")
+        (taps, torn), named = taps_in(box.log(), latest), titles(files, *map(found.get, naming), mixes)  # the log after the scores: see below
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as err:
+        say(f"{when} the log of the Mac's app, its versions.json, trust.json or mixes.json can't be read ({err!r}). Nothing was compared")
         return 3
     if any(tap["timestamp"] > at - SAVED_MS for tap in taps):  # in the log, and perhaps not yet in the score we read
         say(f"{when} he is changing marks right now. Nothing was compared: run it again later")
@@ -689,7 +700,16 @@ def shadow(master: Master, box, out: Path, say=print) -> int:
     either = {piece for title in beside for piece in named.get(title, ())}  # of these we can't say what he tapped
     if torn:
         untold.append(f"{torn} new lines in the log can't be read: a tap in them looks like a change he didn't tap")
-    untold += [f"{count} taps in \"{title}\": it may be {' or '.join(sorted(named[title]))}" for title, count in beside.items() if title in named]
+    skipped = []
+    for title, count in beside.items():
+        if title in named:
+            untold.append(f"{count} taps in \"{title}\": it may be {' or '.join(sorted(named[title]))}")
+        elif title in BUILT_IN:
+            skipped.append(f"{count} taps in \"{title}\", which comes with the app and has no file")
+        elif title and title.endswith(" (My mix)"):
+            skipped.append(f"{count} taps in \"{title}\", which is a mix: the list keeps none")
+        else:  # a mark of his may be lost there, and nothing has looked
+            untold.append(f"{count} taps in \"{title or '?'}\", which is none of these scores: not judged")
     with master.writing():  # kept only once everything is said: after a run that broke off, the next one says it all again
         for piece, data in files.items():
             try:
@@ -719,9 +739,8 @@ def shadow(master: Master, box, out: Path, say=print) -> int:
             f"his log: {his} taps, {len(untold)} not as in the scores" + (f"; gone from the Mac: {', '.join(gone)}" if gone else ""))
         for line in wrong + untold:
             say(f"  {line}")
-        for title, count in beside.items():
-            if title not in named:  # one that comes with the app has no file
-                say(f"  not compared: {count} taps in \"{title}\", which is none of these scores")
+        for line in skipped:
+            say(f"  not compared: {line}")
     return 1 if wrong or untold or gone else 0
 
 
@@ -789,7 +808,9 @@ class Backup:
             return
         try:
             state = self.state()
-        except sqlite3.Error:  # the round has said so
+            self.tell("list", "")
+        except sqlite3.Error as err:  # this connection can fail when the round's own doesn't
+            self.tell("list", f"the list can't be looked at: {err}")
             return
         if self.thread:
             self.thread = None
@@ -798,7 +819,7 @@ class Backup:
                 if not self.answer:
                     self.good[self.what] = now
                     self.saved = self.was  # after a check too: nothing changed since that save
-        if now - self.tried < BACKUP_S:
+        if 0 <= now - self.tried < BACKUP_S:  # before it: the clock was put back
             return
         if state != self.saved:
             self.start("save", state)
@@ -814,8 +835,8 @@ class Backup:
         try:
             r = subprocess.run(command, capture_output=True, text=True, errors="replace", creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             self.answer = "" if r.returncode == 0 else (r.stdout + r.stderr).strip()[-300:] or f"exit code {r.returncode}"
-        except OSError as err:
-            self.answer = str(err)
+        except Exception as err:  # whatever broke it off, it must never count as gone well
+            self.answer = str(err) or repr(err)
 
 
 def write_beat(path: Path, beat: dict) -> None:
@@ -849,6 +870,9 @@ def main(argv=None) -> int:
     if args.db is None or not host or not library:
         ap.error("score_master (or --db), pinocchio_host and library belong in scripts/local_config.json")
     db = Path(args.db)
+    real = localcfg.get("score_master", "MIDITUTOR_SCORE_MASTER")
+    if args.what == "shadow" and real and Path(real).resolve() == db.resolve():
+        sys.exit("REFUSED: that is the real list, and a trial run writes into its list: give --db one of its own")
     _lock = only_one(db.with_suffix(".lock"))
     try:
         master = Master(db, new=args.what == "shadow" and not db.exists())
@@ -874,7 +898,6 @@ def main(argv=None) -> int:
         return 0
     backup = None
     if args.what == "run":  # only the real list goes to its copy, never one given with --db to try something
-        real = localcfg.get("score_master", "MIDITUTOR_SCORE_MASTER")
         ours = real and Path(real).resolve() == db.resolve()
         backup = Backup(db.resolve(), localcfg.get("score_list_backup", "MIDITUTOR_SCORE_LIST_BACKUP") if ours else None, log)
     started, reached_at = time.time(), {}  # `started`: a box not reached yet is only news some time after it

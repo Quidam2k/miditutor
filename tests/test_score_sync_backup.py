@@ -2,6 +2,7 @@
 import json
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -172,3 +173,38 @@ def test_a_log_on_a_full_disk_stops_nothing(monkeypatch):
         flush = write
     monkeypatch.setattr(sys, "stdout", Full())
     score_sync.log("a line")
+
+
+def test_a_save_that_breaks_off_never_counts_as_gone_well(b, monkeypatch):
+    def broken(*a, **k):
+        raise ValueError("broke off")
+
+    monkeypatch.setattr(score_sync.subprocess, "run", broken)
+    b.tried = 0.0
+    b.look()
+    b.thread.join()
+    b.look()
+    assert b.stuck() == ["backup: save failed: broke off"] and "save" not in b.good
+
+
+def test_a_list_that_cant_be_looked_at_is_named_until_it_can(b, monkeypatch):
+    def held():
+        raise score_sync.sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(b, "state", held)
+    b.look()
+    assert b.stuck() == ["backup: the list can't be looked at: database is locked"]
+    monkeypatch.undo()
+    turn(b)
+    assert b.stuck() == []
+
+
+def test_a_clock_put_back_does_not_put_off_the_save(b, tmp_path):
+    turn(b)
+    b.master.start("q", PLAIN, "mac")
+    b.tried = time.time() + 86400  # the last one was made while the clock was a day ahead
+    b.look()
+    assert b.thread
+    b.thread.join()
+    b.look()
+    assert saves(tmp_path) == 2
