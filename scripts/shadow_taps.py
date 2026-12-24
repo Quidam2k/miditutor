@@ -133,7 +133,7 @@ def differences(data: bytes, before: dict[tuple[str, str], str] | None, taps: li
             if before is None:  # new since the last run: what was there to spread then can't be told, and that is said
                 if tap["applied"]:
                     wrong.append(f"{key}: \"Same fingering\" on a score new since the last run: what it put in is not judged")
-                    marks |= {at: now[at] for at, value in marks.items() if not value and at in now}  # it may have refilled these
+                    marks |= {at: now[at] for at, value in marks.items() if not value and at[1] == FINGER and at in now}  # it may have refilled these
                 continue
             put = _same_fingering(sheet, marks, key)
             if len(put) != tap["applied"]:

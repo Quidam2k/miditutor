@@ -1106,6 +1106,12 @@ def test_same_fingering_on_a_score_new_since_the_last_run_is_not_judged_and_accu
     assert week.said[1:] == [f'  new: {A}: "Same fingering" on a score new since the last run: what it put in is not judged']
 
 
+def test_a_tie_that_went_is_still_named_beside_a_spread_that_is_not_judged(week):
+    week.write(with_marks(PLAIN, {(A1, FINGER): "3", (A2, FINGER): "3", (C5, TIE): "hold"}), "new")
+    logged(week.s, on_screen("new"), tied(C5, False), tapped(A1, "3"), spread(A1, 1))
+    assert week.run() == 1 and f"  new: {C5}: he tapped tie away, the score has hold" in week.said
+
+
 def test_same_fingering_that_put_nothing_in_needs_no_judging(week):
     week.write(with_marks(PLAIN, {(A1, FINGER): "3", (A2, FINGER): "2"}), "new")
     logged(week.s, on_screen("new"), tapped(A2, "2"), tapped(A1, "3"), spread(A1, 0))
