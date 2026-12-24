@@ -103,7 +103,7 @@ class Master:
             if not new:
                 there = self.db.execute("SELECT 1 FROM sqlite_master WHERE name = 'masters'").fetchone()
                 if not there or not self.db.execute("SELECT 1 FROM masters").fetchone():
-                    raise ValueError(f"there is nothing of a list in {path}. Nothing was done: put the backup back (score_backup.py restore)")
+                    raise ValueError(f"there is nothing of a list in {path}. Nothing was done: put the backup back (score_backup.py restore DEST {path})")
             self.db.execute("PRAGMA synchronous=FULL")  # "stored" is only said once it is on the disk
             self.db.executescript(SCHEMA)
         except (ValueError, sqlite3.DatabaseError) as err:

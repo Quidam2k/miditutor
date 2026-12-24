@@ -43,14 +43,15 @@ function open(store: Store, more: { pieces?: WebPiece[]; paused?: () => boolean 
 }
 
 /** Solace: checks the signature, says what it is told to say, and remembers what was brought. */
+let turn = 1000;
 function solace(reply: (asked: { taps: Tap[]; have: Record<string, string> }) => object, forge = false) {
-  const asked: { taps: Tap[]; have: Record<string, string>; now: number }[] = [];
+  const asked: { taps: Tap[]; have: Record<string, string>; now: number; at?: number }[] = [];
   vi.stubGlobal('fetch', async (_url: string, init: { body: string }) => {
     const [signed, body] = [init.body.slice(0, 64), init.body.slice(65)];
     expect(signed).toBe(sign('tablet', body));
     const message = JSON.parse(body);
     if (!message.hello) asked.push(message);
-    const out = JSON.stringify({ contact: 123, pieces: [], more: false, ...(message.hello ? {} : reply(message)) });
+    const out = JSON.stringify({ contact: 123, pieces: [], more: false, at: ++turn, ...(message.hello ? {} : reply(message)) });
     return new Response(`${sign('solace', forge ? 'another question' : signed, out)}\n${out}`);
   });
   return asked;
@@ -176,6 +177,16 @@ describe('fingers and ties on the tablet', () => {
     }
     expect(new Set(out.map((b) => JSON.parse(b.slice(65)).hello)).size).toBe(out.length);
     expect((await edits.state()).unsent).toBe(1);
+  });
+
+  it('says to which answer of Solace each message is the next, so that an old one tells it nothing new about the clock', async () => {
+    const { store } = disk();
+    const { edits } = open(store);
+    const asked = solace(() => ({}));
+    const from = turn;
+    await edits.sync();
+    await edits.sync();
+    expect(asked.map((a) => a.at)).toEqual([from + 1, from + 3]);
   });
 
   it('one score that cannot be kept holds up neither the others nor his taps', async () => {

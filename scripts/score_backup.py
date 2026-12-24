@@ -1,10 +1,11 @@
 """#8543: the list of his fingers and ties as plain text in a private git repo, and the way back from that alone.
 
     score_backup.py [--db FILE] save DEST [--fewer]   write what changed into DEST, commit only that, push. Refused when
-                                                   the copy has edits this list lacks; --fewer: yes, an older one was put back
+                                                   the copy has steps this list lacks; --fewer: yes, an older one was put back
     score_backup.py [--db FILE] check DEST         fetch what was pushed (the other disk), put it back into a scratch file
                                                    and compare with the list now. Not for a repo at GitHub
-    score_backup.py restore DEST NEW.db            a new list file from DEST; never over one that is there
+    score_backup.py restore DEST NEW.db            a new list file from DEST; never over one that is there, unless it is
+                                                   empty (0 bytes)
 
 One line per edit, so git keeps every step; the notes of each version as an ordinary score. sums.json is written
 last: a copy cut off halfway, or changed by hand, is refused. Never copy the .db file itself while it is in use.
@@ -57,19 +58,25 @@ def own_folder(dest: Path) -> None:
     repo_of(dest)
 
 
+def when(row: dict) -> int:
+    return int(row.get("at", 0))  # an edit has none: it is never replaced
+
+
 def lacks(master: Master, dest: Path) -> int:
-    """How many edits and versions of the notes the copy has that the list has not. Both only ever grow, so then this is
-    not the list it was."""
+    """How many steps the copy has that the list has not: edits, versions of the notes, repairs from one version to
+    another (also back to an earlier one), marks placed by us. A line of these only ever gives way to a later one with the
+    same key, so then this is not the list it was."""
     count = 0
-    for table, key in (("edits", ("id",)), ("versions", ("piece", "notes"))):
-        copy, there = dest / f"{table}.jsonl", set()
+    for table, key in (("edits", ("id",)), ("versions", ("piece", "notes")), ("maps", ("piece", "old", "new")), ("found", ("edit",))):
+        now = {tuple(r[k] for k in key): when(r) for r in map(dict, master.db.execute(f"SELECT * FROM {table}"))}
+        copy, there = dest / f"{table}.jsonl", {}
         for line in copy.read_text(encoding="utf-8", errors="replace").splitlines() if copy.is_file() else ():
             try:
                 row = json.loads(line)
-                there.add(tuple(row[k] for k in key))
+                there[tuple(row[k] for k in key)] = when(row)
             except (ValueError, KeyError, TypeError):  # a save that was cut off: the rest of it says enough, and this one makes it whole
                 pass
-        count += len(there - {tuple(r) for r in master.db.execute(f"SELECT {', '.join(key)} FROM {table}")})
+        count += sum(at > now.get(one, -1) for one, at in there.items())
     return count
 
 
@@ -115,8 +122,13 @@ def restore(dest: Path, new: Path) -> Master:
             raise ValueError(f"{name} is not as it was saved: take another commit of this folder")
     if missing := {f"{t}.jsonl" for t in TABLES} - sums.keys():
         raise ValueError(f"not a whole copy: no {', '.join(sorted(missing))}")
-    with new.open("xb"):
-        pass
+    empty = new.is_file() and not new.stat().st_size  # what a full disk leaves: there is nothing in it to lose
+    if new.exists() and not empty:
+        raise FileExistsError(f"there is a file at {new}. Nothing was done: rename it first (and {new.name}-journal, if that is there), then "
+                              "do this again")
+    if not empty:
+        with new.open("xb"):
+            pass
     master = Master(new, new=True)
     try:
         with master.writing():
@@ -130,7 +142,7 @@ def restore(dest: Path, new: Path) -> Master:
         master.renew()  # numbers given out after this copy was made mean nothing any more
     except BaseException:
         master.db.close()
-        new.unlink()
+        new.write_bytes(b"") if empty else new.unlink()  # with no file there `import` would start another list
         raise
     return master
 
@@ -180,7 +192,7 @@ def main(argv=None) -> int:
             return 1 if wrong else 0
         own_folder(dest)  # before anything is written there
         if (n := lacks(master, dest)) and not a.fewer:
-            raise ValueError(f"the copy has {n} edit(s) or corrected scores this list lacks, so it was left as it is. Is this the right list?")
+            raise ValueError(f"the copy has {n} edit(s), corrections or placed marks this list lacks, so it was left as it is. Is this the right list?")
         done = keep(dest, write(as_files(master), dest), "miditutor score list")
         done["ok"] = done["ok"] and done["pushed"] is not False  # only on this disk is no backup
         print(json.dumps(done))

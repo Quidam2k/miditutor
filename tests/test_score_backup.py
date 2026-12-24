@@ -1,5 +1,7 @@
 """#8543: the list comes back from its text copy alone, with every edit, and a bad copy is refused."""
+import hashlib
 import json
+import sqlite3
 import subprocess
 import sys
 from pathlib import Path
@@ -11,7 +13,7 @@ sys.path[:0] = [str(ROOT / "scripts"), str(ROOT / "tests")]
 import backup_review  # noqa: E402
 from score_backup import TABLES, as_files, check, main, restore, write  # noqa: E402
 from score_notes import FINGER, TIE  # noqa: E402
-from test_score_master import A1, A2, Device, marks, opened, score  # noqa: E402
+from test_score_master import A1, A2, Device, a_waiting_one, marks, opened, score  # noqa: E402
 
 
 @pytest.fixture
@@ -100,6 +102,41 @@ def test_a_list_that_is_there_is_never_written_over(full, tmp_path):
     assert new.read_bytes() == b"his"
 
 
+def test_over_an_empty_file_a_restore_needs_nobody(full, tmp_path):
+    """What a full disk leaves. Whatever goes wrong, the file stays: without one `import` would start a new list."""
+    dest, new = tmp_path / "copy", tmp_path / "there.db"
+    write(as_files(full), dest)
+    new.touch()
+    edits = (dest / "edits.jsonl").read_bytes()
+    (dest / "edits.jsonl").write_bytes(edits[:-30])
+    with pytest.raises(ValueError):
+        restore(dest, new)
+    assert new.read_bytes() == b""
+    (dest / "edits.jsonl").write_bytes(edits.replace(b'"finger"', b'"fing"', 1))
+    sums = json.loads((dest / "sums.json").read_text())
+    (dest / "sums.json").write_text(json.dumps(sums | {"edits.jsonl": hashlib.sha256(b'{"nothing": 1}').hexdigest()}))
+    (dest / "edits.jsonl").write_bytes(b'{"nothing": 1}')
+    with pytest.raises(sqlite3.Error):  # halfway
+        restore(dest, new)
+    assert new.read_bytes() == b""
+    write(as_files(full), dest)
+    assert main(["restore", str(dest), str(new)]) == 0
+    back = opened(new)
+    assert back.build("p") == full.build("p")
+    back.db.close()
+
+
+def test_the_refusal_says_what_to_move_first(full, tmp_path, capsys):
+    dest, new = tmp_path / "copy", tmp_path / "there.db"
+    write(as_files(full), dest)
+    new.write_bytes(b"damaged")
+    assert main(["restore", str(dest), str(new)]) == 2
+    said = capsys.readouterr().err
+    assert str(new) in said and "rename" in said and "Errno" not in said
+    new.rename(tmp_path / "there-damaged.db")
+    assert main(["restore", str(dest), str(new)]) == 0
+
+
 def test_ok_is_only_said_of_a_copy_that_is_committed_and_pushed(full, tmp_path, capsys):
     git = lambda *a: subprocess.run(["git", "-C", str(tmp_path / "repo"), *map(str, a)], check=True, capture_output=True, text=True).stdout  # noqa: E731
     (tmp_path / "repo").mkdir()
@@ -143,14 +180,19 @@ def a_repo(folder: Path):
     return git
 
 
-@pytest.mark.parametrize("harm", ["empty", "a new one", "an older one", "one without the last repair"])
+@pytest.mark.parametrize("harm", ["empty", "a new one", "an older one", "one without the last repair", "one without a repair back", "one without a placing"])
 def test_a_list_that_lost_something_never_takes_the_place_of_a_good_copy(full, tmp_path, capsys, harm):
     git, dest = a_repo(tmp_path / "repo"), tmp_path / "repo" / "list"
     db = full.db.execute("PRAGMA database_list").fetchone()["file"]
     older = opened(tmp_path / "older.db")
+    if harm == "one without a placing":
+        waits = a_waiting_one(full, device="away")
     full.db.backup(older.db)
-    if harm == "one without the last repair":
-        full.put("p", full.get("p").replace(b"<step>B</step>", b"<step>E</step>"), "tool")
+    if harm.endswith(("last repair", "repair back")):  # back: to notes that both lists know
+        full.put("p", full.get("p").replace(b"<step>B</step>", b"<step>E</step>" if "last" in harm else b"<step>C</step>"), "tool")
+        assert (full.head("p") in {r["notes"] for r in older.db.execute("SELECT notes FROM versions")}) == ("back" in harm)
+    elif harm == "one without a placing":
+        full.place("p", waits, A2)
     else:
         full.receive(Device(full, "late").tap(A1, "5", made=9000))
     assert main(["--db", db, "save", str(dest)]) == 0
@@ -172,6 +214,19 @@ def test_a_list_that_lost_something_never_takes_the_place_of_a_good_copy(full, t
     if harm == "an older one":  # put back on purpose: git still has the later one
         assert main(["--db", str(now), "save", str(dest), "--fewer"]) == 0 and check(older, dest) == []
     older.db.close()
+
+
+def test_the_list_that_goes_on_is_never_refused(full, tmp_path):
+    """Each repair and each placing done once more takes the place of the one before."""
+    a_repo(tmp_path / "repo")
+    dest, db = tmp_path / "repo" / "list", full.db.execute("PRAGMA database_list").fetchone()["file"]
+    save = lambda: main(["--db", db, "save", str(dest)])  # noqa: E731
+    id = a_waiting_one(full, device="away")
+    assert save() == 0
+    for was, to, key in ((b"B", b"C", A1), (b"C", b"B", A2), (b"B", b"C", A1)):
+        full.put("p", full.get("p").replace(b"<step>%s</step>" % was, b"<step>%s</step>" % to), "tool")
+        full.place("p", id, key)
+        assert save() == 0
 
 
 def test_a_copy_cut_off_halfway_is_made_whole_by_the_next_save(full, tmp_path):

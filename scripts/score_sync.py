@@ -164,11 +164,16 @@ class Folder:
 class Tablet(Folder):
     """The tablet's box: a folder here that only tablet_edits.py fills, with the tablet's own clock."""
 
-    def clock_ahead(self) -> int:
+    def clock(self) -> dict[str, int]:
+        """`ahead`, and `at`: to which answer of ours the tablet said so. Empty: it never did."""
         try:
-            return int(json.loads((self.root / "clock.json").read_bytes())["ahead"])
+            said = json.loads((self.root / "clock.json").read_bytes())
+            return {name: int(said[name]) for name in ("ahead", "at")}
         except (OSError, ValueError, KeyError, TypeError):
-            return 0
+            return {}
+
+    def clock_ahead(self) -> int:
+        return self.clock().get("ahead", 0)
 
 
 class Shell:

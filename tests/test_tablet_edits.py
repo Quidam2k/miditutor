@@ -49,8 +49,8 @@ def home(tmp_path, monkeypatch):
             conn.close()
             return out
 
-        def sync(self, taps=(), have=None, now=None, key=KEY, **headers):
-            text = json.dumps({"now": now or round(time.time() * 1000), "taps": list(taps), "have": have or {}}).encode()
+        def sync(self, taps=(), have=None, now=None, key=KEY, at=None, **headers):
+            text = json.dumps({"now": now or round(time.time() * 1000), "taps": list(taps), "have": have or {}} | ({"at": at} if at else {})).encode()
             signed = tablet_edits.sign(key.encode(), b"tablet", text).encode()
             status, body = self.post(signed + b"\n" + text, **headers)
             if status != 200:
@@ -82,7 +82,7 @@ def test_a_tap_on_the_tablet_is_everywhere_and_comes_back_to_it(home, tmp_path):
     first = home.sync(have={"p": ""})["pieces"][0]
     assert first["musicxml"].encode() == (home.root / "p.musicxml").read_bytes()
     t = tap(master=first["manifest"]["master"], seen=first["manifest"]["number"], notes=first["manifest"]["notes"])
-    assert home.sync([t], {"p": first["tag"]}) | {"contact": 0} == {"kept": [t["id"]], "contact": 0, "pieces": [], "more": False}
+    assert home.sync([t], {"p": first["tag"]}) | {"contact": 0, "at": 0} == {"kept": [t["id"]], "contact": 0, "pieces": [], "more": False, "at": 0}
     sync.round()
     after = home.sync(have={"p": first["tag"]})
     assert after["pieces"][0]["manifest"]["got"] == [t["marks"][0]["id"]] and abs(after["contact"] - time.time() * 1000) < 60_000
@@ -185,7 +185,9 @@ def test_solace_answers_a_question_with_nothing_in_it(home):
     status, body = home.post(signed + b"\n" + text)
     proof, _, out = body.partition(b"\n")
     assert status == 200 and proof == tablet_edits.sign(KEY.encode(), b"solace", signed, out).encode()
-    assert json.loads(out) == {"kept": [], "contact": None, "pieces": [], "more": False} and home.files() == []
+    said = json.loads(out)
+    assert abs(said.pop("at") - time.time() * 1000) < 5000
+    assert said == {"kept": [], "contact": None, "pieces": [], "more": False} and home.files() == []
 
 
 def test_the_beacon_starts_without_the_code_of_the_list(tmp_path):
@@ -265,15 +267,48 @@ def test_a_key_holder_can_change_nothing_but_fingers_and_ties(home, tmp_path, mo
     master.db.close()
 
 
+HOUR = 3_600_000
+
+
 def test_the_tablets_own_clock_is_known_to_the_sync(home):
-    home.sync(now=round(time.time() * 1000) + 3_600_000)
-    assert abs(Tablet("tablet", home.root).clock_ahead() - 3_600_000) < 5000
+    """Also when it is put right later: forward or back, the newest word counts."""
+    for ahead in (HOUR, 0, -HOUR):
+        home.sync(now=round(time.time() * 1000) + ahead, at=home.sync()["at"])
+        assert abs(Tablet("tablet", home.root).clock_ahead() - ahead) < 5000
+
+
+@pytest.mark.parametrize("later", [0, 10, 3600], ids=["at once", "soon", "much later"])
+def test_an_old_message_sent_again_never_sets_the_clock_back(home, monkeypatch, later):
+    """Whoever overheard it at home can send it again; its taps are here already, its time is not the tablet's."""
+    real, sent = time.time, []
+    post = home.post
+    monkeypatch.setattr(home, "post", lambda body, **more: sent.append(body) or post(body, **more), raising=False)
+    home.sync([tap()], now=round(real() * 1000) + HOUR, at=home.sync()["at"])
+    old = sent[-1]
+    home.sync(now=round(real() * 1000) + 2 * HOUR, at=home.sync()["at"])  # its clock was set meanwhile
+    before = Tablet("tablet", home.root).clock_ahead()
+    monkeypatch.setattr(tablet_edits.time, "time", lambda: real() + later)
+    assert post(old)[0] == 200 and Tablet("tablet", home.root).clock_ahead() == before
+
+
+def test_a_message_kept_back_on_the_way_says_nothing_of_the_clock(home, monkeypatch):
+    """Nor one from a page that slept between Solace's answer and its own."""
+    at, real = home.sync()["at"], time.time
+    monkeypatch.setattr(tablet_edits.time, "time", lambda: real() + 3600)
+    t = tap()
+    assert home.sync([t], now=round(real() * 1000), at=at)["kept"] == [t["id"]] and Tablet("tablet", home.root).clock_ahead() == 0
+    for bad in ("x", True, 10**400, -1, round(real() * 1000) + 5 * HOUR):  # not a time Solace ever gave
+        home.sync(now=5, at=bad)
+        assert Tablet("tablet", home.root).clock_ahead() == 0
 
 
 def test_the_key_is_in_no_log(home, capsys):
     home.sync([tap()])
-    out = capsys.readouterr()
-    assert "tablet" in out.out and KEY not in out.out + out.err
+    said, end = "", time.time() + 5
+    while "tablet" not in said and time.time() < end:  # the line comes after the answer
+        time.sleep(0.01)
+        said += "".join(capsys.readouterr())
+    assert "tablet" in said and KEY not in said
 
 
 def test_signs_as_the_page_does():

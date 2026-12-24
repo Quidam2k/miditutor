@@ -180,8 +180,8 @@ def test_two_voices_on_one_note_wait_and_are_named(master):
     assert list(master.settle("p").waiting.values()) == ["two notes share this spot"]
 
 
-def a_waiting_one(master, value: str = "3") -> str:
-    away = Device(master, "tablet")
+def a_waiting_one(master, value: str = "3", device: str = "tablet") -> str:
+    away = Device(master, device)
     away.notes = "notes nobody has"
     master.receive(away.tap(A2, value))
     return next(iter(master.settle("p").waiting))

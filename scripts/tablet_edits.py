@@ -20,6 +20,7 @@ from score_sync import Folder, Tablet
 
 MOST_BYTES = 2 * 1024 * 1024
 PIECES_AT_ONCE = 10
+FRESH_MS = 30_000
 MOST = 2**53
 VALUES = {"finger": {"", "1", "2", "3", "4", "5"}, "tie": {"", "hold"}}
 TAP = {"id", "piece", "device", "counter", "made", "master", "seen", "notes", "marks"}
@@ -92,6 +93,14 @@ def news(box: Folder, have: dict) -> tuple[list[dict], bool]:
     return out, False
 
 
+def set_clock(box: Tablet, now: int, at, ours: int) -> None:
+    """How far the tablet's clock is ahead, from a message it wrote right after our answer of `at`, by our clock. An older
+    message, sent again or kept back on the way, says nothing: his taps would be dated wrong."""
+    last = box.clock().get("at", 0)
+    if number(at) and at <= ours < at + FRESH_MS and (at > last or last > ours):  # last > ours: our own clock was put back
+        box.write("clock.json", json.dumps({"ahead": now - ours, "at": at}).encode())
+
+
 def answer(body: bytes, root: Path, key: bytes) -> bytes | None:
     """The signed answer to a signed message; None for one that isn't from the tablet."""
     signed, _, text = body.partition(b"\n")
@@ -105,14 +114,13 @@ def answer(body: bytes, root: Path, key: bytes) -> bytes | None:
     if not number(now) or not isinstance(taps, list) or not isinstance(have, dict):
         return None
     box = Tablet("tablet", root)
-    ahead = now - round(time.time() * 1000)
-    if abs(ahead - box.clock_ahead()) > 1000:
-        box.write("clock.json", json.dumps({"ahead": ahead}).encode())  # before the taps: they are dated by it
+    ours = round(time.time() * 1000)
+    set_clock(box, now, asked.get("at"), ours)  # before the taps: they are dated by it
     kept = [tap["id"] for tap in taps if keep(box, tap)]
     pieces, more = news(box, have)
     try:
         contact = int(json.loads(box.read(["edits/contact.json"])["edits/contact.json"])["at"])
     except (ValueError, KeyError, TypeError):
         contact = None  # the sync has never been here
-    out = json.dumps({"kept": kept, "contact": contact, "pieces": pieces, "more": more}).encode()
+    out = json.dumps({"at": ours, "kept": kept, "contact": contact, "pieces": pieces, "more": more}).encode()
     return sign(key, b"solace", signed, out).encode() + b"\n" + out

@@ -28,6 +28,8 @@ interface Score {
 }
 
 interface Reply {
+  /** When it answered, by Solace's clock. */
+  at: number;
   contact: number | null;
   pieces: (Score & { piece: string })[];
   more: boolean;
@@ -165,9 +167,9 @@ export class WebEdits {
   /** `leave`: scores not to send, by the tag they have there. */
   private async ask(taps: Tap[], leave: Record<string, string>): Promise<Reply> {
     // Elsewhere another computer may have this address: nothing of his goes out before Solace has answered.
-    await this.post({ taps: [], have: {}, hello: crypto.randomUUID() });
+    const { at } = await this.post({ taps: [], have: {}, hello: crypto.randomUUID() });
     const have = Object.fromEntries(this.o.pieces.flatMap((p) => (p.built ? [[stemOf(p), this.scoreOf(p)?.tag ?? '']] : [])));
-    return this.post({ taps, have: { ...have, ...leave } });
+    return this.post({ at, taps, have: { ...have, ...leave } }); // `at`: from this message, and no older one, Solace learns our clock
   }
 
   private async post(message: object): Promise<Reply> {
