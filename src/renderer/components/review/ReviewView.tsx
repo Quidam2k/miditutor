@@ -15,7 +15,7 @@ import {
   staffAtY,
   systemRange,
 } from '../../../shared/review';
-import { BarSpan, MarkNote, NoteBox, barsUnder, describeNotes, markNotes, notesInCircle, notesInShare, unsavedCircles } from '../../../shared/reviewCircle';
+import { BarSpan, MarkNote, NoteBox, barsUnder, describeNotes, markNotes, notesInCircle, notesInShare, unsavedMarks } from '../../../shared/reviewCircle';
 import { BarFit, StaffFit, alignBar, pageLineBar, stepBar } from '../../../shared/reviewOverlay';
 import { drawRangeByPosition } from '../score/drawRange';
 import { useSettingsStore } from '../../store/useSettingsStore';
@@ -921,7 +921,7 @@ function PieceReview({ slug, onBack }: { slug: string; onBack: () => void }) {
       savingRef.current = false;
     }
   };
-  // #8698: leaving for the Score tab drops unsaved circles, so it asks first.
+  // #8698: leaving for the Score tab drops unsaved marks, so it asks first.
   const [askLeave, setAskLeave] = useState(false);
   useEffect(() => {
     if (!pending.length) setAskLeave(false);
@@ -1056,7 +1056,7 @@ function PieceReview({ slug, onBack }: { slug: string; onBack: () => void }) {
           <button title="Open this piece in the Score tab, ready to play."
             data-testid="review-play"
             onMouseDown={(e) => e.preventDefault()}
-            onClick={() => (unsavedCircles(pending.length) ? setAskLeave(true) : playInScore())}
+            onClick={() => (unsavedMarks(pending.length) ? setAskLeave(true) : playInScore())}
             className="rounded bg-gray-800 px-3 py-1 text-sm hover:bg-gray-700"
           >
             Play it in Score
@@ -1073,7 +1073,7 @@ function PieceReview({ slug, onBack }: { slug: string; onBack: () => void }) {
       </div>
       {askLeave && pending.length > 0 && (
         <div className="mb-3 flex flex-wrap items-center gap-2 rounded bg-gray-900 p-3" data-testid="review-leave">
-          <span className="text-sm text-amber-300">{unsavedCircles(pending.length)}</span>
+          <span className="text-sm text-amber-300">{unsavedMarks(pending.length)}</span>
           <button title="Save what you circled, then open this piece in the Score tab."
             data-testid="review-leave-save"
             onClick={() => void submitMarks().then((ok) => ok && playInScore())}
@@ -1090,7 +1090,7 @@ function PieceReview({ slug, onBack }: { slug: string; onBack: () => void }) {
           >
             Play without saving
           </button>
-          <button title="Stay on this page and keep your circles."
+          <button title="Stay on this page and keep your marks."
             data-testid="review-leave-stay"
             onClick={() => setAskLeave(false)}
             className="rounded bg-gray-800 px-3 py-1 text-sm hover:bg-gray-700"

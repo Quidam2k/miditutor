@@ -37,6 +37,7 @@ with sync_playwright() as p:
         page.wait_for_timeout(1500)
 
     def circle(share):
+        page.evaluate("window.scrollTo(0, 0)")  # the last mark's note box took the focus and scrolled
         b = tid("review-scan-overlay").bounding_box()
         x, y = b["x"] + b["width"] * share, b["y"] + b["height"] * 0.4
         page.mouse.move(x, y)
@@ -64,14 +65,15 @@ with sync_playwright() as p:
     check(on_score(), "no circles: straight to the piece in Score")
 
     open_piece()
-    circle(0.3)
-    circle(0.7)
+    circle(0.2)
+    one = unsaved()
+    circle(0.8)
     n = unsaved()
-    check(n >= 2, "two circles drawn", n)
+    check(one >= 1 and n > one, "two circles drawn", (one, n))
     tid("review-play").click()
     page.wait_for_timeout(500)
     text = tid("review-leave").inner_text()
-    check(text.startswith(f"{n} circles aren't saved yet."), "asks, with the count", text)
+    check(text.startswith(f"{n} marks aren't saved yet."), "asks, with the count", text)
     check(tid("review-piece").is_visible() and unsaved() == n, "still on the page, circles kept")
     if SHOT:
         page.screenshot(path=os.path.join(SHOT, "review-leave.png"))
