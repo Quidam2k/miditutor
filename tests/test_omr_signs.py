@@ -360,3 +360,21 @@ def test_a_bar_before_that_cant_be_timed_does_not_cost_the_sign():
     before = score(untimed, note("C5", 8))
     assert signs(omr_fix.apply_edits(before, [transpose("C5", 1, bar=2)]), 2) == ["sharp"]
     assert signs(omr_fix.apply_edits(before, [replace("C#5", bar=2, dur="4")]), 2) == ["sharp"]
+
+
+@pytest.mark.parametrize("edit", [
+    transpose("C#5", 1, bar=2),
+    {"op": "delete_note", "measure": 2, "staff": 1, "pitch": "C#5"},
+    replace("D5", bar=2, dur="4"),
+    {"op": "delete_measure", "measure": 2},
+])
+def test_the_next_bar_gets_the_sign_its_lost_tie_saved_but_nothing_else(edit):
+    # The last bar's F#4 has no sign and never had: that isn't this repair's doing.
+    before = score(WHOLE, note("C#5", 8, "sharp", "start"), note("C#5", 4, tie="stop") + note("F#4", 4))
+    assert signs(omr_fix.apply_edits(before, [edit]), 0) == ["sharp", None]
+
+
+def test_the_next_bar_is_left_alone_when_its_tie_still_holds():
+    before = score(note("C#5", 4, "sharp") + note("C#5", 4, tie="start"), note("C#5", 8, tie="stop"))
+    after = omr_fix.apply_edits(before, [transpose("C#5", 0)])
+    assert signs(after, 2) == [None]

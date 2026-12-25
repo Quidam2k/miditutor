@@ -350,6 +350,20 @@ def _write_signs(root, measure, rebuilt):
             note.remove(_child(note, "accidental"))
 
 
+def _sign_loosened(source, source_bar, root, measure):
+    """An untouched bar after an edited one: a note whose tie into it is gone now needs the sign the tie saved.
+
+    Only what this repair changed: a sign that was missing before it stays missing."""
+    try:
+        before, after = _bar_signs(source, source_bar), _bar_signs(root, measure)
+    except ValueError:
+        return
+    was = [before[note][0] if note in before else False for note in _children(source_bar, "note")]
+    for note, needed_before in zip(_children(measure, "note"), was):
+        if note in after and after[note][0] and not needed_before:
+            _put(note, "accidental", ACCIDENTALS[_note_pitch(note)[1]])
+
+
 def _forget_used_naturals(root, measure):
     """Before a rebuild: a natural the old notes needed says nothing about the new ones; a reminder stays."""
     try:
@@ -659,7 +673,7 @@ def apply_edits(root, edits, log=lambda message: None):
     """
     if _name(root) != "score-partwise" or not isinstance(edits, list):
         raise ValueError("expected score-partwise root and an edits list")
-    root = deepcopy(root)
+    source, root = root, deepcopy(root)
     parents = {measure: part for part in _children(root, "part")
                for measure in _children(part, "measure")}
     original = list(parents)
@@ -763,6 +777,13 @@ def apply_edits(root, edits, log=lambda message: None):
     for measure, rebuilt in resign.items():
         if any(measure is m for part in _children(root, "part") for m in part):
             _write_signs(root, measure, rebuilt)
+    source_bars = [m for part in _children(source, "part") for m in _children(part, "measure")]
+    for index, bar in enumerate(original):
+        gone = bar not in list(parents[bar])
+        if bar in resign or gone:
+            following = next((i for i in range(index + 1, len(original)) if original[i] in list(parents[original[i]])), None)
+            if following is not None and parents[original[following]] is parents[bar] and original[following] not in resign:
+                _sign_loosened(source, source_bars[following], root, original[following])
     if structural:
         measures = [m for part in _children(root, "part") for m in _children(part, "measure")]
         for position, measure in enumerate(measures, 1):
