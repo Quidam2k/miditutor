@@ -15,7 +15,7 @@ import {
   staffAtY,
   systemRange,
 } from '../../../shared/review';
-import { BarSpan, MarkNote, NoteBox, barsUnder, describeNotes, markNotes, notesInCircle, notesInShare } from '../../../shared/reviewCircle';
+import { BarSpan, MarkNote, NoteBox, barsUnder, describeNotes, markNotes, notesInCircle, notesInShare, unsavedCircles } from '../../../shared/reviewCircle';
 import { BarFit, StaffFit, alignBar, pageLineBar, stepBar } from '../../../shared/reviewOverlay';
 import { drawRangeByPosition } from '../score/drawRange';
 import { useSettingsStore } from '../../store/useSettingsStore';
@@ -897,26 +897,36 @@ function PieceReview({ slug, onBack }: { slug: string; onBack: () => void }) {
 
   // One save at a time (a held Enter or Enter-then-click would save the rest twice).
   const savingRef = useRef(false);
-  const submitMarks = async () => {
-    if (!sys || savingRef.current) return;
+  /** True once every circle is saved. */
+  const submitMarks = async (): Promise<boolean> => {
+    if (!sys || savingRef.current) return false;
+    const saved = new Set<number>();
     savingRef.current = true;
     setNotice('');
     try {
       for (const { key } of pending) {
         // Read it fresh: leaving the line drops what's left, and a note may have been typed meanwhile.
         const pm = pendingRef.current.find((q) => q.key === key);
-        if (!pm) return;
+        if (!pm) return false;
         const p = await append({
           kind: 'mark', system: sys.index, measure: pm.measure, staff: pm.staff,
           note: pm.note.trim(), circle: pm.circle, notes: pm.notes,
         });
-        if (!p) return; // the error shows; what's left stays pending
+        if (!p) return false; // the error shows; what's left stays pending
+        saved.add(key);
         setPending((list) => list.filter((q) => q.key !== key));
       }
+      return pendingRef.current.every((q) => saved.has(q.key)); // one may have been drawn meanwhile
     } finally {
       savingRef.current = false;
     }
   };
+  // #8698: leaving for the Score tab drops unsaved circles, so it asks first.
+  const [askLeave, setAskLeave] = useState(false);
+  useEffect(() => {
+    if (!pending.length) setAskLeave(false);
+  }, [pending.length]);
+  const playInScore = () => useTutorStore.getState().requestPiece(`file:${scoreFile}`, false);
   const dropLast = () => {
     const last = pending[pending.length - 1];
     if (!last) return;
@@ -1046,7 +1056,7 @@ function PieceReview({ slug, onBack }: { slug: string; onBack: () => void }) {
           <button title="Open this piece in the Score tab, ready to play."
             data-testid="review-play"
             onMouseDown={(e) => e.preventDefault()}
-            onClick={() => useTutorStore.getState().requestPiece(`file:${scoreFile}`, false)}
+            onClick={() => (unsavedCircles(pending.length) ? setAskLeave(true) : playInScore())}
             className="rounded bg-gray-800 px-3 py-1 text-sm hover:bg-gray-700"
           >
             Play it in Score
@@ -1061,6 +1071,34 @@ function PieceReview({ slug, onBack }: { slug: string; onBack: () => void }) {
           </span>
         )}
       </div>
+      {askLeave && pending.length > 0 && (
+        <div className="mb-3 flex flex-wrap items-center gap-2 rounded bg-gray-900 p-3" data-testid="review-leave">
+          <span className="text-sm text-amber-300">{unsavedCircles(pending.length)}</span>
+          <button title="Save what you circled, then open this piece in the Score tab."
+            data-testid="review-leave-save"
+            onClick={() => void submitMarks().then((ok) => ok && playInScore())}
+            disabled={busy}
+            className="rounded bg-green-700 px-3 py-1 text-sm hover:bg-green-600 disabled:opacity-40"
+          >
+            Save and play
+          </button>
+          <button title="Open this piece in the Score tab without saving what you circled."
+            data-testid="review-leave-drop"
+            onClick={playInScore}
+            disabled={busy}
+            className="rounded bg-gray-800 px-3 py-1 text-sm hover:bg-gray-700 disabled:opacity-40"
+          >
+            Play without saving
+          </button>
+          <button title="Stay on this page and keep your circles."
+            data-testid="review-leave-stay"
+            onClick={() => setAskLeave(false)}
+            className="rounded bg-gray-800 px-3 py-1 text-sm hover:bg-gray-700"
+          >
+            Stay here
+          </button>
+        </div>
+      )}
       {state.externalChange && (
         <p className="mb-3 text-sm text-amber-400">
           The score changed since you last went through it; step through it again to verify.

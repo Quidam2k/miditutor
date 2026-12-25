@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { BarSpan, NoteBox, barsUnder, describeNotes, markNotes, notesInCircle, notesInShare } from '../src/shared/reviewCircle';
+import { BarSpan, NoteBox, barsUnder, describeNotes, markNotes, notesInCircle, notesInShare, unsavedCircles } from '../src/shared/reviewCircle';
 
 const bars: BarSpan[] = [
   { measure: 10, x0: 0, x1: 100 },
@@ -68,5 +68,15 @@ describe('markNotes / describeNotes', () => {
 
   it('nothing circled describes as nothing', () => {
     expect(describeNotes([])).toBe('');
+  });
+});
+
+describe('unsavedCircles (#8698)', () => {
+  it('asks nothing with no unsaved circles, so the button goes straight to the Score tab', () => {
+    expect(unsavedCircles(0)).toBeNull();
+  });
+  it('says how many are unsaved', () => {
+    expect(unsavedCircles(1)).toBe("1 circle isn't saved yet.");
+    expect(unsavedCircles(3)).toBe("3 circles aren't saved yet.");
   });
 });

@@ -80,3 +80,9 @@ export function describeNotes(notes: MarkNote[]): string {
   }
   return groups.map((g) => `${g.names.join(' ')} (${beatWord(g.beat)})`).join(', ');
 }
+
+/** What to ask before leaving with circles he hasn't saved (#8698); null when there are none. */
+export function unsavedCircles(count: number): string | null {
+  if (count <= 0) return null;
+  return count === 1 ? "1 circle isn't saved yet." : `${count} circles aren't saved yet.`;
+}
