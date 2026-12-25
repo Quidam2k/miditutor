@@ -424,3 +424,22 @@ def test_a_split_bar_keeps_his_marks_in_both_halves():
 
     root = omr_fix.apply_edits(_root(text), [{"op": "split_measure", "measure": 1, "first": half("C5"), "second": half("D5")}])
     assert _his_marks(ET.tostring(root, encoding="unicode")) == [("C", "3", "hold"), ("D", "3", "hold")]
+
+
+def test_a_rebuilt_bar_brackets_its_triplets_and_keeps_the_fingering_beside_the_bracket():
+    text = HEADER + _measure(1, _note("C5", 1, 1) + _note("D5", 1, 1) + _note("E5", 2, 1), _note("C3", 4, 2), first=True) + FOOTER
+    text = text.replace("<divisions>2</divisions>", "<divisions>6</divisions>")
+    root = _root(text)
+    first = next(n for n in root.iter("note") if n.findtext("pitch/step") == "C")
+    notations = ET.SubElement(first, "notations")
+    ET.SubElement(ET.SubElement(notations, "technical"), "fingering").text = "2"
+    third = lambda *names: [{"dur": "1/3", "notes": [n]} for n in names]
+    staves = {"1": {"1": third("C5", "D5", "E5") + [{"dur": "1/3", "notes": ["F5"]}, {"dur": "2/3", "notes": ["G5"]}]
+                    + [{"dur": "2/3", "notes": [n]} for n in ("A5", "B5", "C6")]},
+              "2": {"5": [{"dur": "1/2", "notes": ["C3"]}] * 8}}
+    out = omr_fix.apply_edits(root, [{"op": "replace_measure", "measure": 1, "staves": staves}])
+    brackets = [(n.findtext("pitch/step") + n.findtext("pitch/octave"), t.get("type")) for n in out.iter("note") for t in n.iter("tuplet")]
+    assert brackets == [("C5", "start"), ("E5", "stop"), ("F5", "start"), ("G5", "stop"), ("A5", "start"), ("C6", "stop")]
+    c5 = next(n for n in out.iter("note") if n.findtext("pitch/step") == "C")
+    # One <notations>: the app reads only the first, so a second would hide the finger number.
+    assert len(c5.findall("notations")) == 1 and c5.findtext("notations/technical/fingering") == "2"

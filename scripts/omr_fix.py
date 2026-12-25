@@ -281,6 +281,27 @@ def _carry_marks(root, old, *measures):
                 note.insert(index, child)
 
 
+def _bracket_triplets(measure):
+    """Give each written-out triplet of a rebuilt bar its bracket: without one the app draws no 3 and breaks the beam."""
+    lanes = {}
+    for note in _children(measure, "note"):
+        if _child(note, "grace") is None and _child(note, "chord") is None:
+            lanes.setdefault((_text(note, "staff", "1"), _text(note, "voice", "1")), []).append(note)
+    values = dict(VALUES)
+    for notes in lanes.values():
+        group, held = [], Fraction(0)
+        for note in notes:
+            if _child(note, "time-modification") is None:
+                group, held = [], Fraction(0)
+                continue
+            group.append(note)
+            held += values[_text(note, "type")]
+            if held.numerator % 3 == 0:  # three of one value, or a mix that comes out even
+                for end, kind in ((group[0], "start"), (group[-1], "stop")):
+                    _subelement(_put(end, "notations"), "tuplet", type=kind)
+                group, held = [], Fraction(0)
+
+
 def _rows(root, measure):
     """Recompute onsets from the edited stream, including backup and forward."""
     divisions_el = _inherited(root, measure, "divisions", include=False)
@@ -912,6 +933,8 @@ def apply_edits(root, edits, log=lambda message: None):
     for measure, rebuilt in resign.items():
         if any(measure is m for part in _children(root, "part") for m in part):
             _write_signs(root, measure, rebuilt)
+            if rebuilt:
+                _bracket_triplets(measure)
     source_bars = [m for part in _children(source, "part") for m in _children(part, "measure")]
     for index, bar in enumerate(original):
         gone = bar not in list(parents[bar])
