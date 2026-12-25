@@ -1,7 +1,13 @@
 """Apply reviewed repairs to one MusicXML score.
 
 Ops: set_time, set_key, delete_measure, replace_measure, split_measure, transpose_note,
-delete_note, move_staff, add_tie, drop_tuplet, fit_pickup_rest. Measure references are original, one-based positions.
+delete_note, move_staff, add_tie, drop_tuplet, fit_pickup_rest, drop_sign. Measure references are original, one-based positions.
+drop_sign (#8699): {"op": "drop_sign", "measure": 27, "staff": 1, "pitch": "Eb5", "nth": 2} removes the
+sharp, flat or natural sign printed at the nth note of that pitch (left out: at every one that can spare
+it). The pitch never changes, and a sign the note needs is refused.
+In replace_measure, {"rest": true, "dur": "2", "hidden": true} keeps the time without drawing a rest,
+where the page leaves a second voice empty.
+A rebuilt or transposed note gets a sign only where the reader needs one (sign_needs in annotate_scan.py).
 add_tie (#5085): {"op": "add_tie", "measure": 5, "staff": 1, "pitch": "C5", "nth": 3, "to_measure": 6}
 ties the nth (default 1) note of that pitch in the measure to the next note of the same pitch: the first
 one in to_measure, or when to_measure is left out the next one in the same measure.
@@ -26,16 +32,15 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from annotate_scan import (
     Score, DOCTYPE_RE, _child, _children, _document_text, _name,
     _note_pitch, _pitch_label, _read_pitch, _subelement, _tag, _text,
-    NOTE_ORDER, NOTE_RANKS, _tie_end,
+    NOTE_ORDER, NOTE_RANKS, _tie_end, ACCIDENTALS, sign_needs,
 )
 
 ATTRIBUTE_ORDER = "footnote level divisions key time staves part-symbol instruments clef staff-details transpose directive measure-style"
-ACCIDENTALS = {1: "sharp", -1: "flat", 2: "double-sharp", -2: "flat-flat"}
 VALUES = [("whole", Fraction(4)), ("half", Fraction(2)), ("quarter", Fraction(1)),
           ("eighth", Fraction(1, 2)), ("16th", Fraction(1, 4)),
           ("32nd", Fraction(1, 8)), ("64th", Fraction(1, 16))]
 OPS = {"set_time", "set_key", "delete_measure", "replace_measure", "split_measure",
-       "transpose_note", "delete_note", "move_staff", "add_tie", "drop_tuplet", "fit_pickup_rest"}
+       "transpose_note", "delete_note", "move_staff", "add_tie", "drop_tuplet", "fit_pickup_rest", "drop_sign"}
 
 
 def _positive(value, label):
@@ -115,8 +120,6 @@ def _set_pitch(note, value):
     _subelement(pitch, "octave", octave)
     for accidental in _children(note, "accidental"):
         note.remove(accidental)
-    if alter:
-        _put(note, "accidental", ACCIDENTALS[alter])
 
 
 def _transposed(value, semitones):
@@ -173,6 +176,8 @@ def _fill(measure, staves, divisions):
                 raise ValueError("event must contain either rest:true or a nonempty notes list")
             for index, pitch in enumerate([None] if rest else pitches):
                 note = ET.Element(_tag(measure, "note"))
+                if rest and event.get("hidden") is True:
+                    note.set("print-object", "no")
                 if index:
                     _subelement(note, "chord")
                 if rest:
@@ -189,8 +194,6 @@ def _fill(measure, staves, divisions):
                 _subelement(note, "type", kind)
                 if dotted:
                     _subelement(note, "dot")
-                if not rest and value[1]:
-                    _subelement(note, "accidental", ACCIDENTALS[value[1]])
                 if triplet:
                     modification = _subelement(note, "time-modification")
                     _subelement(modification, "actual-notes", 3)
@@ -211,28 +214,54 @@ def _fill(measure, staves, divisions):
 CARRIED = ("tie", "notations", "lyric", "play")
 
 
-def _pitched(*measures):
-    """Non-grace pitched notes by staff, in document order."""
-    lanes = {}
-    for note in (note for measure in measures for note in _children(measure, "note")):
-        pitch = _note_pitch(note)
-        if _child(note, "grace") is None and pitch is not None:
-            lanes.setdefault(_text(note, "staff", "1"), []).append((pitch, note))
-    return lanes
+def _pitched(root, *measures):
+    """Non-grace notes as {(staff, pitch): [(onset, note)]} in time order, the bars laid end to end."""
+    lanes, offset = {}, Fraction(0)
+    for measure in measures:
+        try:
+            rows = [(note, onset) for note, _, _, onset in _rows(root, measure)]
+            divisions = _divisions(_inherited(root, measure, "divisions"))
+            length = max((onset + Fraction(_text(note, "duration", "0")) / divisions for note, onset in rows),
+                         default=Fraction(0))
+        except ValueError:  # a bar that can't be timed: file order is all there is
+            rows = [(note, Fraction(i, 1000)) for i, note in enumerate(_children(measure, "note"))]
+            length = Fraction(1)
+        for note, onset in rows:
+            pitch = _note_pitch(note)
+            if _child(note, "grace") is None and pitch is not None:
+                lanes.setdefault((_text(note, "staff", "1"), pitch), []).append((offset + onset, note))
+        offset += length
+    return {key: sorted(notes, key=lambda item: item[0]) for key, notes in lanes.items()}
 
 
-def _carry_marks(old, *measures):
-    """Give each rebuilt note the ties, fingering, slurs, lyrics and his tie marks of the old note it replaces.
+def _pairs(old, new):
+    """Which old note each rebuilt note of one pitch replaces, as [(old, new)]; both lists are (onset, note).
 
-    Notes pair up per staff in order by pitch, so a rhythm-only fix keeps the marks (#9664)."""
-    for staff, notes in _pitched(*measures).items():
-        previous, start = old.get(staff, []), 0
-        for pitch, note in notes:
-            match = next((i for i in range(start, len(previous)) if previous[i][0] == pitch), None)
-            if match is None:
-                continue
-            start = match + 1
-            for child in previous[match][1]:
+    Pairs never cross. Same number of notes: first with first, so a rhythm fix keeps the marks (#9664).
+    Otherwise a note was added or taken out: the one left over is whichever leaves most of the others at
+    their old place, then nearest to it (#8699)."""
+    short, long = sorted((old, new), key=len)
+    # best[k]: (cost, chosen indexes of long) for the short notes so far, their last one being long[k - 1] or earlier.
+    best = [((0, Fraction(0)), ())] * (len(long) + 1)
+    for n, (onset, _) in enumerate(short, 1):
+        row = [None] * (len(long) + 1)
+        for k in range(n, len(long) + 1):
+            (moved, far), chosen = best[k - 1]
+            gap = abs(long[k - 1][0] - onset)
+            row[k] = min(filter(None, (row[k - 1], ((moved + (gap > 0), far + gap), (*chosen, k - 1)))))
+        best = row
+    pairs = [(a[1], long[k][1]) for a, k in zip(short, best[-1][1])]
+    return pairs if short is old else [(b, a) for a, b in pairs]
+
+
+def _carry_marks(root, old, *measures):
+    """Give each rebuilt note the ties, fingering, slurs, lyrics and his tie marks of the old note it replaces."""
+    for key, notes in _pitched(root, *measures).items():
+        for before, note in _pairs(old.get(key, []), notes):
+            # A reminder natural the page printed; _write_signs drops it if the new bar repeats it.
+            if _text(before, "accidental") == "natural":
+                _put(note, "accidental", "natural")
+            for child in before:
                 if _name(child) not in CARRIED:
                     continue
                 child = deepcopy(child)
@@ -273,11 +302,82 @@ def _rows(root, measure):
                 continue
             if divisions is None:
                 raise ValueError("cannot determine onset: missing divisions")
-            duration = Fraction(_text(child, "duration")) / divisions
+            duration = Fraction(_text(child, "duration", "")) / divisions
             if duration < 0:
                 raise ValueError("negative duration in note stream")
             cursor += -duration if name == "backup" else duration
     return rows
+
+
+def _bar_signs(root, measure):
+    """sign_needs for every staff of the bar, as {note: (needed, spare)}."""
+    key = _inherited(root, measure, "key")
+    fifths = int(_text(key, "fifths", "0")) if key is not None else 0
+    staves = {}
+    for note, staff, _, onset in _rows(root, measure):
+        staves.setdefault(staff, []).append((onset, note))
+    return {note: (needed, spare) for notes in staves.values()
+            for note, needed, spare in sign_needs(notes, fifths)}
+
+
+def _write_signs(root, measure, rebuilt):
+    """Give each note the sign it needs; take a spare one only off a note this repair rebuilt."""
+    try:
+        signs = _bar_signs(root, measure)
+    except ValueError:
+        if rebuilt:
+            raise
+        return  # a bar that can't be timed still takes a one-note repair, as before
+    for note, (needed, spare) in signs.items():
+        if needed and _note_pitch(note)[1] in ACCIDENTALS:
+            _put(note, "accidental", ACCIDENTALS[_note_pitch(note)[1]])
+        elif spare and rebuilt:
+            note.remove(_child(note, "accidental"))
+
+
+def _forget_used_naturals(root, measure):
+    """Before a rebuild: a natural the old notes needed says nothing about the new ones; a reminder stays."""
+    try:
+        signs = _bar_signs(root, measure)
+    except ValueError:
+        return
+    for note, (needed, _) in signs.items():
+        if needed and _text(note, "accidental") == "natural":
+            note.remove(_child(note, "accidental"))
+
+
+def _drop_sign(root, measure, edit):
+    notes, signs = _same_pitch(measure, edit), _bar_signs(root, measure)
+    if "nth" in edit:
+        nth = _positive(edit["nth"], "nth")
+        if nth > len(notes):
+            raise ValueError(f"only {len(notes)} {edit['pitch']} on staff {edit['staff']}; nth {nth} asked")
+        notes = [notes[nth - 1]]
+    signed = [note for note in notes if _child(note, "accidental") is not None]
+    if not signed:
+        raise ValueError(f"no sign on {edit['pitch']}, staff {edit['staff']}")
+    spare = [note for note in signed if not signs[note][0]]
+    if not spare:
+        raise ValueError(f"{edit['pitch']} on staff {edit['staff']} needs its sign")
+    for note in spare:
+        note.remove(_child(note, "accidental"))
+    if any(needed and not signs[note][0] for note, (needed, _) in _bar_signs(root, measure).items()):
+        raise ValueError(f"a later {edit['pitch']} on staff {edit['staff']} relies on that sign")
+    return f"s{edit['staff']}: {len(spare)} sign(s) off {edit['pitch']}"
+
+
+def _hide_emptied_voices(measure, staff, emptied):
+    """A voice this repair left with only rests, beside one that still sounds: the page shows no rest there (#8699)."""
+    voices = {}
+    for note in _children(measure, "note"):
+        if _positive(_text(note, "staff", "1"), "staff") == staff:
+            voices.setdefault(_text(note, "voice", "1"), []).append(note)
+    silent = [notes for notes in voices.values()
+              if all(_child(n, "rest") is not None for n in notes)]
+    if len(silent) < len(voices):
+        for note in (n for notes in silent for n in notes):
+            if _text(note, "voice", "1") in emptied:
+                note.set("print-object", "no")
 
 
 def _edit_notes(measure, edit):
@@ -327,6 +427,7 @@ def _edit_notes(measure, edit):
                 action = "replaced with rest"
             details.append(f"{label}: {action}")
         details.reverse()
+        _hide_emptied_voices(measure, staff, {_text(note, "voice", "1") for note in matches})
     return f"s{staff}: " + "; ".join(details)
 
 
@@ -337,6 +438,17 @@ def _same_pitch(measure, edit):
     return [note for note in _children(measure, "note")
             if _child(note, "grace") is None and _note_pitch(note) == pitch
             and _positive(_text(note, "staff", "1"), "staff") == staff]
+
+
+def _drop_same_slur(start, stop):
+    """homr often reads a tie as a slur between the same two notes: with the tie added, both would be drawn."""
+    def slurs(note, kind):
+        return {s.get("number", "1"): (n, s) for n in _children(note, "notations")
+                for s in _children(n, "slur") if s.get("type") == kind}
+    opens, closes = slurs(start, "start"), slurs(stop, "stop")
+    for number in opens.keys() & closes.keys():
+        for notations, slur in (opens[number], closes[number]):
+            notations.remove(slur)
 
 
 def _add_tie(measure, target, edit):
@@ -354,6 +466,7 @@ def _add_tie(measure, target, edit):
         if not later:
             raise ValueError(f"no {edit['pitch']} on staff {edit['staff']} in to_measure")
         stop = later[0]
+    _drop_same_slur(start, stop)
     _tie_end(start, "start")
     _tie_end(stop, "stop")
     return f"{edit['pitch']} #{nth} tied to the next {edit['pitch']}"
@@ -536,7 +649,7 @@ def apply_edits(root, edits, log=lambda message: None):
         if first > last:
             raise ValueError(f"edit {index}: measure_from exceeds measure_to")
         resolved.append((edit, [(p, original[p - 1]) for p in range(first, last + 1)]))
-    structural = False
+    structural, resign = False, {}  # resign: measure -> True when its notes were rebuilt
     for index, (edit, references) in enumerate(resolved, 1):
         op = edit["op"]
         position, measure = references[0]
@@ -578,17 +691,20 @@ def apply_edits(root, edits, log=lambda message: None):
                 detail = "removed"
             elif op in {"replace_measure", "split_measure"}:
                 divisions = _divisions(_inherited(root, measure, "divisions"))
-                old = _pitched(measure)
+                _forget_used_naturals(root, measure)
+                old = _pitched(root, measure)
                 _fill(measure, edit["staves"] if op == "replace_measure"
                       else edit["first"]["staves"], divisions)
                 if op == "replace_measure":
-                    _carry_marks(old, measure)
+                    _carry_marks(root, old, measure)
                 if op == "split_measure":
                     second = ET.Element(_tag(measure, "measure"))
                     _fill(second, edit["second"]["staves"], divisions)
-                    _carry_marks(old, measure, second)
                     part.insert(list(part).index(measure) + 1, second)
+                    _carry_marks(root, old, measure, second)
                     structural = True
+                    resign[second] = True
+                resign[measure] = True
                 detail = "replaced" if op == "replace_measure" else "split into two measures"
             elif op == "drop_tuplet":
                 detail = _drop_tuplet(root, measure, edit)
@@ -599,11 +715,22 @@ def apply_edits(root, edits, log=lambda message: None):
                 if to is not None and not 1 <= _positive(to, "to_measure") <= len(original):
                     raise ValueError(f"to_measure outside 1..{len(original)}")
                 detail = _add_tie(measure, measure if to is None else original[int(to) - 1], edit)
+            elif op == "drop_sign":
+                if resign.get(measure):  # rebuilt just now: its spare signs go here
+                    _write_signs(root, measure, True)
+                    detail = "the rebuilt bar has only the signs it needs"
+                else:
+                    detail = _drop_sign(root, measure, edit)
             else:
                 detail = _edit_notes(measure, edit)
+                resign.setdefault(measure, False)
             log(f"[{op}] m{position}: {detail}")
         except (ValueError, TypeError, KeyError, ZeroDivisionError) as error:
             raise ValueError(f"edit {index} [{op}] m{position}: {error}") from error
+    # Last, so a sign follows the bar as it ended up: later edits to it, a new tie.
+    for measure, rebuilt in resign.items():
+        if any(measure is m for part in _children(root, "part") for m in part):
+            _write_signs(root, measure, rebuilt)
     if structural:
         measures = [m for part in _children(root, "part") for m in _children(part, "measure")]
         for position, measure in enumerate(measures, 1):

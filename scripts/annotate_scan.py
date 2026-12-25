@@ -410,6 +410,44 @@ def _add_fingering(note, text):
     return True
 
 
+ACCIDENTALS = {0: "natural", 1: "sharp", -1: "flat", 2: "double-sharp", -2: "flat-flat"}
+
+
+def sign_needs(notes, fifths):
+    """[(note, needed, spare)] for one staff of one bar (#8699). notes: (onset, <note>) in document order.
+
+    A sign holds for its line or space to the end of the bar. needed: the note is unreadable without
+    its own sign, so a sharp or flat of the key is needed again after a natural. spare: it has a sign
+    that only repeats one earlier in the bar, or a sharp or flat the key already gives. A natural that
+    comes first in its bar is never spare: the page prints those as reminders. A note tied over the
+    barline needs no sign, and the notes after it can't lean on it.
+    """
+    key = dict.fromkeys("FCGDAEB"[:max(fifths, 0)], 1) | dict.fromkeys("BEADGCF"[:max(-fifths, 0)], -1)
+    state, heard, result = {}, set(), []
+    # F and F-sharp struck together share a line: each needs its own sign.
+    struck = {}
+    for onset, note in notes:
+        step, alter, octave = _note_pitch(note) or (None, 0, None)
+        struck.setdefault((onset, step, octave), set()).add(alter)
+    for onset, note in sorted(notes, key=lambda item: item[0]):
+        pitch = _note_pitch(note)
+        if pitch is None:
+            continue
+        step, alter, octave = pitch
+        line, sign = (step, octave), _text(note, "accidental")
+        carried = line not in heard and any(
+            _name(e) in ("tie", "tied") and e.get("type") == "stop" for e in note.iter())
+        needed = not carried and (alter != state.get(line, key.get(step, 0))
+                                  or len(struck[(onset, step, octave)]) > 1)
+        spare = (not carried and not needed and sign == ACCIDENTALS.get(alter)
+                 and (line in state or alter != 0))
+        result.append((note, needed, spare))
+        heard.add(line)
+        if needed or sign:
+            state[line] = alter
+    return result
+
+
 def _tie_end(note, kind):
     """One <tie> and one <tied> of this type on the note, in schema order; a repeat is a no-op."""
     if not any(t.get("type") == kind for t in _children(note, "tie")):

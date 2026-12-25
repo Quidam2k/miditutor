@@ -10,6 +10,7 @@ line. Exit: 0 done, 2 bad input, 3 busy, 4 deferred by the load gate, 5 apply re
 This script never writes the events file; the app is its only writer.
 """
 import argparse
+from collections import Counter
 import contextlib
 from datetime import datetime, timezone
 from fractions import Fraction
@@ -43,7 +44,7 @@ MAX_CROP_WIDTH = 1800
 BRACKET_COLOR, BRACKET_THICK = (220, 30, 30), 6
 SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 ID_RE = re.compile(r"^[A-Za-z0-9-]{1,64}$")
-ALLOWED_OPS = {"replace_measure", "transpose_note", "delete_note", "set_time", "set_key", "move_staff"}
+ALLOWED_OPS = {"replace_measure", "transpose_note", "delete_note", "set_time", "set_key", "move_staff", "drop_sign"}
 STRUCTURAL_OPS = {"delete_measure", "split_measure"}
 SYSTEM_PROMPT = ("You compare a scanned bar of piano music with its transcription "
                  "and answer in JSON only.")
@@ -51,6 +52,8 @@ SYSTEM_PROMPT = ("You compare a scanned bar of piano music with its transcriptio
 OPS_TEXT = """Allowed edits (a JSON list; measure numbers are one-based positions):
 {"op":"replace_measure","measure":N,"staves":{"1":{"1":[EVENT,...]},"2":{"1":[...]}}}
   EVENT is {"notes":["C5","E5"],"dur":"1"} (a chord) or {"rest":true,"dur":"1/2"}.
+  Two voices on a staff: the upper notes (stems up) go in the lower-numbered voice. Where the page leaves
+  a voice empty and prints no rest, fill it with {"rest":true,"dur":"2","hidden":true}.
   Pitch = step, optional # or b (## or bb), octave; C4 is middle C.
   dur is a STRING fraction of quarter notes: "4" whole, "2" half, "1" quarter, "1/2" eighth,
   "1/4" 16th, "3/2" dotted quarter, "1/3" eighth-triplet.
@@ -59,6 +62,8 @@ OPS_TEXT = """Allowed edits (a JSON list; measure numbers are one-based position
 {"op":"set_time","measure":N,"beats":3,"beat_type":4}
 {"op":"set_key","measure":N,"fifths":-1}
 {"op":"move_staff","measure_from":N,"measure_to":N,"from_staff":1,"to_staff":2,"voice":V}
+{"op":"drop_sign","measure":N,"staff":S,"pitch":"Eb5","nth":2}
+  removes only the printed sharp, flat or natural sign at the nth note of that pitch; the pitch stays.
 ("voice" is optional.) Do not use delete_measure or split_measure."""
 
 
@@ -279,6 +284,8 @@ def measure_listing(score, position):
             last_staff = lane[0]
             if _child(element, "rest") is not None:
                 last_event = {"rest": True, "dur": str(length)}
+                if element.get("print-object") == "no":
+                    last_event["hidden"] = True
             elif label:
                 last_event = {"notes": [label], "dur": str(length)}
             else:
@@ -408,6 +415,19 @@ def describe_notes(notes):
                      for n in notes if isinstance(n, dict))
 
 
+def printed_signs(score, position):
+    """The sharps, flats and naturals the bar shows, e.g. "flat on Eb5 #2 (staff 1)"; #2 is drop_sign's nth."""
+    seen, signs = Counter(), []
+    for note in _children(_part_measures(score)[position - 1], "note"):
+        if _child(note, "grace") is not None or _pitch_str(note) is None:
+            continue
+        where = (_pitch_str(note), _text(note, "staff", "1"))
+        seen[where] += 1
+        if _text(note, "accidental"):
+            signs.append(f"{_text(note, 'accidental')} on {where[0]} #{seen[where]} (staff {where[1]})")
+    return signs
+
+
 def build_prompt(score, target, listings, note, rejections, earlier, circled=None):
     """The stdin prompt for the model. circled: the notes he circled in the target bar, if any."""
     here = listings[target]
@@ -422,6 +442,8 @@ def build_prompt(score, target, listings, note, rejections, earlier, circled=Non
         label = "TARGET bar" if position == target else "context bar"
         lines.append(f"{label}, measure {position}: {json.dumps(listings[position])}")
     lines += ["", f"Todd's note on this mark: {note or '(none)'}"]
+    signs = printed_signs(score, target)
+    lines.append(f"Signs the transcription prints in the target bar: {', '.join(signs) or 'none'}.")
     if circled:
         lines.append(f"He circled these notes of the target bar: {describe_notes(circled)}. Look at those "
                      "first; the red circle on the scan (when there is one) shows where. Change other notes "
@@ -437,6 +459,11 @@ def build_prompt(score, target, listings, note, rejections, earlier, circled=Non
         f"- Change only measure position {target}; use exactly {target} as the measure in every edit.",
         "- Prefer the smallest edit (transpose_note or delete_note) over replace_measure.",
         "- With replace_measure, give every staff and voice of the bar.",
+        "- A sharp, flat or natural holds for its line or space to the end of the bar: a later note there "
+        "keeps it with no sign of its own. Notes in the transcription are written at sounding pitch.",
+        '- When he writes "extra flat" or "extra sharp", first consider that only the sign is extra: use '
+        "drop_sign, and never change the pitch for that reason alone.",
+        "- On a song with a singer's staff above the two piano staves, compare the piano staves only.",
         "- If the bar already matches the scan, say so (verdict \"correct\", no edits).",
         "", "Answer with ONLY a JSON object, no other text:",
         '{"verdict": "fix" | "correct" | "unsure", "explanation": "<one or two plain sentences '
@@ -486,7 +513,9 @@ def validate(score_path, edits, target):
     finally:
         candidate.unlink(missing_ok=True)
     before = {(f["measure"], f["staff"], f["check"]) for f in _bar_flags(score_path, target)}
-    added = [f for f in after if (f["measure"], f["staff"], f["check"]) not in before]
+    # short_voice is wrong about 1 time in 5: a dot for his eye, never a reason to refuse a fix (#8699).
+    added = [f for f in after if (f["measure"], f["staff"], f["check"]) not in before
+             and f["check"] != "short_voice"]
     if added:
         raise ValueError(f"It would add a new problem in bar {added[0]['measure']}: "
                          f"{added[0]['check'].replace('_', ' ')}.")
