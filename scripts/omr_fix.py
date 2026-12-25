@@ -316,8 +316,19 @@ def _bar_signs(root, measure):
     staves = {}
     for note, staff, _, onset in _rows(root, measure):
         staves.setdefault(staff, []).append((onset, note))
-    return {note: (needed, spare) for notes in staves.values()
-            for note, needed, spare in sign_needs(notes, fifths)}
+    return {note: (needed, spare) for staff, notes in staves.items()
+            for note, needed, spare in sign_needs(notes, fifths, _tied_out(root, measure, staff))}
+
+
+def _tied_out(root, measure, staff):
+    """The pitches the bar before ties into this one: a note moved off its tie leaves the set."""
+    measures = next(ms for ms in (list(_children(part, "measure")) for part in _children(root, "part")) if measure in ms)
+    index = measures.index(measure)
+    last = {}  # the last note of each pitch: an earlier one's tie ends inside the bar
+    for note, where, _, _ in sorted(_rows(root, measures[index - 1]), key=lambda row: row[3]) if index else ():
+        if where == staff:
+            last[_note_pitch(note)] = any(_name(e) in ("tie", "tied") and e.get("type") == "start" for e in note.iter())
+    return {pitch for pitch, tied in last.items() if tied}
 
 
 def _write_signs(root, measure, rebuilt):
@@ -346,13 +357,19 @@ def _forget_used_naturals(root, measure):
             note.remove(_child(note, "accidental"))
 
 
-def _drop_sign(root, measure, edit):
-    notes, signs = _same_pitch(measure, edit), _bar_signs(root, measure)
+def _sign_targets(measure, edit):
+    """The notes a drop_sign names: every one of its pitch, or the nth."""
+    notes = _same_pitch(measure, edit)
     if "nth" in edit:
         nth = _positive(edit["nth"], "nth")
         if nth > len(notes):
             raise ValueError(f"only {len(notes)} {edit['pitch']} on staff {edit['staff']}; nth {nth} asked")
         notes = [notes[nth - 1]]
+    return notes
+
+
+def _drop_sign(root, measure, edit):
+    notes, signs = _sign_targets(measure, edit), _bar_signs(root, measure)
     signed = [note for note in notes if _child(note, "accidental") is not None]
     if not signed:
         raise ValueError(f"no sign on {edit['pitch']}, staff {edit['staff']}")
@@ -361,7 +378,7 @@ def _drop_sign(root, measure, edit):
         raise ValueError(f"{edit['pitch']} on staff {edit['staff']} needs its sign")
     for note in spare:
         note.remove(_child(note, "accidental"))
-    if any(needed and not signs[note][0] for note, (needed, _) in _bar_signs(root, measure).items()):
+    if any(needed and not signs[note][0] and _child(note, "accidental") is None for note, (needed, _) in _bar_signs(root, measure).items()):
         raise ValueError(f"a later {edit['pitch']} on staff {edit['staff']} relies on that sign")
     return f"s{edit['staff']}: {len(spare)} sign(s) off {edit['pitch']}"
 
@@ -440,13 +457,16 @@ def _same_pitch(measure, edit):
             and _positive(_text(note, "staff", "1"), "staff") == staff]
 
 
-def _drop_same_slur(start, stop):
-    """homr often reads a tie as a slur between the same two notes: with the tie added, both would be drawn."""
+def _drop_same_slur(start, stop, between):
+    """homr often reads a tie as a slur between the same two notes: with the tie added, both would be drawn.
+
+    between: the voice's notes from one to the other. A slur that ends or starts there isn't theirs."""
     def slurs(note, kind):
         return {s.get("number", "1"): (n, s) for n in _children(note, "notations")
                 for s in _children(n, "slur") if s.get("type") == kind}
     opens, closes = slurs(start, "start"), slurs(stop, "stop")
-    for number in opens.keys() & closes.keys():
+    others = {number for note in between for kind in ("start", "stop") for number in slurs(note, kind)}
+    for number in opens.keys() & closes.keys() - others:
         for notations, slur in (opens[number], closes[number]):
             notations.remove(slur)
 
@@ -466,7 +486,9 @@ def _add_tie(measure, target, edit):
         if not later:
             raise ValueError(f"no {edit['pitch']} on staff {edit['staff']} in to_measure")
         stop = later[0]
-    _drop_same_slur(start, stop)
+    lane = [note for m in ([measure] if target is measure else [measure, target]) for note in _children(m, "note")
+            if note is stop or all(_text(note, k, "1") == _text(start, k, "1") for k in ("staff", "voice"))]
+    _drop_same_slur(start, stop, lane[lane.index(start) + 1:lane.index(stop)])
     _tie_end(start, "start")
     _tie_end(stop, "stop")
     return f"{edit['pitch']} #{nth} tied to the next {edit['pitch']}"
@@ -659,6 +681,8 @@ def apply_edits(root, edits, log=lambda message: None):
             part = parents[measure]
             if op == "move_staff":
                 _move(root, references, edit, log)
+                for _, moved in references:  # a sign holds for one staff only
+                    resign.setdefault(moved, False)
                 continue
             if op == "set_time":
                 beats = _positive(edit["beats"], "beats")
@@ -718,7 +742,11 @@ def apply_edits(root, edits, log=lambda message: None):
             elif op == "drop_sign":
                 if resign.get(measure):  # rebuilt just now: its spare signs go here
                     _write_signs(root, measure, True)
+                    signs = _bar_signs(root, measure)
                     detail = "the rebuilt bar has only the signs it needs"
+                    # What is left and not needed is a reminder natural: it goes only when asked for.
+                    if any(_child(n, "accidental") is not None and not signs[n][0] for n in _sign_targets(measure, edit)):
+                        detail = _drop_sign(root, measure, edit)
                 else:
                     detail = _drop_sign(root, measure, edit)
             else:

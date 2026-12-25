@@ -413,14 +413,15 @@ def _add_fingering(note, text):
 ACCIDENTALS = {0: "natural", 1: "sharp", -1: "flat", 2: "double-sharp", -2: "flat-flat"}
 
 
-def sign_needs(notes, fifths):
+def sign_needs(notes, fifths, tied_in=None):
     """[(note, needed, spare)] for one staff of one bar (#8699). notes: (onset, <note>) in document order.
 
     A sign holds for its line or space to the end of the bar. needed: the note is unreadable without
     its own sign, so a sharp or flat of the key is needed again after a natural. spare: it has a sign
     that only repeats one earlier in the bar, or a sharp or flat the key already gives. A natural that
     comes first in its bar is never spare: the page prints those as reminders. A note tied over the
-    barline needs no sign, and the notes after it can't lean on it.
+    barline needs no sign, and the notes after it can't lean on it. tied_in: the pitches the bar before ties
+    into this one; left out, a note's own tie mark is believed.
     """
     key = dict.fromkeys("FCGDAEB"[:max(fifths, 0)], 1) | dict.fromkeys("BEADGCF"[:max(-fifths, 0)], -1)
     state, heard, result = {}, set(), []
@@ -435,7 +436,7 @@ def sign_needs(notes, fifths):
             continue
         step, alter, octave = pitch
         line, sign = (step, octave), _text(note, "accidental")
-        carried = line not in heard and any(
+        carried = line not in heard and (tied_in is None or pitch in tied_in) and any(
             _name(e) in ("tie", "tied") and e.get("type") == "stop" for e in note.iter())
         needed = not carried and (alter != state.get(line, key.get(step, 0))
                                   or len(struck[(onset, step, octave)]) > 1)

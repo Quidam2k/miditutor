@@ -513,9 +513,12 @@ def validate(score_path, edits, target):
     finally:
         candidate.unlink(missing_ok=True)
     before = {(f["measure"], f["staff"], f["check"]) for f in _bar_flags(score_path, target)}
-    # short_voice is wrong about 1 time in 5: a dot for his eye, never a reason to refuse a fix (#8699).
+    # Dots for his eye, never a reason to refuse a fix (#8699, #8704): short_voice is wrong about 1 time in 5, and
+    # a sharp put on the first note makes the printed one after it look extra. After a key change, extra signs
+    # say the key is wrong.
+    dots = {"short_voice"} | ({"extra_sign"} if all(edit["op"] != "set_key" for edit in edits) else set())
     added = [f for f in after if (f["measure"], f["staff"], f["check"]) not in before
-             and f["check"] != "short_voice"]
+             and f["check"] not in dots]
     if added:
         raise ValueError(f"It would add a new problem in bar {added[0]['measure']}: "
                          f"{added[0]['check'].replace('_', ' ')}.")

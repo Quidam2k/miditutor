@@ -286,3 +286,70 @@ def test_the_proposer_sees_hidden_rests_and_a_short_voice_does_not_refuse_its_fi
     edit = {"op": "replace_measure", "measure": 2, "staves": {"1": {**lane, "2": lane["2"][:1]}}}
     after = review_queue.validate(path, [edit], 2)[3]
     assert [f["check"] for f in after] == ["short_voice"]
+
+
+# ---- faults the second reader found in #8699 (#8704)
+
+def transpose(pitch, semitones, bar=1):
+    return {"op": "transpose_note", "measure": bar, "staff": 1, "pitch": pitch, "semitones": semitones}
+
+
+def test_a_note_moved_off_its_tie_gets_its_sign():
+    before = score(note("C5", 8, tie="start"), note("C5", 8, tie="stop"))
+    assert signs(omr_fix.apply_edits(before, [transpose("C5", 1, bar=2)]), 2) == ["sharp"]
+    both = omr_fix.apply_edits(before, [transpose("C5", 1), transpose("C5", 1, bar=2)])
+    assert signs(both) + signs(both, 2) == ["sharp", None]  # the tie holds: no second sign
+
+
+def test_a_note_moved_to_the_other_staff_takes_its_sign_along():
+    before = score(note("Eb5", 4, "flat") + note("Eb5", 4, voice=2))
+    move = {"op": "move_staff", "measure_from": 1, "measure_to": 1, "from_staff": 1, "to_staff": 2, "voice": 2}
+    assert signs(omr_fix.apply_edits(before, [move])) == ["flat", "flat"]
+
+
+def test_a_right_fix_is_not_refused_for_making_a_printed_sign_look_extra(tmp_path):
+    path = tmp_path / "piece.musicxml"
+    path.write_bytes(ET.tostring(score(note("C5", 4) + note("C#5", 4, "sharp"))))
+    data, *_ = review_queue.validate(path, [transpose("C5", 1)], 1)
+    assert signs(ET.fromstring(data)) == ["sharp", "sharp"]
+
+
+def test_a_sign_can_go_when_the_next_note_prints_its_own():
+    before = score(note("Eb5", 8, "flat", "start"), note("Eb5", 4, "flat", "stop") + note("Eb5", 4, "flat"))
+    edit = {"op": "drop_sign", "measure": 2, "staff": 1, "pitch": "Eb5", "nth": 1}
+    assert signs(omr_fix.apply_edits(before, [edit]), 2) == [None, "flat"]
+
+
+def test_drop_sign_takes_a_reminder_natural_off_a_rebuilt_bar():
+    before = score(note("E5", 8, "natural"))
+    drop = {"op": "drop_sign", "measure": 1, "staff": 1, "pitch": "E5"}
+    assert signs(omr_fix.apply_edits(before, [replace("E5", dur="4")])) == ["natural"]
+    assert signs(omr_fix.apply_edits(before, [replace("E5", dur="4"), drop])) == [None]
+
+
+def slurred(xml, *kinds):
+    marks = "".join(f'<slur type="{kind}" number="1"/>' for kind in kinds)
+    return xml.replace("</note>", f"<notations>{marks}</notations></note>")
+
+
+@pytest.mark.parametrize("middle, kept", [
+    ([slurred(note("D4"), "stop"), slurred(note("E4"), "start")], 4),  # two slurs, C-D and E-C: neither is the tie
+    ([note("D4"), note("E4")], 0),                                     # one slur, C to C: the misread tie
+])
+def test_a_new_tie_only_replaces_the_slur_between_its_own_two_notes(middle, kept):
+    before = score(slurred(note("C4"), "start") + "".join(middle) + slurred(note("C4"), "stop"))
+    after = omr_fix.apply_edits(before, [{"op": "add_tie", "measure": 1, "staff": 1, "pitch": "C4"}])
+    assert len(list(after.iter("slur"))) == kept
+
+
+def test_a_tie_that_ends_inside_the_bar_before_carries_nothing_over():
+    first = note("C#5", 2, "sharp", "start") + note("C#5", 2, tie="stop") + note("C5", 4, "natural", "start")
+    after = omr_fix.apply_edits(score(first, note("C5", 8, tie="stop")), [transpose("C5", 1, bar=2)])
+    assert signs(after, 2) == ["sharp"]
+
+
+def test_extra_signs_after_a_key_change_still_refuse_it(tmp_path):
+    path = tmp_path / "piece.musicxml"
+    path.write_bytes(ET.tostring(score(note("Eb5", 8, "flat"))))
+    with pytest.raises(ValueError, match="extra sign"):
+        review_queue.validate(path, [{"op": "set_key", "measure": 1, "fifths": -3}], 1)
