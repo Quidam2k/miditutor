@@ -1,7 +1,7 @@
 """Apply reviewed repairs to one MusicXML score.
 
 Ops: set_time, set_key, delete_measure, replace_measure, split_measure, transpose_note,
-delete_note, move_staff, add_tie, drop_tuplet, fit_pickup_rest, drop_sign. Measure references are original, one-based positions.
+delete_note, move_staff, add_tie, drop_tuplet, fit_pickup_rest, drop_sign, retime. Measure references are original, one-based positions.
 drop_sign (#8699): {"op": "drop_sign", "measure": 27, "staff": 1, "pitch": "Eb5", "nth": 2} removes the
 sharp, flat or natural sign printed at the nth note of that pitch (left out: at every one that can spare
 it). The pitch never changes, and a sign the note needs is refused.
@@ -13,12 +13,16 @@ ties the nth (default 1) note of that pitch in the measure to the next note of t
 one in to_measure, or when to_measure is left out the next one in the same measure.
 fit_pickup_rest (#8380) shortens a resting hand's whole-bar rest in a pickup bar to the length of the
 notes beside it. Only rest durations change: no note, onset, bar number or bar count.
+retime (#8699): {"op": "retime", "measure": 8} puts right notes at the right time: it writes out made-up
+triplets and joins one line split over two voices, when exactly one way fills the bar. It refuses otherwise.
+After a set_time, list it for each bar the new time signature covers and that needs it.
 drop_tuplet restores written lengths and adjusts backups for one staff and optional voice.
 apply_edits returns a repaired copy; its input tree is never modified.
 """
 import argparse
 from copy import deepcopy
 from fractions import Fraction
+from itertools import combinations
 import json
 import os
 from pathlib import Path
@@ -40,7 +44,8 @@ VALUES = [("whole", Fraction(4)), ("half", Fraction(2)), ("quarter", Fraction(1)
           ("eighth", Fraction(1, 2)), ("16th", Fraction(1, 4)),
           ("32nd", Fraction(1, 8)), ("64th", Fraction(1, 16))]
 OPS = {"set_time", "set_key", "delete_measure", "replace_measure", "split_measure",
-       "transpose_note", "delete_note", "move_staff", "add_tie", "drop_tuplet", "fit_pickup_rest", "drop_sign"}
+       "transpose_note", "delete_note", "move_staff", "add_tie", "drop_tuplet", "fit_pickup_rest", "drop_sign",
+       "retime"}
 
 
 def _positive(value, label):
@@ -597,6 +602,131 @@ def _drop_tuplet(root, measure, edit):
     return "; ".join(details) or f"no matching triplet notes on staff {staff}"
 
 
+def _triplet_groups(line):
+    """The triplets of one line of events: a bracket's notes, or threes where no bracket says. A run that
+    doesn't come out in threes is one group, all or nothing: which note is the odd one would be a guess."""
+    runs, going = [], False
+    for event in line:
+        if _child(event[0], "time-modification") is None:
+            going = False
+            continue
+        marks = {e.get("type") for note in event for e in note.iter() if _name(e) == "tuplet"}
+        if not going or "start" in marks:
+            runs.append([])
+        runs[-1].append(event)
+        going = "stop" not in marks
+    groups = []
+    for run in runs:
+        size = len(run) if len(run) % 3 else 3
+        groups += [run[i:i + size] for i in range(0, len(run), size)]
+    return groups
+
+
+def _full_bar_readings(line, bar):
+    """Every choice of triplets to write out at full length that makes the line last exactly the bar."""
+    def held(events):
+        return sum(Fraction(_text(event[0], "duration")) for event in events)
+    groups = _triplet_groups(line)
+    if len(groups) > 12:
+        raise ValueError("too many triplets to try")
+    missing = bar - held(line)  # a triplet written out gains half of what it holds
+    return [chosen for size in range(len(groups) + 1) for chosen in combinations(groups, size)
+            if sum(held(group) for group in chosen) == 2 * missing]
+
+
+def _double_divisions(root, measure):
+    """Count the whole part in units half as long: nothing moves, and an odd length can now be halved."""
+    part = next(part for part in _children(root, "part") if measure in part)
+    for element in part.iter():
+        if _name(element) in ("divisions", "duration", "offset"):
+            element.text = str(Fraction(element.text) * 2)
+
+
+def _retime(root, measure):
+    """#8699: a bar whose notes are right but whose timing is not: made-up triplets, or one line split over
+    two voices. A voice that fills the bar stays; otherwise the staff's notes, in the file's left-to-right
+    order, are one line. Only a bar with exactly one such reading is changed, and never a pitch or a mark."""
+    divisions, time = (_inherited(root, measure, name) for name in ("divisions", "time"))
+    if time is None:
+        raise ValueError("missing time signature")
+    bar = _divisions(divisions) * _positive(_text(time, "beats"), "beats") * 4 / _positive(
+        _text(time, "beat-type"), "beat-type")
+    if bar.denominator != 1:
+        raise ValueError("the bar is not a whole number of divisions")
+    children = list(measure)
+    moving = [i for i, e in enumerate(children) if _name(e) in ("note", "backup", "forward", "harmony", "direction")]
+    if not _children(measure, "note"):
+        raise ValueError("no notes in this bar")
+    body = children[moving[0]:moving[-1] + 1]
+    before = {note: (onset, _text(note, "duration"), voice) for note, _, voice, onset in _rows(root, measure)}
+    staves, leading, trailing, waiting, previous, last = {}, {}, {}, [], None, None
+    for element in body:
+        name = _name(element)
+        if name in ("harmony", "direction"):
+            waiting.append(element)
+        elif name == "note":
+            if _child(element, "grace") is not None:
+                raise ValueError("a grace note: needs the scan")
+            triplet = _child(element, "time-modification")
+            if triplet is not None and (_text(triplet, "actual-notes"), _text(triplet, "normal-notes")) != ("3", "2"):
+                raise ValueError("a tuplet that is not a triplet: needs the scan")
+            place = _positive(_text(element, "staff", "1"), "staff"), before[element][2]
+            if _child(element, "chord") is None:
+                staves.setdefault(place[0], []).append([element])
+            elif previous == place:
+                staves[place[0]][-1].append(element)
+            else:
+                raise ValueError("a chord note apart from its chord")
+            leading[element], waiting, last = waiting, [], element
+        elif name == "backup":
+            if waiting and last is not None:  # it stands at the end of the line before, not at the start of the next
+                trailing[last], waiting = trailing.get(last, []) + waiting, []
+        else:
+            raise ValueError(f"<{name}> between the notes: needs the scan")
+        previous = place if name == "note" else None
+    lines, details = [], []
+    for staff, events in sorted(staves.items()):
+        voices = {}
+        for event in events:
+            voices.setdefault(before[event[0]][2], []).append(event)
+        own = [voices[voice] for voice in sorted(voices)]
+        readings = [_full_bar_readings(line, bar) for line in own]
+        if not all(readings) and len(own) > 1:
+            starts = [before[event[0]][0] for event in events]
+            if any(later < earlier for earlier, later in zip(starts, starts[1:])):
+                raise ValueError(f"staff {staff}: the file's order and its times disagree: needs the scan")
+            own, readings = [events], [_full_bar_readings(events, bar)]
+            for note in (note for event in events for note in event):
+                _put(note, "voice", min(voices))
+            details.append(f"staff {staff}: voices joined")
+        if not all(readings):
+            raise ValueError(f"staff {staff} does not fill the bar")
+        if any(len(reading) > 1 for reading in readings):
+            raise ValueError(f"staff {staff} fills the bar in more than one way: needs the scan")
+        for (chosen,) in readings:
+            if any(int(_text(event[0], "duration")) % 2 for group in chosen for event in group):
+                _double_divisions(root, measure)
+                bar *= 2
+            for group in chosen:
+                _restore_tuplet_notes([note for event in group for note in event], f"staff {staff}")
+            if chosen:
+                details.append(f"staff {staff}: {len(chosen)} triplet(s) written out")
+        lines += own
+    stream = []
+    for line in lines:
+        if stream:
+            backup = ET.Element(_tag(measure, "backup"))
+            _subelement(backup, "duration", bar)
+            stream.append(backup)
+        for note in (note for event in line for note in event):
+            stream += [*leading[note], note, *trailing.get(note, [])]
+    measure[moving[0]:moving[-1] + 1] = stream + waiting
+    after = {note: (onset, _text(note, "duration"), voice) for note, _, voice, onset in _rows(root, measure)}
+    if after == before:
+        raise ValueError("already in time")
+    return "; ".join(details) or "notes start where the voice puts them"
+
+
 def _fit_pickup_rest(measure):
     """#8380: each voice that is one lone rest longer than the bar's notes gets the notes' length.
 
@@ -754,6 +884,9 @@ def apply_edits(root, edits, log=lambda message: None):
                 detail = _drop_tuplet(root, measure, edit)
             elif op == "fit_pickup_rest":
                 detail = _fit_pickup_rest(measure)
+            elif op == "retime":
+                detail = _retime(root, measure)
+                resign.setdefault(measure, False)
             elif op == "add_tie":
                 to = edit.get("to_measure")
                 if to is not None and not 1 <= _positive(to, "to_measure") <= len(original):
