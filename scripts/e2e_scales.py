@@ -115,7 +115,17 @@ with sync_playwright() as p:
     names = [t.split()[0] for t in notes.all_inner_texts()]
     check(names[13] == "D#" and names[15] == "D#", "harmonic keeps the raised seventh", names)
 
+    page.get_by_test_id("octaves-1").click()
+    page.wait_for_timeout(200)
+    check(notes.count() == 15 and "one octave" in body.inner_text(), "#6294 one octave: 15 notes", notes.count())
+    check(finger_list() == mirrored([1, 2, 3, 1, 2, 3, 4, 5]), "#6294 one octave has its own fingering", finger_list())
+
     open_item("G major scale")
+    page.get_by_test_id("octaves-1").click()
+    page.wait_for_timeout(200)
+    check("JP-TEST" not in body.inner_text() and "Standard fingering" in body.inner_text(), "#6294 JP's two-octave fingering is not shown on one octave")
+    page.get_by_test_id("octaves-2").click()
+    page.wait_for_timeout(200)
     check("JP-TEST 123 1234" in body.inner_text(), "JP's written fingering shows")
     check("Standard fingering" not in body.inner_text() and fingers.count() == 0, "no numbers beside JP's")
     check(not key_labels(), "#5634 no numbers on keys beside JP's", key_labels())

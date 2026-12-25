@@ -12,6 +12,7 @@ import { ExerciseType } from '../types/exercise';
 import type { TrainerClef } from '../engine/NoteTrainer';
 import type { MissKind } from '../audio/missKinds';
 import type { PianoId } from '../audio/pianoPacks';
+import { thisCopy } from '../thisCopy';
 import type { SessionSnapshot } from '../components/score/sessionSnapshot';
 
 /** Strip = one long line of music, current beat centred (#5153); pages / scroll (#5137). */
@@ -388,9 +389,9 @@ export const useSettingsStore = create<SettingsState>()(
   ),
 );
 
-/** #6294: his choice, or this machine's default: silent keys and the built-in piano. */
-export const soundsKeys = (s: Pick<SettingsState, 'soundKeys'>) => s.soundKeys ?? false;
-export const pianoChoice = (s: Pick<SettingsState, 'pianoSound'>): PianoId => s.pianoSound ?? 'mac';
+/** #6294: his choice, or this machine's default: silent keys and the built-in piano, unless its copy.json says otherwise. */
+export const soundsKeys = (s: Pick<SettingsState, 'soundKeys'>) => s.soundKeys ?? thisCopy().soundKeys ?? false;
+export const pianoChoice = (s: Pick<SettingsState, 'pianoSound'>): PianoId => s.pianoSound ?? (thisCopy().piano as PianoId | undefined) ?? 'mac';
 
 /** A per-piece list by title (an own key only: a piece called "constructor" has none). */
 export function own<T>(all: Record<string, T[]>, title: string): T[] {

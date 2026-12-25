@@ -12,12 +12,15 @@ import type { PieceGroupRef } from '../../../shared/versions';
 import type { MixChoice } from '../../../shared/mix';
 import type { Homework } from '../../engine/Homework';
 import type { LessonNote } from '../../../shared/lessonNotebook';
+import type { CopyInfo } from '../../../shared/copyInfo';
 
 // Wires the renderer to the tutor API in the main process: every note that
 // goes through the store's single ingest path is reported up, and commands
 // from the personas (tasks, pieces, injected test notes) come back down.
 
 interface TutorBridge {
+  /** #6294: what this copy of the tutor is (copy.json beside the program). */
+  copy?: CopyInfo;
   note: (ev: unknown) => void;
   event?: (ev: unknown) => void;
   screen: (state: unknown) => void;

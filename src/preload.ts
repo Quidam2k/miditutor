@@ -2,10 +2,15 @@
 // renderer reports what is played and what is on screen; main sends commands
 // (tasks, pieces, injected notes) back. Nothing else is exposed.
 import { contextBridge, ipcRenderer, IpcRendererEvent } from 'electron';
+import type { CopyInfo } from './shared/copyInfo';
 
 type Listener = (cmd: unknown) => void;
 
+// #6294: what this copy of the tutor is (copy.json beside the program; {} for the ordinary app).
+const copy = ipcRenderer.sendSync('copy:info') as CopyInfo;
+
 contextBridge.exposeInMainWorld('tutorBridge', {
+  copy,
   note: (ev: unknown) => ipcRenderer.send('tutor:note', ev),
   // Pedal, follower verdicts, loop/restart: the debugging feed (#9481).
   event: (ev: unknown) => ipcRenderer.send('tutor:event', ev),
@@ -18,9 +23,9 @@ contextBridge.exposeInMainWorld('tutorBridge', {
   // Every score in ~/MidiTutor Pieces: [{ file, title, musicxml, trust? }] (trust from trust.json).
   listPieces: () => ipcRenderer.invoke('pieces:list'),
   // My mix (#9627): write <slug>-my-mix.musicxml + mixes.json; resolves { file }.
-  saveMix: (slug: string, mix: unknown) => ipcRenderer.invoke('pieces:saveMix', slug, mix),
+  saveMix: copy.practiceOnly ? undefined : (slug: string, mix: unknown) => ipcRenderer.invoke('pieces:saveMix', slug, mix),
   // #9988: overwrite <slug>.musicxml in the pieces folder (his fingering edit).
-  writeScore: (slug: string, musicxml: string) => ipcRenderer.invoke('pieces:writeScore', slug, musicxml),
+  writeScore: copy.practiceOnly ? undefined : (slug: string, musicxml: string) => ipcRenderer.invoke('pieces:writeScore', slug, musicxml),
   // #6654: finger edits a save refused, kept by main until a save works.
   unsavedAdd: (stem: string, edits: unknown) => ipcRenderer.invoke('pieces:unsavedAdd', stem, edits),
   unsavedFor: (stem: string) => ipcRenderer.invoke('pieces:unsavedFor', stem),

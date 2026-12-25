@@ -277,3 +277,26 @@ def test_bar_places_keeps_file_name_map_when_score_unreadable(tmp_path):
     _write_lib(tmp_path)
     (tmp_path / "tune.musicxml").write_text("<not xml")
     assert th.bar_places(str(tmp_path))["tune"][10] == (2, 1, 2)
+
+
+def test_athena_practice_counts_and_says_where(tmp_path, monkeypatch):
+    """#6294: the tutor on Athena keeps its own log; the same day on both boxes makes one day."""
+    root, athena = tmp_path / "h", tmp_path / "athena"
+    athena.mkdir()
+    day = date.fromtimestamp(T0 / 1000).isoformat()
+    log = athena / f"{day}.jsonl"
+    log.write_text("\n".join([ev("piece", T0, piece="Tune"), *note(T0 + 60 * MIN, 3)]) + "\n{half a li", encoding="utf-8")
+    (root / "logs").mkdir(parents=True)
+    (root / "logs" / f"{day}.jsonl").write_text("\n".join(day_lines()) + "\n", encoding="utf-8")
+    assert list(th.pull_folder(str(root), str(athena))) == [day]
+    assert th.pull_folder(str(root), str(athena)) == {}  # nothing new
+    assert th.summarize_days(str(root)) == [day]
+    (_, data), = th._read_session_files(str(root))
+    assert [s.get("machine") for s in data["sessions"]] == [None, None, "Athena"]
+    _fake_history(monkeypatch, [{"day": day, **x} for x in data["sessions"]])
+    out = th.teacher(str(root), library=str(tmp_path), since=day, today=date.fromisoformat(day))
+    assert "3 sessions on 1 day" in out and "1 of them on the small 25-key keyboard." in out
+
+
+def test_athena_asleep_is_no_trouble(tmp_path):
+    assert th.pull_folder(str(tmp_path / "h"), str(tmp_path / "nowhere")) == {}

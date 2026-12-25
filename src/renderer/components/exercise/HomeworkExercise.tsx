@@ -9,6 +9,7 @@ import {
   playNote, scaleOffsets, startSequence, triadDisplayName, triadsFromGroups, writtenFingering,
 } from '../../engine/Homework';
 import { scaleFingers } from '../../engine/ScaleFingering';
+import { thisCopy } from '../../thisCopy';
 
 const NEXT_DELAY = 1200;
 const mod12 = (n: number) => ((n % 12) + 12) % 12;
@@ -108,11 +109,12 @@ function ItemDrill({ item, onBack }: { item: HomeworkItem; onBack: () => void })
   );
 }
 
-/** Scale (two octaves) or arpeggio (one) up and down from any octave, right hand then left hand. */
+/** Scale (two octaves, or one on a short keyboard, #6294) or arpeggio (one) up and down from any octave, right hand then left hand. */
 function SequenceDrill({ item }: { item: HomeworkItem }) {
   const choices = item.kind === 'scale' ? scaleChoices(item) : [];
   // Several types: start on natural, with the others a click away (#10130).
   const [type, setType] = useState<ScaleType>(choices.includes('natural') ? 'natural' : choices[0] ?? 'major');
+  const [octaves, setOctaves] = useState<1 | 2>(thisCopy().oneOctave ? 1 : 2);
   if (item.kind === 'arpeggio') return <SequenceRun item={item} offsets={arpeggioOffsets(item.quality ?? 'major')} title={item.label} />;
   const title = type === 'major' ? item.label : `${item.label} (${type})`;
   return (
@@ -135,17 +137,34 @@ function SequenceDrill({ item }: { item: HomeworkItem }) {
           ))}
         </div>
       )}
-      <SequenceRun key={type} item={item} offsets={scaleOffsets(type)} title={title} type={type} />
+      <div className="flex items-center gap-2">
+        {([1, 2] as const).map((n) => (
+          <button
+            title={n === 1 ? 'One octave up and down: fits a 25-key keyboard.' : "Two octaves up and down, as JP asks for."}
+            key={n}
+            data-testid={`octaves-${n}`}
+            aria-pressed={n === octaves}
+            onClick={() => setOctaves(n)}
+            className={`px-3 py-1 rounded-md text-sm font-medium ${
+              n === octaves ? 'bg-gray-600 text-white' : 'bg-gray-800 text-gray-300 hover:bg-gray-700'
+            }`}
+          >
+            {n === 1 ? 'One octave' : 'Two octaves'}
+          </button>
+        ))}
+      </div>
+      <SequenceRun key={`${type}-${octaves}`} item={item} offsets={scaleOffsets(type, octaves)} title={title} type={type} octaves={octaves} />
     </div>
   );
 }
 
-function SequenceRun({ item, offsets: initial, title, type }: {
+function SequenceRun({ item, offsets: initial, title, type, octaves = 2 }: {
   item: HomeworkItem;
   offsets: number[];
   title: string;
   /** Scales only: picks the standard fingering. */
   type?: ScaleType;
+  octaves?: 1 | 2;
 }) {
   // Frozen: a new array identity would re-run the note effect, whose cleanup cancels the hand-change timer.
   const [offsets] = useState(initial);
@@ -207,8 +226,9 @@ function SequenceRun({ item, offsets: initial, title, type }: {
   const red = new Set([...held].filter((n) => !okNotes.has(n) && !expected.includes(n)));
   const handKey = hand === 'left' ? 'LH' : 'RH';
   // JP's text wins. It won't line up note for note, so it replaces the numbers rather than joining them.
-  const fingering = writtenFingering(item, handKey);
-  const fingers = !fingering && type ? scaleFingers(key, type, handKey) : null;
+  // His scale fingering is written for two octaves: on one it would be wrong, so it isn't shown there (#6294).
+  const fingering = type && octaves === 1 ? null : writtenFingering(item, handKey);
+  const fingers = !fingering && type ? scaleFingers(key, type, handKey, octaves) : null;
   // #5634: the finger for the next note sits on its key(s), as on the score tab (#5153).
   const keyFingers = fingers && hand !== 'done' && seq.index < fingers.length
     ? new Map(expected.map((n) => [n, String(fingers[seq.index])]))
@@ -229,7 +249,7 @@ function SequenceRun({ item, offsets: initial, title, type }: {
       <p className="text-gray-200 text-lg">
         {hand === 'done'
           ? 'Both hands done. ✓'
-          : `${hand === 'right' ? 'Right' : 'Left'} hand: up and down ${type ? 'two octaves' : 'one octave'}, starting on any ${key}.`}
+          : `${hand === 'right' ? 'Right' : 'Left'} hand: up and down ${type && octaves === 2 ? 'two octaves' : 'one octave'}, starting on any ${key}.`}
       </p>
       {fingering && hand !== 'done' && <p className="text-gray-300" data-testid="jp-fingering">JP's fingering: {fingering}</p>}
       {fingers && hand !== 'done' && (

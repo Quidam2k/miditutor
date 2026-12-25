@@ -51,6 +51,7 @@ DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 WC_LINE_RE = re.compile(r"^\s*(\d+)\s+(\S+)\s*$")
 HINT_FIELDS = ("keys", "names", "mini", "bare", "trainingWheels", "showKeyboard")
 # ScoreFollower results that credit the note he played (a chord's first notes are "partial").
+ATHENA = "Athena"  # #6294: his second tutor; its sessions carry "machine": "Athena", the Mac's carry none
 RIGHT = ("advance", "partial", "loop", "complete")
 
 
@@ -212,6 +213,31 @@ def pull(root, host, connect_timeout=8, total_timeout=60):
         _log(root, f"unreachable: {e}")
     except Exception as e:  # never raise out of a scheduled pull
         _log(root, f"pull failed: {e!r}")
+    return pulled
+
+
+def athena_logs():
+    """#6294: the day logs of the tutor on Athena (its own folder on that machine's shared drive)."""
+    folder = localcfg.get("athena_tutor", "MIDITUTOR_ATHENA")
+    return os.path.join(folder, "data", "logs") if folder else ""
+
+
+def pull_folder(root, source, name=ATHENA):
+    """Mirror new whole lines of day logs that are plain files here. {day: bytes_added}; never raises."""
+    pulled = {}
+    try:
+        for file in sorted(n for n in _listdir(source) if REMOTE_NAME_RE.match(n)):
+            path = os.path.join(root, f"logs-{name.lower()}", file)
+            with open(os.path.join(source, file), "rb") as f:
+                f.seek(_local_size(path))
+                data = whole_lines(f.read())
+            if data:
+                _append_bytes(path, data)
+                pulled[file[:-len(".jsonl")]] = len(data)
+        if pulled:
+            _log(root, f"pulled from {name} " + " ".join(f"{d}=+{n}" for d, n in sorted(pulled.items())))
+    except Exception as e:  # Athena asleep, or a file in use: the next pull gets it
+        _log(root, f"{name} pull failed: {e!r}")
     return pulled
 
 
@@ -564,11 +590,8 @@ def _read_log_lines(path):
 
 
 def _mirrored_days(root):
-    days = []
-    for name in _listdir(os.path.join(root, "logs")):
-        if REMOTE_NAME_RE.match(name):
-            days.append(name[:-len(".jsonl")])
-    return days
+    names = _listdir(os.path.join(root, "logs")) + _listdir(os.path.join(root, f"logs-{ATHENA.lower()}"))
+    return sorted({name[:-len(".jsonl")] for name in names if REMOTE_NAME_RE.match(name)})
 
 
 def _read_session_files(root):
@@ -606,12 +629,19 @@ def summarize_days(root, days=None):
     for day in sorted(set(days)):
         if not DAY_RE.match(day):
             continue
-        path = os.path.join(root, "logs", day + ".jsonl")
-        try:
-            lines = _read_log_lines(path)
-        except OSError:
+        sessions, bad, found = [], 0, False
+        for folder, extra in (("logs", {}), (f"logs-{ATHENA.lower()}", {"machine": ATHENA})):
+            try:
+                part = summarize_day(_read_log_lines(os.path.join(root, folder, day + ".jsonl")))
+            except OSError:
+                continue
+            found = True
+            sessions += [{**x, **extra} for x in part["sessions"]]
+            bad += part["bad_lines"]
+        if not found:
             continue
-        summary = {"day": day, **summarize_day(lines)}
+        sessions.sort(key=lambda x: x.get("start") or "")
+        summary = {"day": day, "sessions": sessions, "bad_lines": bad}
         _atomic_write(os.path.join(root, "sessions", day + ".json"),
                       json.dumps(summary, ensure_ascii=True))
         done.append(day)
@@ -847,6 +877,9 @@ def teacher(root, library=LIBRARY, since=None, today=None):
     minutes = round(sum(x.get("minutes") or 0 for x in sessions))
     lines.append(f"Based on {_plural(len(sessions), 'session')} on {_plural(len(days), 'day')}, "
                  f"{minutes} minutes in all.")
+    small = sum(x.get("machine") == ATHENA for x in sessions)
+    if small:
+        lines.append(f"{small} of them on the small 25-key keyboard.")
     trend = len(sessions) >= TREND_SESSIONS and len(days) >= TREND_DAYS
     if not trend:
         lines.append("That is only a little playing, so read this as a snapshot, not a trend.")
@@ -909,6 +942,8 @@ def cmd_pull():
             _log(root, "no host")
         else:
             pulled = pull(root, host)
+        for day, n in pull_folder(root, athena_logs()).items():
+            pulled[day] = pulled.get(day, 0) + n
         first = not _has_sessions(root)
         if first or pulled:
             summarized = summarize_days(root, None if first else sorted(pulled))
@@ -940,6 +975,7 @@ def teacher_report(root, since=None, do_pull=True, connect_timeout=8, total_time
                 pull(root, host, connect_timeout, total_timeout)
         except Exception as e:
             _log(root, f"teacher pull failed: {e!r}")
+        pull_folder(root, athena_logs())
     first, _ = teacher_since(LIBRARY, since)
     summarize_days(root, [d for d in _mirrored_days(root) if d >= first])
     return teacher(root, since=since)

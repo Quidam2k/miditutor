@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { pianoProblem } from './keySound';
+import { keyboardProblem } from '../components/midi/PianoPicker';
 import { packFiles, pickZone } from './LivePiano';
 import { loadPiano, PIANO_IDS, PIANO_LABEL } from './pianoPacks';
 import { pianoChoice, soundsKeys } from '../store/useSettingsStore';
@@ -19,6 +20,11 @@ describe('the piano dropdown (#6294)', () => {
     expect(pianoProblem('failed', 'splendid')).toContain('Splendid would not load');
     expect(pianoProblem('ready', 'splendid')).toBeNull();
     expect(pianoProblem('loading', 'splendid')).toBeNull();
+  });
+  it('says what to do when the keyboard is missing or another program has it', () => {
+    expect(keyboardProblem(1, null)).toBeNull();
+    expect(keyboardProblem(0, null)).toContain("If Akai's own program is open, close it");
+    expect(keyboardProblem(0, 'NotAllowedError')).toContain('close the tutor and open it again');
   });
   it('the built-in piano covers every key, each from a recording at most two keys away', async () => {
     const ctx = { decodeAudioData: async () => ({ sampleRate: 48000, getChannelData: () => new Float32Array([1]) }) } as unknown as BaseAudioContext;

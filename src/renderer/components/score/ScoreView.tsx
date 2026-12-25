@@ -81,6 +81,8 @@ import { MixBuilder } from './MixBuilder';
 import { OriginalScan, useScanLayout } from './OriginalScan';
 import { applyQueued, droppedLine, isFinalSaveError, waitingLine } from './unsavedEdits';
 import type { UnsavedEdit } from '../../../main/scoreFiles';
+import { PRACTICE_ONLY } from '../../../shared/copyInfo';
+import { thisCopy } from '../../thisCopy';
 import { holdsOf, nextSamePitch, planSpread, setFingering, setHold, spreadFingering, type Digit, type FingerTarget } from '../../../shared/fingering';
 import { ChordSymbol, chordSymbol, playsChord } from './chordSymbols';
 import {
@@ -4292,6 +4294,7 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
   // #6661: via 'next' marks the NEXT note of the picked one's pitch, so it ties to the picked one.
   // Saved like a finger (#6654 queue, the desk's review log), so a re-sync keeps it.
   const applyHold = (on: boolean, via: 'previous' | 'next') => {
+    if (practiceOnlyHere()) return;
     const pick = fingerPick;
     setFingerPick(null);
     const target = via === 'next' ? pick?.next?.target : pick?.target;
@@ -4365,7 +4368,16 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
     return true;
   };
 
+  /** #6294: this copy may not change scores: say where to do it instead. */
+  const practiceOnlyHere = () => {
+    if (!thisCopy().practiceOnly) return false;
+    setFingerPick(null);
+    setFingerMsg(PRACTICE_ONLY);
+    return true;
+  };
+
   const writeFinger = (pick: { target: FingerTarget; name: string }, digit: Digit | null) => {
+    if (practiceOnlyHere()) return;
     const result = setFingering(piece.xml, pick.target, digit);
     if (!result.ok) {
       setFingerMsg(`Couldn't change that note's finger: ${result.reason}`);
@@ -4489,6 +4501,7 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
   // button shows what it will do first.
   const spreadPlan = useMemo(() => (spreadFrom ? planSpread(piece.xml, spreadFrom.target) : null), [spreadFrom, piece.xml]);
   const spreadAll = () => {
+    if (practiceOnlyHere()) return;
     const from = spreadFrom;
     setSpreadFrom(null);
     if (!from) return;
