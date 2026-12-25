@@ -1,10 +1,11 @@
 // The practice preferences that don't earn a toolbar slot of their own: the graze filter
 // (#5516), keep awake (#5522), clean-run celebrations (#5521). All persist.
+import { PianoPicker } from '../midi/PianoPicker';
 import { useState } from 'react';
 import { useSettingsStore, type PrefKey } from '../../store/useSettingsStore';
 import { LessonNotes } from './LessonNotes';
 
-type Toggle = Exclude<PrefKey, 'grazeMs' | 'minVelocity' | 'trainingWheels' | 'eyesUp' | 'eyesUpMs' | 'missVolume' | 'missKind' | 'playOn' | 'spotClean' | 'climbReaction'>; // #6047, #5799
+type Toggle = Exclude<PrefKey, 'grazeMs' | 'minVelocity' | 'trainingWheels' | 'eyesUp' | 'eyesUpMs' | 'missVolume' | 'missKind' | 'playOn' | 'soundKeys' | 'pianoSound' | 'spotClean' | 'climbReaction'>; // #6047, #5799
 
 function Check({ k, label, title }: { k: Toggle; label: string; title: string }) {
   const on = useSettingsStore((s) => s[k]);
@@ -110,6 +111,7 @@ export function PracticeSettings({ btn }: { btn: string }) {
               <option value="piano">Your piano</option>
             </select>
           </label>
+          <PianoPicker />
           <div className="mt-1 border-t border-gray-700 pt-2 text-xs uppercase tracking-wide text-gray-500">Keep going</div>
           <Check k="keepClick" label="Click on the beat" title="Keep going plays a click on every beat (higher on the first beat of the bar), like a metronome at your back" />
           <Check

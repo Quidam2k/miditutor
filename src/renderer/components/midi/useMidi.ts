@@ -3,6 +3,7 @@ import { WebMidi, Input, NoteMessageEvent, ControlChangeMessageEvent } from 'web
 import { useMidiStore } from '../../store/useMidiStore';
 import { MidiDevice } from '../../types/midi';
 import { isPianoEcho } from '../../audio/MidiPlayback';
+import { keyDown, keyPedal, keyUp } from '../../audio/keySound';
 import { isTabletUsbPiano, isTabletPiano, closeTabletUsbInputs } from '../../webTablet';
 
 const MIDI_EVENTS = ['noteon', 'noteoff', 'controlchange'] as const;
@@ -63,6 +64,7 @@ export function useMidi() {
         if (dropped(input)) return;
         // #5381: while Play it for me plays on his piano, a key it just struck can come back here.
         if (isPianoEcho(e.note.number, Date.now())) return;
+        keyDown(input.name ?? '', e.note.number, Math.round((e.note.attack ?? 0.5) * 127), e.timestamp); // #6294: first, before any drawing
         ingestNote({
           kind: 'noteon',
           note: e.note.number,
@@ -75,6 +77,7 @@ export function useMidi() {
       input.addListener('noteoff', (e: NoteMessageEvent) => {
         if (dropped(input)) return;
         if (isPianoEcho(e.note.number, Date.now())) return;
+        keyUp(input.name ?? '', e.note.number);
         ingestNote({
           kind: 'noteoff',
           note: e.note.number,
@@ -86,7 +89,10 @@ export function useMidi() {
       });
       // Sustain pedal: notes released while it is down keep ringing (#9480).
       input.addListener('controlchange', (e: ControlChangeMessageEvent) => {
-        if (e.controller.number === 64) setPedal((e.rawValue ?? 0) >= 64);
+        if (e.controller.number !== 64) return;
+        const down = (e.rawValue ?? 0) >= 64;
+        keyPedal(input.name ?? '', down);
+        setPedal(down);
       });
     },
     [ingestNote, setPedal],

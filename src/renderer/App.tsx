@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useMidi } from './components/midi/useMidi';
 import { MidiStatus } from './components/midi/MidiStatus';
+import { PianoPicker, PianoNotice } from './components/midi/PianoPicker';
+import { followPianoSettings } from './audio/keySound';
 import { MidiMonitor } from './components/midi/MidiMonitor';
 import { VirtualKeyboardDev } from './components/midi/VirtualKeyboardDev';
 import { ExerciseView } from './components/exercise/ExerciseView';
@@ -32,6 +34,7 @@ const REVIEW_TAB = { id: 'review' as const, label: 'Review' };
 
 export function App() {
   useMidi();
+  useEffect(() => followPianoSettings(), []); // #6294
   // #10162: a restart reopens the tab he left (Review is desk-only, so not that one).
   const [view, setView] = useState<View>(() => {
     const last = useSettingsStore.getState().lastView;
@@ -147,6 +150,7 @@ export function App() {
         </div>
         <TopClock />
         <div className="flex items-center gap-4">
+          <PianoPicker inHeader />
           <PauseButton />
           <TutorButton />
           <RecordButton />
@@ -155,6 +159,7 @@ export function App() {
       </header>
 
       <PauseBanner />
+      <PianoNotice />
       <WristReminder />
 
       {/* Main content */}

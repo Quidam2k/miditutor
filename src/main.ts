@@ -10,6 +10,7 @@ import { AutoInvite, InviteTimer, isKeyNote, postLive, postPantheon } from './ma
 import { ErrorReporter } from './main/errorReport';
 import { KeepAwake } from './main/keepAwake';
 import { startTabletQuiet } from './main/tabletQuiet';
+import { pianosFolder, readPianoFile } from './main/pianos';
 import { onSomeDisplay, sessionFiles, WindowState } from './main/sessionFiles';
 import { Review, mirrorConfig, reviewConfig, sshRemote } from './main/review';
 import {
@@ -587,6 +588,7 @@ ipcMain.on('session:save', (_e, snapshot: unknown) => {
   if (useSession) files().saveSession(snapshot).catch((err) => console.error('[session] save failed:', err));
 });
 handle('practice:rollup', (_e, days: number) => tutorApi?.practiceRollup(Math.max(1, Math.min(90, Math.floor(days) || 7))) ?? null);
+handle('pianos:read', (_e, id: unknown, file: unknown) => readPianoFile(pianosFolder(app.getPath('exe'), app.getPath('userData')), id, file)); // #6294
 handle('noteStats:load', () => (useSession ? files().loadNoteStats() : null));
 ipcMain.on('noteStats:save', (_e, record: unknown) => {
   if (useSession) files().saveNoteStats(record).catch((err) => console.error('[note-stats] save failed:', err));
@@ -614,6 +616,8 @@ const createWindow = async () => {
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       backgroundThrottling: !hidden,
+      // #6294: the first key he plays must sound; a MIDI key is no "user gesture" to Chromium.
+      autoplayPolicy: 'no-user-gesture-required',
     },
   });
 

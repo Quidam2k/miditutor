@@ -11,6 +11,7 @@ import { Clef } from '../types/music';
 import { ExerciseType } from '../types/exercise';
 import type { TrainerClef } from '../engine/NoteTrainer';
 import type { MissKind } from '../audio/missKinds';
+import type { PianoId } from '../audio/pianoPacks';
 import type { SessionSnapshot } from '../components/score/sessionSnapshot';
 
 /** Strip = one long line of music, current beat centred (#5153); pages / scroll (#5137). */
@@ -131,6 +132,10 @@ interface SettingsState {
   missKind: MissKind;
   /** #5381: "Play it for me" sounds in the app (sampled piano) or on his piano itself over USB MIDI. */
   playOn: 'app' | 'piano';
+  /** #6294: the tutor sounds his keys (a keyboard with no sound of its own); null = this machine's default. */
+  soundKeys: boolean | null;
+  /** #6294: the piano for his keys and Play it for me in the app; null = this machine's default. */
+  pianoSound: PianoId | null;
   /** #5624: the notes to play now on a scrap of staff just above the keyboard. */
   miniStaff: boolean;
   /** #5630: the wheel over a note on the score changes its finger. Off: only over a key. */
@@ -189,7 +194,7 @@ interface SettingsState {
   markHomeworkPracticed: (id: string) => void;
 }
 
-export type PrefKey = 'grazeMs' | 'minVelocity' | 'keepAwake' | 'trainingWheels' | 'hintsOffNew' | 'keyFirst' | 'eyesUp' | 'eyesUpMs' | 'readAhead' | 'keepClick' | 'keepStepUp' | 'climbOn' | 'climbReaction' | 'rolandClick' | 'adviceOn' | 'celebrateChime' | 'celebrateWave' | 'celebrateFinale' | 'wrapAtEnd' | 'glideHeld' | 'missSound' | 'missVolume' | 'missKind' | 'playOn' | 'miniStaff' | 'scoreWheelFingers' | 'keyWheelFingers' | 'everyBarNumbers' | 'stripFitInk' | 'blockTipSeen' | 'climbTipSeen' | 'wristReminder' | 'spotClean'; // #7230: + wrapAtEnd; #7229: + glideHeld
+export type PrefKey = 'grazeMs' | 'minVelocity' | 'keepAwake' | 'trainingWheels' | 'hintsOffNew' | 'keyFirst' | 'eyesUp' | 'eyesUpMs' | 'readAhead' | 'keepClick' | 'keepStepUp' | 'climbOn' | 'climbReaction' | 'rolandClick' | 'adviceOn' | 'celebrateChime' | 'celebrateWave' | 'celebrateFinale' | 'wrapAtEnd' | 'glideHeld' | 'missSound' | 'missVolume' | 'missKind' | 'playOn' | 'soundKeys' | 'pianoSound' | 'miniStaff' | 'scoreWheelFingers' | 'keyWheelFingers' | 'everyBarNumbers' | 'stripFitInk' | 'blockTipSeen' | 'climbTipSeen' | 'wristReminder' | 'spotClean'; // #7230: + wrapAtEnd; #7229: + glideHeld
 
 /** Today's date on this machine's clock (Pacific on Pinocchio), so the goal resets at local midnight. */
 export function localDay(now = new Date()): string {
@@ -265,6 +270,8 @@ export const useSettingsStore = create<SettingsState>()(
       missVolume: 100,
       missKind: 'click',
       playOn: 'app', // #5381: App until he has heard the piano route
+      soundKeys: null,
+      pianoSound: null,
       miniStaff: true,
       scoreWheelFingers: false,
       keyWheelFingers: true,
@@ -380,6 +387,10 @@ export const useSettingsStore = create<SettingsState>()(
     },
   ),
 );
+
+/** #6294: his choice, or this machine's default: silent keys and the built-in piano. */
+export const soundsKeys = (s: Pick<SettingsState, 'soundKeys'>) => s.soundKeys ?? false;
+export const pianoChoice = (s: Pick<SettingsState, 'pianoSound'>): PianoId => s.pianoSound ?? 'mac';
 
 /** A per-piece list by title (an own key only: a piece called "constructor" has none). */
 export function own<T>(all: Record<string, T[]>, title: string): T[] {

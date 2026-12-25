@@ -62,6 +62,8 @@ contextBridge.exposeInMainWorld('tutorBridge', {
   inviteStatus: () => ipcRenderer.invoke('invite:status'),
   inviteToggle: () => ipcRenderer.invoke('invite:toggle'),
   // #5522: keep the display awake while he plays (the Practice settings checkbox).
+  // #6294: the recorded pianos beside the app (null when a file isn't there).
+  readPiano: (id: string, file: string) => ipcRenderer.invoke('pianos:read', id, file),
   setKeepAwake: (on: boolean) => ipcRenderer.send('keepAwake:set', on),
   onCommand: (cb: Listener) => {
     const handler = (_e: IpcRendererEvent, cmd: unknown) => cb(cmd);
