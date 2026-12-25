@@ -353,3 +353,10 @@ def test_extra_signs_after_a_key_change_still_refuse_it(tmp_path):
     path.write_bytes(ET.tostring(score(note("Eb5", 8, "flat"))))
     with pytest.raises(ValueError, match="extra sign"):
         review_queue.validate(path, [{"op": "set_key", "measure": 1, "fifths": -3}], 1)
+
+
+def test_a_bar_before_that_cant_be_timed_does_not_cost_the_sign():
+    untimed = note("C4", 8).replace("<duration>8</duration>", "")
+    before = score(untimed, note("C5", 8))
+    assert signs(omr_fix.apply_edits(before, [transpose("C5", 1, bar=2)]), 2) == ["sharp"]
+    assert signs(omr_fix.apply_edits(before, [replace("C#5", bar=2, dur="4")]), 2) == ["sharp"]

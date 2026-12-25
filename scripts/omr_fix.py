@@ -324,8 +324,12 @@ def _tied_out(root, measure, staff):
     """The pitches the bar before ties into this one: a note moved off its tie leaves the set."""
     measures = next(ms for ms in (list(_children(part, "measure")) for part in _children(root, "part")) if measure in ms)
     index = measures.index(measure)
+    try:
+        rows = _rows(root, measures[index - 1]) if index else []
+    except ValueError:
+        return None  # that bar can't be timed: believe the note's own tie mark
     last = {}  # the last note of each pitch: an earlier one's tie ends inside the bar
-    for note, where, _, _ in sorted(_rows(root, measures[index - 1]), key=lambda row: row[3]) if index else ():
+    for note, where, _, _ in sorted(rows, key=lambda row: row[3]):
         if where == staff:
             last[_note_pitch(note)] = any(_name(e) in ("tie", "tied") and e.get("type") == "start" for e in note.iter())
     return {pitch for pitch, tied in last.items() if tied}
