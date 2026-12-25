@@ -394,6 +394,13 @@ def test_a_tie_into_the_first_bar_is_believed():
         omr_fix.apply_edits(before, [{"op": "drop_sign", "measure": 1, "staff": 1, "pitch": "C#5"}])
 
 
+def test_the_other_staff_s_same_numbered_voice_does_not_hide_the_tie():
+    back = "<backup><duration>8</duration></backup>"
+    first = note("C4", 6) + note("C#4", 2, "sharp") + back + note("C4", 4, staff=2) + note("C#4", 4, "sharp", "start", staff=2)
+    before = score(first, note("E4", 8) + back + note("C#4", 4, tie="stop", staff=2) + note("D4", 4, staff=2))
+    assert signs(omr_fix.apply_edits(before, [transpose("E4", 1, bar=2)]), 2) == [None, None, None]
+
+
 def test_a_tie_from_the_other_staff_still_carries_its_sign():
     before = score(note("C#4", 8, "sharp", "start", staff=2),
                    note("C#4", 8, tie="stop") + "<backup><duration>8</duration></backup>" + note("G3", 8, voice=2, staff=2))

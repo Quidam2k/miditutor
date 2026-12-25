@@ -331,10 +331,10 @@ def _tied_out(root, measure):
         rows = _rows(root, measures[index - 1])
     except ValueError:
         return None  # nor when that bar can't be timed
-    last = {}  # each voice's last note of a pitch: an earlier one's tie ends inside the bar
-    for note, _, voice, _ in sorted(rows, key=lambda row: row[3]):
-        last[_note_pitch(note), voice] = any(_name(e) in ("tie", "tied") and e.get("type") == "start" for e in note.iter())
-    return {pitch for (pitch, _), tied in last.items() if tied}
+    last = {}  # each voice's last note of a pitch, staff by staff (voice numbers repeat): an earlier one's tie ends inside the bar
+    for note, staff, voice, _ in sorted(rows, key=lambda row: row[3]):
+        last[_note_pitch(note), staff, voice] = any(_name(e) in ("tie", "tied") and e.get("type") == "start" for e in note.iter())
+    return {pitch for (pitch, *_), tied in last.items() if tied}
 
 
 def _write_signs(root, measure, rebuilt):
