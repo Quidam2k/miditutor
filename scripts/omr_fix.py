@@ -316,12 +316,13 @@ def _bar_signs(root, measure):
     staves = {}
     for note, staff, _, onset in _rows(root, measure):
         staves.setdefault(staff, []).append((onset, note))
-    return {note: (needed, spare) for staff, notes in staves.items()
-            for note, needed, spare in sign_needs(notes, fifths, _tied_out(root, measure, staff))}
+    tied_in = _tied_out(root, measure)
+    return {note: (needed, spare) for notes in staves.values()
+            for note, needed, spare in sign_needs(notes, fifths, tied_in)}
 
 
-def _tied_out(root, measure, staff):
-    """The pitches the bar before ties into this one: a note moved off its tie leaves the set."""
+def _tied_out(root, measure):
+    """The pitches the bar before ties into this one, on either staff: a note moved off its tie leaves the set."""
     measures = next(ms for ms in (list(_children(part, "measure")) for part in _children(root, "part")) if measure in ms)
     index = measures.index(measure)
     if not index:
@@ -331,9 +332,8 @@ def _tied_out(root, measure, staff):
     except ValueError:
         return None  # nor when that bar can't be timed
     last = {}  # each voice's last note of a pitch: an earlier one's tie ends inside the bar
-    for note, where, voice, _ in sorted(rows, key=lambda row: row[3]):
-        if where == staff:
-            last[_note_pitch(note), voice] = any(_name(e) in ("tie", "tied") and e.get("type") == "start" for e in note.iter())
+    for note, _, voice, _ in sorted(rows, key=lambda row: row[3]):
+        last[_note_pitch(note), voice] = any(_name(e) in ("tie", "tied") and e.get("type") == "start" for e in note.iter())
     return {pitch for (pitch, _), tied in last.items() if tied}
 
 
@@ -486,7 +486,7 @@ def _drop_same_slur(start, stop, between):
                 for s in _children(n, "slur") if s.get("type") == kind}
     opens, closes = slurs(start, "start"), slurs(stop, "stop")
     others = {number for note in between for kind in ("start", "stop") for number in slurs(note, kind)}
-    for number in opens.keys() & closes.keys() - others:
+    for number in (opens.keys() & closes.keys()) - others:
         for notations, slur in (opens[number], closes[number]):
             notations.remove(slur)
 
