@@ -35,6 +35,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 from miditutor_mcp import tutor_client as tc  # noqa: E402
 
+VERSION = json.loads((ROOT / "package.json").read_text(encoding="utf-8"))["version"]
 CDP = os.environ.get("MIDITUTOR_CDP", "http://127.0.0.1:9333")
 LETTERS = {"C": 0, "D": 2, "E": 4, "F": 5, "G": 7, "A": 9, "B": 11}
 FAILS: list[str] = []
@@ -104,8 +105,8 @@ def clock_checks(page) -> None:
     width = page.evaluate("innerWidth")
     check(nav["x"] + nav["width"] <= clock["x"] and clock["x"] + clock["width"] <= tutor["x"],
           f"clock fits between tabs and Tutor at width {width}", (nav, clock, tutor))
-    check(page.evaluate("document.title").startswith("MidiTutor 0.1.0 ("), "version in the title", page.evaluate("document.title"))
-    check("MidiTutor 0.1.0 (" in page.get_by_test_id("app-version").inner_text(), "version in the footer")
+    check(page.evaluate("document.title").startswith(f"MidiTutor {VERSION} ("), "version in the title", page.evaluate("document.title"))
+    check(f"MidiTutor {VERSION} (" in page.get_by_test_id("app-version").inner_text(), "version in the footer")
 
 
 def snapshot(page) -> dict:

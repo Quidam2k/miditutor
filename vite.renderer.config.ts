@@ -4,7 +4,7 @@ import path from 'node:path';
 import { execSync } from 'node:child_process';
 import { version } from './package.json';
 
-// package.json stays 0.1.0, so the commit is what tells two builds apart (#5259).
+// The commit tells two builds of the same version apart (#5259).
 function buildSha(): string {
   if (process.env.GITHUB_SHA) return process.env.GITHUB_SHA.slice(0, 7);
   try {
