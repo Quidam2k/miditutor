@@ -378,3 +378,17 @@ def test_the_next_bar_is_left_alone_when_its_tie_still_holds():
     before = score(note("C#5", 4, "sharp") + note("C#5", 4, tie="start"), note("C#5", 8, tie="stop"))
     after = omr_fix.apply_edits(before, [transpose("C#5", 0)])
     assert signs(after, 2) == [None]
+
+
+def test_a_second_voice_on_the_tied_note_does_not_hide_the_tie():
+    back = "<backup><duration>8</duration></backup>"
+    first = note("C#5", 8, "sharp", "start") + back + note("C#5", 8, "sharp", voice=2)
+    before = score(first, note("C#5", 4, tie="stop") + note("C#5", 4, "sharp"))
+    with pytest.raises(ValueError, match="needs its sign"):
+        omr_fix.apply_edits(before, [{"op": "drop_sign", "measure": 2, "staff": 1, "pitch": "C#5"}])
+
+
+def test_a_tie_into_the_first_bar_is_believed():
+    before = score(note("C#5", 4, tie="stop") + note("C#5", 4, "sharp"))
+    with pytest.raises(ValueError, match="needs its sign"):
+        omr_fix.apply_edits(before, [{"op": "drop_sign", "measure": 1, "staff": 1, "pitch": "C#5"}])

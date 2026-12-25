@@ -324,15 +324,17 @@ def _tied_out(root, measure, staff):
     """The pitches the bar before ties into this one: a note moved off its tie leaves the set."""
     measures = next(ms for ms in (list(_children(part, "measure")) for part in _children(root, "part")) if measure in ms)
     index = measures.index(measure)
+    if not index:
+        return None  # nothing before it to ask: believe the note's own tie mark
     try:
-        rows = _rows(root, measures[index - 1]) if index else []
+        rows = _rows(root, measures[index - 1])
     except ValueError:
-        return None  # that bar can't be timed: believe the note's own tie mark
-    last = {}  # the last note of each pitch: an earlier one's tie ends inside the bar
-    for note, where, _, _ in sorted(rows, key=lambda row: row[3]):
+        return None  # nor when that bar can't be timed
+    last = {}  # each voice's last note of a pitch: an earlier one's tie ends inside the bar
+    for note, where, voice, _ in sorted(rows, key=lambda row: row[3]):
         if where == staff:
-            last[_note_pitch(note)] = any(_name(e) in ("tie", "tied") and e.get("type") == "start" for e in note.iter())
-    return {pitch for pitch, tied in last.items() if tied}
+            last[_note_pitch(note), voice] = any(_name(e) in ("tie", "tied") and e.get("type") == "start" for e in note.iter())
+    return {pitch for (pitch, _), tied in last.items() if tied}
 
 
 def _write_signs(root, measure, rebuilt):
@@ -360,7 +362,7 @@ def _sign_loosened(source, source_bar, root, measure):
         return
     was = [before[note][0] if note in before else False for note in _children(source_bar, "note")]
     for note, needed_before in zip(_children(measure, "note"), was):
-        if note in after and after[note][0] and not needed_before:
+        if note in after and after[note][0] and not needed_before and _note_pitch(note)[1] in ACCIDENTALS:
             _put(note, "accidental", ACCIDENTALS[_note_pitch(note)[1]])
 
 
