@@ -37,7 +37,7 @@ with sync_playwright() as p:
         page.wait_for_timeout(1500)
 
     def circle(share):
-        page.evaluate("window.scrollTo(0, 0)")  # the last mark's note box took the focus and scrolled
+        tid("review-scan-overlay").scroll_into_view_if_needed()  # the last mark's note box took the focus and scrolled
         b = tid("review-scan-overlay").bounding_box()
         x, y = b["x"] + b["width"] * share, b["y"] + b["height"] * 0.4
         page.mouse.move(x, y)
