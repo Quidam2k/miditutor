@@ -1,6 +1,6 @@
 """Map each printed system of a scanned piano score to its pixel band, barlines and MusicXML measures.
 
-Usage: review_layout.py [--library DIR] [--force] [slug ...]
+Usage: review_layout.py [--library DIR] [--force] [--band N] [slug ...]
 
 Reads <library>/<slug>.musicxml and <library>/pages/<slug>/NN.png (300-dpi scans). Writes
 review/<slug>.layout.json and review-pages/<slug>/sNN.jpg (one crop per system) under the library,
@@ -445,13 +445,36 @@ def _read_page(path, rgb, angle, per_system, dark_level, grouped, by_gap=False, 
             s["x_right"] = inner.pop()
         s["barlines"] = [s["x_left"], *inner, s["x_right"]]
         s["spacing"] = spacing
-        s["y0"] = max(0, s["staves"][0][0] - BAND_SPACINGS * spacing)
-        s["y1"] = min(height, s["staves"][-1][-1] + BAND_SPACINGS * spacing)
         s["bars"] = len(s["barlines"]) - 1
-    for a, b in zip(raw, raw[1:]):
+    set_bands(raw, height, BAND_SPACINGS)
+    return info, raw, rgb, extra
+
+
+def set_bands(systems, height, band):
+    """Each system's rows y0..y1 on the page: `band` line spacings past its staves, at most halfway to the next."""
+    for s in systems:
+        s["y0"] = max(0, s["staves"][0][0] - band * s["spacing"])
+        s["y1"] = min(height, s["staves"][-1][-1] + band * s["spacing"])
+    for a, b in zip(systems, systems[1:]):
         mid = (a["staves"][-1][-1] + b["staves"][0][0]) // 2
         a["y1"], b["y0"] = min(a["y1"], mid), max(b["y0"], mid)
-    return info, raw, rgb, extra
+
+
+def piece_band(out_dir, slug, band=None):
+    """The band of this piece's crops (#8698): the one asked for, else the one its layout has, else the usual.
+
+    His marks hold positions in the crop, so a piece that has any keeps its band."""
+    review = Path(out_dir) / "review"
+    try:
+        had = json.loads((review / f"{slug}.layout.json").read_text(encoding="ascii")).get("band", BAND_SPACINGS)
+    except (OSError, ValueError):
+        had = BAND_SPACINGS
+    if band is None or band == had:
+        return had
+    events = review / f"{slug}.events.jsonl"
+    if events.exists() and '"mark"' in events.read_text(encoding="utf-8"):
+        raise ValueError(f"{slug} has marks, which would move: its band stays {had}")
+    return band
 
 
 def _rescue_bands(path, rgb, angle, per_system, dark_level, groups, stand_in, spacing, full,
@@ -510,13 +533,14 @@ def write_json(path, data):
         raise
 
 
-def layout_piece(library, slug, out_dir=None):
+def layout_piece(library, slug, out_dir=None, band=None):
     """Lay out one piece, write review/<slug>.layout.json and the crops, return the JSON dict.
 
     out_dir (default: the library) is where review/ and review-pages/ are written.
     """
     library = Path(library)
     out_dir = Path(out_dir) if out_dir else library
+    band = piece_band(out_dir, slug, band)
     score_path = library / f"{slug}.musicxml"
     score = read_score(score_path)
     pages = page_files(library, slug)
@@ -529,7 +553,7 @@ def layout_piece(library, slug, out_dir=None):
     # so a piece the plain read lays out is unchanged unless the re-read really maps more.
     best = None
     for reread in (0, 1, 2, 3, 4) if score["staves_per_system"] > 1 else (0, 1, 2, 4):
-        data, jobs = _build(library, slug, score, score_path, pages, reread)
+        data, jobs = _build(library, slug, score, score_path, pages, reread, band)
         rank = (data["match"] == "exact", sum(1 for x in data["systems"] if x["measures"]))
         if best is None or rank > best[0]:
             best = (rank, data, jobs)
@@ -548,7 +572,7 @@ def layout_piece(library, slug, out_dir=None):
     return data
 
 
-def _build(library, slug, score, score_path, pages, reread):
+def _build(library, slug, score, score_path, pages, reread, band=BAND_SPACINGS):
     """One read of the piece: (layout dict without suspects, [(crop image, crop path)])."""
     page_info, systems, slots, jobs = [], [], [], []
     for page in pages:
@@ -556,6 +580,8 @@ def _build(library, slug, score, score_path, pages, reread):
         page_info.append(info)
         if info["status"] == "error":
             slots.append(None)      # unknown number of systems: one unmappable placeholder
+        if band != BAND_SPACINGS:
+            set_bands(raw, rgb.height, band)
         for s in raw:
             s["index"] = len(systems) + 1
             s["page"] = info["file"]
@@ -599,6 +625,8 @@ def _build(library, slug, score, score_path, pages, reread):
                 "staves_per_system": score["staves_per_system"]},
         "scan": {"bars": sum(s["bars"] for s in systems), "systems": len(systems)},
         "match": match, "pages": page_info, "systems": out_systems}
+    if band != BAND_SPACINGS:
+        data["band"] = band
     return data, jobs
 
 
@@ -663,6 +691,8 @@ def main(argv=None):
     ap.add_argument("--library", default=str(DEFAULT_LIBRARY))
     ap.add_argument("--out-dir", default=None, help="write review/ and review-pages/ here instead (testing)")
     ap.add_argument("--force", action="store_true")
+    ap.add_argument("--band", type=int, help=f"line spacings kept above and below each system in its crop (usually "
+                    f"{BAND_SPACINGS}); remembered for the piece. For low or high notes that would be cut off (use with --force)")
     args = ap.parse_args(argv)
     library = Path(args.library)
     out_dir = Path(args.out_dir) if args.out_dir else library
@@ -677,7 +707,7 @@ def main(argv=None):
                 write_json(out_dir / "review" / f"{slug}.layout.json", add_suspects(current, library / f"{slug}.musicxml"))
                 print(f"{slug}: suspects added")
                 continue
-            d = layout_piece(library, slug, out_dir)
+            d = layout_piece(library, slug, out_dir, args.band)
             print(f"{slug}: {d['match']} scan={d['scan']['bars']} xml={d['xml']['measures']} "
                   f"systems={d['scan']['systems']}")
         except Exception as exc:  # report and carry on with the next slug

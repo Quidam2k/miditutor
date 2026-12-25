@@ -5,7 +5,8 @@ Usage: flatten_photo.py OUT_DIR PHOTO [PHOTO ...]     writes OUT_DIR/01.png, 02.
 Every staff's five lines are traced across the page, and the page is redrawn so that those lines are
 straight, level and STAFF_SPACE px apart, the system's left and right edges are upright, and the light is
 even. review_layout.py (and OMR) then read it like any other page. Never writes over an existing page,
-and writes nothing at all when one of the photos can't be flattened. Only numpy and Pillow are needed.
+and writes nothing at all when one of the photos can't be flattened. It can't tell an upside-down photo,
+so look at the pages, and check the number of lines it prints for each. Only numpy and Pillow are needed.
 """
 import argparse
 from pathlib import Path
@@ -24,6 +25,8 @@ LINE_INK = 0.10             # all five lines need at least this much ink over a 
 JOIN = 0.6                  # a strip continues a staff when it sits within this many staff spaces of it
 MIN_WIDTH = 0.4             # a staff crosses at least this much of the photo; anything shorter is not one
 MIN_FILLED = 0.6            # ...and is seen in at least this much of the strips it crosses (wood grain is not)
+SHORT_WIDTH = 0.12          # a piece of staff this wide, though, is music that would be lost: the photo is refused
+DARK = 0.6                  # paper in a shadow still has this much of the page's usual light; the desk has less
 END_GAP = 2                 # a staff ends where its lines are gone for this many staff spaces...
 END_RUN = 0.8               # ...or come back for less than this (the brace beside it)
 TOP, BOTTOM = 22, 12        # staff spaces kept above the first staff (the title) and below the last
@@ -43,7 +46,7 @@ class FlattenError(ValueError):
     """This photo can't be flattened; the message says why."""
 
 
-def ink_map(gray):
+def ink_map(gray, off_page=OFF_PAGE):
     """0 = paper, 1 = black, with the light evened out: each pixel against the paper around it.
     What lies beside the page (the piano, the desk) counts as paper, or its grain reads as staff lines."""
     g = Image.fromarray(gray)
@@ -51,7 +54,7 @@ def ink_map(gray):
     paper = small.filter(ImageFilter.MaxFilter(9)).filter(ImageFilter.GaussianBlur(4)).resize(g.size, Image.BILINEAR)
     paper = np.maximum(np.asarray(paper, np.float32), 1)
     ink = np.clip(1 - gray.astype(np.float32) / paper, 0, 1)
-    ink[paper < OFF_PAGE * np.percentile(paper, 75)] = 0
+    ink[paper < off_page * np.percentile(paper, 75)] = 0
     return ink
 
 
@@ -100,8 +103,11 @@ def find_chains(ink):
                 min(near, key=lambda c: abs(_ahead(c, x) - y)).append((x, y, d))
             else:
                 chains.append([(x, y, d)])
-    chains = [c for c in chains if c[-1][0] - c[0][0] >= MIN_WIDTH * w and
+    chains = [c for c in chains if c[-1][0] - c[0][0] >= SHORT_WIDTH * w and
               len(c) >= MIN_FILLED * (c[-1][0] - c[0][0]) / STEP]
+    for c in chains:
+        if c[-1][0] - c[0][0] < MIN_WIDTH * w:
+            raise FlattenError(f"a short piece of staff at x {c[0][0]:.0f}-{c[-1][0]:.0f}, y {c[0][1]:.0f} would be left out")
     return sorted(chains, key=lambda c: np.median([p[1] for p in c]))
 
 
@@ -190,6 +196,25 @@ def _staff_ends(ink, lines, middle, d):
             at += step
         ends.append(last if step < 0 else last + run - 1)
     return ends
+
+
+def _runs_on(ink, staff):
+    """True when the five lines go on past the staff's ends: a glare or a shadow cut it short there."""
+    h, w = ink.shape
+    d = staff["space"]
+    curves = [_level_out(line, staff["left"], staff["right"]) for line in staff["lines"]]
+    def dark(y, x, reach):
+        rows = np.round(y).astype(int)
+        return np.max([ink[np.clip(rows + k, 0, h - 1), x] for k in range(-reach, reach + 1)], axis=0)
+    for x in (np.arange(0, max(0, int(staff["left"] - END_GAP * d))), np.arange(min(w, int(staff["right"] + END_GAP * d)), w)):
+        run = int(6 * d)
+        if len(x) < run:
+            continue
+        on = np.sum([dark(c(x), x, int(.2 * d)) > .15 for c in curves], axis=0) >= 4
+        gaps = np.sum([dark((a(x) + b(x)) / 2, x, 0) < .1 for a, b in zip(curves, curves[1:])], axis=0) >= 3
+        if np.convolve(on & gaps, np.ones(run), "valid").max() >= .7 * run:
+            return True
+    return False
 
 
 def _level_out(line, left, right):
@@ -291,7 +316,11 @@ def _barline_lean(page, y0, y1):
     hits = [x for x in np.where(best >= LEAN_INK * height)[0] if best[x] == best[max(0, x - 6):x + 7].max()]
     if len(hits) < 2 or hits[-1] - hits[0] < width / 4:
         return None
-    return np.polynomial.Polynomial.fit(hits, lean[hits], min(2, len(set(np.array(hits) // 40)) - 1))
+    # a double bar is one place, not two, or the curve between it and the next swings wildly
+    places = np.split(np.array(hits), np.where(np.diff(hits) > width / 20)[0] + 1)
+    at, leans = [p.mean() for p in places], [lean[p].mean() for p in places]
+    fit = np.polynomial.Polynomial.fit(at, leans, min(2, len(places) - 1))
+    return lambda x: np.clip(fit(x), min(leans) - 1, max(leans) + 1)
 
 
 def _ink_barlines(page, y0, y1):  # #8698
@@ -304,16 +333,23 @@ def _ink_barlines(page, y0, y1):  # #8698
             ink = block.mean(axis=0)
             while len(group) < BARLINE_WIDTH:       # widen it towards the side with more ink
                 left, right = max(0, group[0] - 1), min(block.shape[1] - 1, group[-1] + 1)
+                if np.any((np.abs(crosses - left) < 3) & (crosses < group[0])) or \
+                        np.any((np.abs(crosses - right) < 3) & (crosses > group[-1])):
+                    break                           # the other line of a double bar: keep the gap
                 group = np.append(group, right) if ink[right] >= ink[left] else np.insert(group, 0, left)
             block[:, group] = np.maximum(block[:, group], .75)
 
 
 def flatten(image, per_system=2):
-    """The photo as a flat gray page. Raises FlattenError when its staves can't be traced."""
+    """The photo as a flat gray page (its .info["lines"]: how many lines of music it has). Raises
+    FlattenError when its staves can't be traced."""
     gray = ImageOps.exif_transpose(image).convert("L")
     gray.thumbnail((MAX_PHOTO, MAX_PHOTO), Image.LANCZOS)
     ink = ink_map(np.asarray(gray))
     staves = [trace_staff(ink, chain) for chain in find_chains(ink)]
+    shaded = ink_map(np.asarray(gray), DARK)
+    if any(_runs_on(shaded, s) for s in staves):
+        raise FlattenError("a line of music goes on past where it could be followed (a shadow or a glare?)")
     if not staves or len(staves) % per_system:
         raise FlattenError(f"found {len(staves)} staves, but every line of music should have {per_system}")
     systems = [staves[i:i + per_system] for i in range(0, len(staves), per_system)]
@@ -326,10 +362,15 @@ def flatten(image, per_system=2):
     page = _redraw(ink, knots, x_right, size)
     if per_system > 1:
         rows = [[k["y"] for k in knots if k["system"] == n] for n in range(len(systems))]
-        page = _redraw(ink, knots, x_right, size, [_barline_lean(page, ys[0], ys[-1]) for ys in rows])
+        leans = [_barline_lean(page, ys[0], ys[-1]) for ys in rows]
+        if None in leans:
+            raise FlattenError(f"line {leans.index(None) + 1}: no barlines join its staves (was a staff missed?)")
+        page = _redraw(ink, knots, x_right, size, leans)
         for ys in rows:
             _ink_barlines(page, ys[0], ys[-1])
-    return Image.fromarray(np.round(255 * (1 - page)).astype(np.uint8))
+    flat = Image.fromarray(np.round(255 * (1 - page)).astype(np.uint8))
+    flat.info["lines"] = len(systems)
+    return flat
 
 
 def main(argv=None):
@@ -353,7 +394,7 @@ def main(argv=None):
     args.out_dir.mkdir(parents=True, exist_ok=True)
     for photo, page, target in zip(args.photos, pages, targets):
         page.save(target, dpi=(300, 300))
-        print(f"{photo.name} -> {target.name} {page.width}x{page.height}")
+        print(f"{photo.name} -> {target.name} {page.width}x{page.height}, {page.info['lines']} lines of music")
     return 0
 
 

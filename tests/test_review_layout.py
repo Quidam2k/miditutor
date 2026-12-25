@@ -69,6 +69,28 @@ def test_empty_scan():
     assert review_layout.map_measures([], [1], 4) == []
 
 
+def test_bands_stop_halfway_to_the_next_system():
+    line = lambda top: [top + 10 * i for i in range(5)]
+    systems = [{"spacing": 10, "staves": [line(100), line(200)]}, {"spacing": 10, "staves": [line(360), line(460)]}]
+    review_layout.set_bands(systems, 520, 4)
+    assert [(s["y0"], s["y1"]) for s in systems] == [(60, 280), (320, 520)]
+    review_layout.set_bands(systems, 520, 8)
+    assert [(s["y0"], s["y1"]) for s in systems] == [(20, 300), (300, 520)]
+
+
+def test_a_roomier_band_is_remembered_and_never_moves_his_marks(tmp_path):
+    review = tmp_path / "review"
+    review.mkdir()
+    assert review_layout.piece_band(tmp_path, "p") == review_layout.BAND_SPACINGS
+    assert review_layout.piece_band(tmp_path, "p", 8) == 8
+    (review / "p.layout.json").write_text('{"band": 8}', encoding="ascii")
+    assert review_layout.piece_band(tmp_path, "p") == 8
+    (review / "p.events.jsonl").write_text('{"kind":"mark"}\n', encoding="utf-8")
+    assert review_layout.piece_band(tmp_path, "p", 8) == 8
+    with pytest.raises(ValueError, match="has marks"):
+        review_layout.piece_band(tmp_path, "p", 4)
+
+
 # ---- real data -----------------------------------------------------------------------------
 
 @needs_library

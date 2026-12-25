@@ -19,6 +19,7 @@ import { BarSpan, MarkNote, NoteBox, barsUnder, describeNotes, markNotes, notesI
 import { BarFit, StaffFit, alignBar, pageLineBar, stepBar } from '../../../shared/reviewOverlay';
 import { drawRangeByPosition } from '../score/drawRange';
 import { useSettingsStore } from '../../store/useSettingsStore';
+import { useTutorStore } from '../../store/useTutorStore';
 import { PieceTrust, trustMark } from '../../../shared/trust';
 import { forOsmd } from '../../engine/osmdXml';
 
@@ -588,6 +589,20 @@ function PieceReview({ slug, onBack }: { slug: string; onBack: () => void }) {
     };
   }, [slug]);
 
+  // #8698: the same piece in the Score list, if it is there, so he can play it from here.
+  const [scoreFile, setScoreFile] = useState<string | null>(null);
+  useEffect(() => {
+    let disposed = false;
+    setScoreFile(null);
+    window.tutorBridge?.listPieces?.().then(
+      (files) => !disposed && setScoreFile(files.find((f) => f.file.replace(/\.(musicxml|xml|mxl)$/i, '') === slug)?.file ?? null),
+      () => undefined,
+    );
+    return () => {
+      disposed = true;
+    };
+  }, [slug]);
+
   const layout = piece?.layout ?? null;
   const systems = useMemo(() => layout?.systems ?? [], [layout]);
   const hasLines = systems.length > 0;
@@ -1025,6 +1040,16 @@ function PieceReview({ slug, onBack }: { slug: string; onBack: () => void }) {
             className="rounded bg-green-700 px-3 py-1 text-sm font-medium hover:bg-green-600 disabled:opacity-40"
           >
             {state.doneAt !== null ? '✔ Submitted' : 'Submit review'}
+          </button>
+        )}
+        {scoreFile && (
+          <button title="Open this piece in the Score tab, ready to play."
+            data-testid="review-play"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => useTutorStore.getState().requestPiece(`file:${scoreFile}`, false)}
+            className="rounded bg-gray-800 px-3 py-1 text-sm hover:bg-gray-700"
+          >
+            Play it in Score
           </button>
         )}
         {state.verified ? (
