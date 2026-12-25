@@ -29,10 +29,13 @@ END_RUN = 0.8               # ...or come back for less than this (the brace besi
 TOP, BOTTOM = 22, 12        # staff spaces kept above the first staff (the title) and below the last
 SIDE = 8                    # staff spaces kept left (the brace) and right of the systems
 FAINTEST = 0.06             # less ink than this is paper
-BLACK = 0.8                 # this much of the staff lines' own ink is black, so a pale corner reads like the rest...
-BLACK_RANGE = (0.2, 0.45)   # ...within these limits
+BLACK = 1.5                 # ink this many times the staff lines' own is black, so a pale corner reads like the
+                            # rest and the lines stay gray: darker, and the heads of a chord run together
+BLACK_RANGE = (0.2, 0.9)    # ...within these limits
 MAX_STAGGER = 3             # the staves of one system end within this many staff spaces of each other
 LEAN = 16                   # a barline may still lean this many px over its system; it is stood upright
+BARLINE_INK = 0.25          # this dark on the flat page (0..1) counts as part of a barline
+BARLINE_WIDTH = 4           # a thin barline is about a fifth of a staff space wide
 LEAN_INK = 0.9              # a line inked over this much of the system's height is a barline
 
 
@@ -274,7 +277,7 @@ def _redraw(ink, knots, x_right, size, leans=None):
 
 def _barline_lean(page, y0, y1):
     """How far the lines that cross a whole system lean, as a function of x (None if fewer than two)."""
-    dark = page[y0:y1 + 1] > .3
+    dark = page[y0:y1 + 1] > BARLINE_INK
     height, width = dark.shape
     t = np.arange(height) / (height - 1) - .5
     best, lean = np.zeros(width), np.zeros(width)
@@ -289,6 +292,20 @@ def _barline_lean(page, y0, y1):
     if len(hits) < 2 or hits[-1] - hits[0] < width / 4:
         return None
     return np.polynomial.Polynomial.fit(hits, lean[hits], min(2, len(set(np.array(hits) // 40)) - 1))
+
+
+def _ink_barlines(page, y0, y1):  # #8698
+    """A thin line that crosses the whole system is redrawn evenly, BARLINE_WIDTH px wide as in print: pale and
+    broken in the photo, it is the one thing review_layout.py needs whole. Nothing else is touched."""
+    block = page[y0:y1 + 1]
+    crosses = np.where((block > BARLINE_INK).mean(axis=0) >= LEAN_INK)[0]
+    for group in np.split(crosses, np.where(np.diff(crosses) > 1)[0] + 1):
+        if 0 < len(group) <= BARLINE_WIDTH:         # a thicker one (the last bar) is whole already
+            ink = block.mean(axis=0)
+            while len(group) < BARLINE_WIDTH:       # widen it towards the side with more ink
+                left, right = max(0, group[0] - 1), min(block.shape[1] - 1, group[-1] + 1)
+                group = np.append(group, right) if ink[right] >= ink[left] else np.insert(group, 0, left)
+            block[:, group] = np.maximum(block[:, group], .75)
 
 
 def flatten(image, per_system=2):
@@ -310,6 +327,8 @@ def flatten(image, per_system=2):
     if per_system > 1:
         rows = [[k["y"] for k in knots if k["system"] == n] for n in range(len(systems))]
         page = _redraw(ink, knots, x_right, size, [_barline_lean(page, ys[0], ys[-1]) for ys in rows])
+        for ys in rows:
+            _ink_barlines(page, ys[0], ys[-1])
     return Image.fromarray(np.round(255 * (1 - page)).astype(np.uint8))
 
 
