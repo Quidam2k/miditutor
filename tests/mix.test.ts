@@ -157,7 +157,8 @@ describe('spliceMix on the real O scores', () => {
     expect(ms.length).toBe(34);
     expect(attr(ms[8], 'divisions')?.textContent).toBe('6');
     expect(new Set(all(doc.documentElement, 'fifths').map((f) => f.textContent))).toEqual(new Set(['0']));
-    expect(attr(ms[0], 'divisions')?.textContent).toBe('4');
+    // Bar 1 keeps the Harder file's own time unit (#7993: it changes when the score is retyped).
+    expect(attr(ms[0], 'divisions')?.textContent).toBe(harder.match(/<divisions>(\d+)/)?.[1]);
   });
 });
 
