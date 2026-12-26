@@ -2,6 +2,8 @@
 """txt2mxl.py - compact hand-transcription text -> MusicXML (piano, 2 staves).
 
 A rest is r; x is a rest that is not drawn, for a second voice that is silent.
+On a measure line, time=6/4 changes the meter from that bar on and double puts a
+double barline at its end.
 
 Usage: python txt2mxl.py input.txt output.musicxml
 """
@@ -320,12 +322,14 @@ def emit_clef(meas, clef, staff):
         E(c, 'line', 2)
 
 
-def build_measure(part, m, idx, is_last, hdr, st, full_len):
+def build_measure(part, m, idx, is_last, hdr, st):
     num = m['num']
     meas = E(part, 'measure', attrib={'number': num})
     if m['pickup'] is not None:
         meas.set('implicit', 'yes')
-    length = m['pickup'] if m['pickup'] is not None else full_len
+    if m['time'] is not None:
+        st['full_len'] = bar_length(*m['time'])
+    length = m['pickup'] if m['pickup'] is not None else st['full_len']
     if m['key'] is not None:
         st['fifths'] = m['key']
 
@@ -337,15 +341,18 @@ def build_measure(part, m, idx, is_last, hdr, st, full_len):
             pa['new-page'] = 'yes'
         E(meas, 'print', attrib=pa)
 
-    if idx == 0 or m['key'] is not None:
+    if idx == 0 or m['key'] is not None or m['time'] is not None:
         attrs = E(meas, 'attributes')
         if idx == 0:
             E(attrs, 'divisions', DIV)
-        E(E(attrs, 'key'), 'fifths', st['fifths'])
-        if idx == 0:
+        if idx == 0 or m['key'] is not None:
+            E(E(attrs, 'key'), 'fifths', st['fifths'])
+        if idx == 0 or m['time'] is not None:
             t = E(attrs, 'time')
-            E(t, 'beats', hdr['beats'])
-            E(t, 'beat-type', hdr['beat_type'])
+            beats, beat_type = m['time'] or (hdr['beats'], hdr['beat_type'])
+            E(t, 'beats', beats)
+            E(t, 'beat-type', beat_type)
+        if idx == 0:
             E(attrs, 'staves', 2)
             c1 = E(attrs, 'clef', attrib={'number': '1'})
             E(c1, 'sign', 'G')
@@ -412,24 +419,45 @@ def build_measure(part, m, idx, is_last, hdr, st, full_len):
         for d in pending:
             emit_direction(meas, d, staff, voice)
 
-    if is_last:
+    if is_last or m['double']:
         b = E(meas, 'barline', attrib={'location': 'right'})
-        E(b, 'bar-style', 'light-heavy')
+        E(b, 'bar-style', 'light-heavy' if is_last else 'light-light')
 
 
 # ---------------------------------------------------------------- file level
+
+def parse_time(v):
+    mm = re.fullmatch(r'(\d+)\s*/\s*(\d+)', v)
+    if not mm:
+        raise ValueError("time must look like 4/4")
+    beats, beat_type = int(mm.group(1)), int(mm.group(2))
+    if beats < 1 or beat_type < 1:
+        raise ValueError("bad time signature")
+    return beats, beat_type
+
+
+def bar_length(beats, beat_type):
+    length = Fraction(beats * 4 * DIV, beat_type)
+    if length.denominator != 1:
+        raise ScoreError("time signature does not give an integer measure length")
+    return int(length)
+
 
 def parse_measure_line(line, ln):
     toks = line.split()
     if len(toks) < 2:
         raise ScoreError(f"line {ln}: measure line needs a number")
     num = toks[1]
-    m = {'num': num, 'key': None, 'pickup': None, 'rehearsal': None,
+    m = {'num': num, 'key': None, 'time': None, 'double': False, 'pickup': None, 'rehearsal': None,
          'system': False, 'page': False, 'voices': {}, 'line': ln}
     for t in toks[2:]:
         try:
             if t.startswith('key='):
                 m['key'] = int(t[4:])
+            elif t.startswith('time='):
+                m['time'] = parse_time(t[5:])
+            elif t == 'double':
+                m['double'] = True
             elif t.startswith('pickup='):
                 _, _, val = parse_plain_dur(t[7:])
                 if val.denominator != 1:
@@ -461,13 +489,7 @@ def parse_header_line(hdr, line, ln):
         elif k == 'key':
             hdr['key'] = int(v)
         elif k == 'time':
-            mm = re.fullmatch(r'(\d+)\s*/\s*(\d+)', v)
-            if not mm:
-                raise ValueError("time must look like 4/4")
-            hdr['beats'] = int(mm.group(1))
-            hdr['beat_type'] = int(mm.group(2))
-            if hdr['beats'] < 1 or hdr['beat_type'] < 1:
-                raise ValueError("bad time signature")
+            hdr['beats'], hdr['beat_type'] = parse_time(v)
         elif k == 'tempo':
             float(v)
             hdr['tempo'] = v
@@ -510,10 +532,7 @@ def convert(src, dst):
     if not measures:
         raise ScoreError("no measures found")
 
-    full_len = Fraction(hdr['beats'] * 4 * DIV, hdr['beat_type'])
-    if full_len.denominator != 1:
-        raise ScoreError("time signature does not give an integer measure length")
-    full_len = int(full_len)
+    full_len = bar_length(hdr['beats'], hdr['beat_type'])
 
     root = ET.Element('score-partwise', {'version': '4.0'})
     if hdr.get('title'):
@@ -529,9 +548,9 @@ def convert(src, dst):
     E(sp, 'part-name', 'Piano')
     part = E(root, 'part', attrib={'id': 'P1'})
 
-    st = {'fifths': hdr['key'], 'acc': {1: {}, 2: {}}, 'ties': {1: {}, 2: {}}}
+    st = {'fifths': hdr['key'], 'full_len': full_len, 'acc': {1: {}, 2: {}}, 'ties': {1: {}, 2: {}}}
     for i, m in enumerate(measures):
-        build_measure(part, m, i, i == len(measures) - 1, hdr, st, full_len)
+        build_measure(part, m, i, i == len(measures) - 1, hdr, st)
 
     nnotes = sum(1 for _ in root.iter('note'))
     ET.indent(root, space='  ')
