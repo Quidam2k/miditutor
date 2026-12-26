@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """txt2mxl.py - compact hand-transcription text -> MusicXML (piano, 2 staves).
 
+A rest is r; x is a rest that is not drawn, for a second voice that is silent.
+
 Usage: python txt2mxl.py input.txt output.musicxml
 """
 import re
@@ -94,7 +96,7 @@ def parse_event(tok, in_triplet):
         raise ValueError(f"unrecognized token {tok!r}")
     ev = {'grace': None, 'dur': 0, 'type': None, 'dotted': False,
           'triplet': False, 'tuplet_start': False, 'tuplet_stop': False,
-          'rest': False, 'notes': [], 'flags': set()}
+          'rest': False, 'hidden': False, 'notes': [], 'flags': set()}
     g = re.fullmatch(r'g(8|16|32)', dur_s)
     if g:
         if in_triplet:
@@ -115,10 +117,12 @@ def parse_event(tok, in_triplet):
         raise ValueError(f"missing content in {tok!r}")
 
     i = 0
-    if content[0] == 'r':
+    # x is a rest that is not drawn: it only keeps time where a second voice is silent
+    if content[0] in 'rx':
         if ev['grace']:
             raise ValueError(f"grace rest not allowed: {tok!r}")
         ev['rest'] = True
+        ev['hidden'] = content[0] == 'x'
         i = 1
     else:
         while True:
@@ -152,6 +156,8 @@ def parse_event(tok, in_triplet):
         if ch in ev['flags']:
             raise ValueError(f"duplicate flag {ch!r} in {tok!r}")
         ev['flags'].add(ch)
+    if ev['hidden'] and ev['flags']:
+        raise ValueError(f"no flags on a hidden rest: {tok!r}")
     if ev['rest'] and (ev['flags'] - {'^'}):
         raise ValueError(f"only fermata flag is allowed on a rest: {tok!r}")
     return ev
@@ -236,6 +242,8 @@ def emit_event(meas, ev, voice, staff, st):
         tie_start = False
         show = None
         if p is None:
+            if ev['hidden']:
+                n.set('print-object', 'no')
             E(n, 'rest')
         else:
             key = (p['step'], p['octave'])
