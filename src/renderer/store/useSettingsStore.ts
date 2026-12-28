@@ -1,3 +1,4 @@
+import { addRun, runsToday, type DrillRuns } from '../engine/Homework';
 import { create } from 'zustand';
 import type { Reaction } from '../engine/TempoClimb';
 import { EYES_UP_START_MS, EyesUpMode } from '../engine/EyesUp';
@@ -192,7 +193,9 @@ interface SettingsState {
   toggleFavoritePiece: (title: string) => void;
   setPieceVersion: (slug: string, file: string) => void;
   countIntervalCorrect: () => void;
-  markHomeworkPracticed: (id: string) => void;
+  /** #8834: today's times through each drill; the item is ticked when it reaches its goal. */
+  drillRuns: DrillRuns;
+  countHomeworkRun: (id: string, goal: number) => void;
 }
 
 export type PrefKey = 'grazeMs' | 'minVelocity' | 'keepAwake' | 'trainingWheels' | 'hintsOffNew' | 'keyFirst' | 'eyesUp' | 'eyesUpMs' | 'readAhead' | 'keepClick' | 'keepStepUp' | 'climbOn' | 'climbReaction' | 'rolandClick' | 'adviceOn' | 'celebrateChime' | 'celebrateWave' | 'celebrateFinale' | 'wrapAtEnd' | 'glideHeld' | 'missSound' | 'missVolume' | 'missKind' | 'playOn' | 'soundKeys' | 'pianoSound' | 'miniStaff' | 'scoreWheelFingers' | 'keyWheelFingers' | 'everyBarNumbers' | 'stripFitInk' | 'blockTipSeen' | 'climbTipSeen' | 'wristReminder' | 'spotClean'; // #7230: + wrapAtEnd; #7229: + glideHeld
@@ -217,6 +220,7 @@ export const useSettingsStore = create<SettingsState>()(
       pieceVersions: {},
       intervalGoal: { day: '', correct: 0 },
       homeworkPracticed: {},
+      drillRuns: { day: '', counts: {} },
       backwardTargets: '3,5',
       lastPiece: null,
       lastView: 'practice',
@@ -372,7 +376,14 @@ export const useSettingsStore = create<SettingsState>()(
           const day = localDay();
           return { intervalGoal: { day, correct: (s.intervalGoal.day === day ? s.intervalGoal.correct : 0) + 1 } };
         }),
-      markHomeworkPracticed: (id) => set((s) => ({ homeworkPracticed: { ...s.homeworkPracticed, [id]: localDay() } })),
+      countHomeworkRun: (id, goal) =>
+        set((s) => {
+          const day = localDay();
+          const drillRuns = addRun(s.drillRuns, id, day);
+          return runsToday(drillRuns, id, day) < goal
+            ? { drillRuns }
+            : { drillRuns, homeworkPracticed: { ...s.homeworkPracticed, [id]: day } };
+        }),
     }),
     {
       name: 'miditutor-settings',

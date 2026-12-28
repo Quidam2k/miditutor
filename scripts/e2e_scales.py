@@ -99,7 +99,17 @@ with sync_playwright() as p:
     for offset in mirrored(NATURAL_UP):
         strike(40 + offset)
     page.wait_for_timeout(1600)
-    check("Both hands done" in body.inner_text() and not key_labels(), "#5634 both hands done, no numbers on keys", key_labels())
+    # #8834: three times through (both hands each) before it is done; the next starts by itself.
+    def through(hand_start: int) -> None:
+        for offset in mirrored(NATURAL_UP):
+            strike(hand_start + offset)
+        page.wait_for_timeout(1600)
+
+    check("Right hand" in body.inner_text() and "1 of 3 times through" in body.inner_text(), "#8834 one time through, round again")
+    for n in (2, 3):
+        through(52)
+        through(40)
+    check("Done, 3 of 3" in body.inner_text() and not key_labels(), "#8834 done at three, no numbers on keys", key_labels())
     page.get_by_test_id("scale-restart").click()
     page.wait_for_timeout(200)
     check("Right hand" in body.inner_text() and set(key_labels().values()) == {"1"}, "#5634 Restart after done: right hand again", key_labels())
