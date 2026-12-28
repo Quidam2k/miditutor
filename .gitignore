@@ -115,4 +115,5 @@ docs/pinocchio-todd-steps.md
 scripts/local_config.json
 scripts/local.env
 scripts/.deployed-pinocchio
+scripts/.relaunch-pinocchio
 scripts/local.bat

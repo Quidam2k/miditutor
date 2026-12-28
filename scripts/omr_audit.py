@@ -19,7 +19,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).parent))
 from annotate_scan import (
-    Score, _children, _child, _text, _name, _note_pitch, _duration, _fraction,
+    Score, _children, _child, _text, _name, _note_pitch, _duration, _fraction, sign_needs,
 )
 
 # Pitch and rhythm are judged apart: a wrong note teaches him wrong; a timing fault misplaces right notes. #9625
@@ -148,7 +148,7 @@ def tuplet_flags(score, flag):
     divisions = None
     for index, measure in enumerate(score.measures, 1):
         expected = bar_quarters(measure)
-        opened = {}
+        opened, crossed, brackets = {}, [], defaultdict(list)
         voices = defaultdict(lambda: [Fraction(0), Fraction(0), False])  # held, unscaled, has triplet
         for element in measure["element"]:
             name = _name(element)
@@ -159,13 +159,14 @@ def tuplet_flags(score, flag):
             staff = _text(element, "staff", "1")
             for tuplet in (e for e in element.iter() if _name(e) == "tuplet"):
                 number = tuplet.get("number", "1")
+                if _child(element, "chord") is None:
+                    brackets[staff].append(tuplet.get("type"))
                 if tuplet.get("type") == "start":
                     opened[number] = staff
                 elif tuplet.get("type") == "stop":
                     began = opened.pop(number, staff)
                     if began != staff:
-                        flag(index, int(staff), "cross_staff_tuplet",
-                             f"triplet bracket starts on staff {began} and stops on staff {staff}")
+                        crossed.append((began, staff))
             duration = _duration(element, divisions)
             if _child(element, "chord") is not None or duration is None:
                 continue
@@ -181,6 +182,11 @@ def tuplet_flags(score, flag):
                 lane[2] = True
             except (TypeError, ValueError, ZeroDivisionError):
                 lane[1] += duration
+        for began, staff in crossed:
+            # Both hands can have a triplet at once under one number (March bar 1): each staff's own come in pairs.
+            if any(brackets[s] != ["start", "stop"] * (len(brackets[s]) // 2) for s in (began, staff)):
+                flag(index, int(staff), "cross_staff_tuplet",
+                     f"triplet bracket starts on staff {began} and stops on staff {staff}")
         if not expected:
             continue
         tolerance = Fraction(1, 64)
@@ -227,12 +233,135 @@ def start_flags(score, fills, flag):
 
 # #8342: a major 10th (16 semitones) is the widest chord one hand is asked to hold, and four or
 # more notes at once fit only within a 9th (14): Love Dance bar 14's G4 B4 G5 B5 is a 10th, but unplayable.
+def bar_events(score):
+    """Per measure, [(onset, end, note, staff, voice)] in quarters, grace notes and chord members included."""
+    divisions, bars = None, []
+    for measure in score.measures:
+        cursor, head, events = Fraction(0), Fraction(0), []
+        for element in measure["element"]:
+            name = _name(element)
+            if name == "attributes" and _text(element, "divisions") is not None:
+                divisions = _fraction(_text(element, "divisions"))
+            elif name in ("backup", "forward"):
+                cursor += (_duration(element, divisions) or 0) * (-1 if name == "backup" else 1)
+            elif name == "note":
+                grace, chord = (_child(element, tag) is not None for tag in ("grace", "chord"))
+                length = 0 if grace else _duration(element, divisions) or 0
+                if not chord:
+                    head = cursor
+                    cursor += length
+                events.append((head, head + length, element, _text(element, "staff", "1"), _text(element, "voice", "1")))
+        bars.append(events)
+    return bars
+
+
+def shared_lines(score, bars):
+    """#8699: (bar, staff) places where one line of notes is right but written across two voices, or across
+    both hands: laid end to end they fill the bar on time, though no voice fills it alone (O bar 2, The Stormy Sea bar 2)."""
+    def fills(events, expected):
+        at = Fraction(0)
+        heads = [e for e in events if _child(e[2], "chord") is None and _child(e[2], "grace") is None]
+        for start, end in sorted((start, end) for start, end, *_ in heads):
+            if start != at:
+                return False
+            at = end
+        return at == expected
+
+    right = set()
+    for index, (measure, events) in enumerate(zip(score.measures, bars), 1):
+        expected = bar_quarters(measure)
+        if not expected:
+            continue
+        staves = {event[3] for event in events}
+        right |= {(index, staff) for staff in staves
+                  if fills(events, expected) or fills([e for e in events if e[3] == staff], expected)}
+    return right
+
+
+def half_bars(score, fills):
+    """#8699: the short bars either side of a repeat sign that make one full bar together, both hands alike."""
+    def held(index):
+        staves = {}
+        for (staff, _), length in fills[index].items():
+            staves[staff] = max(staves.get(staff, 0), length)
+        return next(iter(staves.values())) if len(set(staves.values())) == 1 else None
+
+    found, opening = set(), 0
+    for index, measure in enumerate(score.measures):
+        turns = {e.get("direction") for bar in _children(measure["element"], "barline") for e in _children(bar, "repeat")}
+        if "forward" in turns:
+            opening = index
+        if "backward" not in turns:
+            continue
+        for other in {opening, index + 1} & set(range(len(fills))) - {index}:
+            expected, lengths = bar_quarters(measure), (held(index), held(other))
+            if all(lengths) and expected and sum(lengths) == expected == bar_quarters(score.measures[other]):
+                found |= {index + 1, other + 1}
+        opening = index + 1
+    return found
+
+
+def voice_flags(score, bars, right, flag):
+    """short_voice (#8699): two voices share a staff and one doesn't fill the bar, with no rest to say why.
+
+    bar_length passes such a bar because the other voice fills it. Usually homr dropped the long note
+    or took one from the singer's staff; about 1 in 5 is the page's own shorthand, so "may be misread".
+    """
+    slack = Fraction(1, 64)
+    for index, (measure, events) in enumerate(zip(score.measures, bars), 1):
+        expected, lanes = bar_quarters(measure), {}
+        if not expected:
+            continue
+        for start, end, note, staff, voice in events:
+            if _child(note, "grace") is None:
+                lanes.setdefault(staff, {}).setdefault(voice, []).append((start, end, _child(note, "rest") is None))
+        for staff, voices in sorted(lanes.items()):
+            for voice, lane in voices.items():
+                first = min(start for start, _, _ in lane)
+                if first >= expected:  # homr left out the <backup>: the voice starts the bar (#9644)
+                    voices[voice] = [(start - first, end - first, note) for start, end, note in lane]
+            sounding = {v: sorted(lane) for v, lane in voices.items() if any(note for _, _, note in lane)}
+            if len(sounding) < 2 or staff not in ("1", "2") or (index, staff) in right:
+                continue
+            full = max(end for lane in voices.values() for _, end, _ in lane)
+            target = full if index in (1, len(score.measures)) else expected
+            for voice, lane in sorted(sounding.items()):
+                at, why = Fraction(0), []
+                for start, end, _ in lane:
+                    if start > at + slack:
+                        why.append(f"nothing from beat {float(at + 1):g} to {float(start + 1):g}")
+                    at = max(at, end)
+                if at < target - slack:
+                    why.append(f"stops at beat {float(at + 1):g}")
+                if at > expected + slack:
+                    why.append("runs past the barline")
+                if why:
+                    flag(index, int(staff), "short_voice", f"may be misread: voice {voice} " + ", ".join(why))
+
+
+def sign_flags(score, bars, flag):
+    """extra_sign (#8699): a sign that repeats one earlier in the bar, or that the key already gives."""
+    keys = {}
+    for index, (measure, events) in enumerate(zip(score.measures, bars), 1):
+        for attributes in _children(measure["element"], "attributes"):
+            for key in _children(attributes, "key"):
+                for staff in [key.get("number")] if key.get("number") else ["1", "2"]:
+                    keys[staff] = int(_text(key, "fifths", "0"))
+        for staff in ("1", "2"):
+            notes = [(start, note) for start, _, note, where, _ in events if where == staff]
+            extra = [n for n, _, spare in sign_needs(notes, keys.get(staff, 0)) if spare]
+            if extra:
+                names = ", ".join(f"{_text(n, 'accidental')} on {note_name(midi(*_note_pitch(n)))}" for n in extra)
+                flag(index, int(staff), "extra_sign", f"possible extra sign: {names}")
+
+
 HAND_SPAN = 16
 FULL_HAND_SPAN = 14
 
 
 def lint_score(score):
-    flags, fills = [], voice_fills(score)
+    flags, fills, bars = [], voice_fills(score), bar_events(score)
+    right, halves = shared_lines(score, bars), half_bars(score, fills)
 
     def flag(index, staff, check, detail):
         flags.append(dict(measure=index, number=score.measures[index - 1]["number"],
@@ -287,7 +416,7 @@ def lint_score(score):
             if any(v > expected + Fraction(1, 64) for v in voices):
                 flag(index, staff, "bar_length", f"overfull: voices hold {sorted(set(voices))}, expected {expected}")
             elif (voices and all(v < expected - Fraction(1, 64) for v in voices)
-                  and index not in (1, len(score.measures))):
+                  and index not in (1, len(score.measures)) and index not in halves and (index, str(staff)) not in right):
                 flag(index, staff, "bar_length", f"underfull: voices hold {sorted(set(voices))}, expected {expected}")
         for before, current, after in zip(melody, melody[1:], melody[2:]):
             a, b, c = before[1], current[1], after[1]
@@ -312,6 +441,8 @@ def lint_score(score):
                          note_name(value) + " start without matching stop in next 8 notes")
                 pending[value] += 1
     tuplet_flags(score, flag)
+    voice_flags(score, bars, right, flag)
+    sign_flags(score, bars, flag)
     start_flags(score, fills, flag)
     # The bar content the piece usually has vs its declared meter: a misread time signature. #9625
     declared = Counter(bar_quarters(m) for m in score.measures)

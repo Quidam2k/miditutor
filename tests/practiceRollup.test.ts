@@ -289,6 +289,10 @@ describe('runs (#6530 D)', () => {
       expect(slow(played(2 / 3, true, { 18: 1000 }))).toEqual([[3, 1]]);
       expect(slow(played(2 / 3, true, { 18: 400 }))).toEqual([]); // twice the short eighth, but not half a beat late
     });
+    it('the time a grace run took is no pause in a swing piece either (#8892)', () => {
+      const entries = played(2 / 3, true, { 9: 1500 }).map((e) => ('step' in e && e.step === 9 ? { ...e, afterRun: true } : e));
+      expect(slow(entries)).toEqual([]);
+    });
     it('straight pieces log no beat and count as before', () => {
       expect(slow(played(0.5, false, { 9: 1500 }))).toEqual([[2, 1]]);
     });

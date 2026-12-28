@@ -121,12 +121,19 @@ his_marks() {
   (( found != 1 ))  # 1 = none; 2 = it can't be read, which is not none
 }
 
+# overlay_state <name>: ok | no-overlay | no-scan, for the library's copy of that score.
+overlay_state() {
+  local lib=$LIBRARY
+  if command -v cygpath > /dev/null; then lib=$(cygpath -m "$lib"); fi
+  MIDITUTOR_LIBRARY=$lib python "$(dirname "$0")/deliver_piece.py" --overlay-state "$1" | cut -f1 | tr -d '\r'
+}
+
 stamp=$(date +%Y-%m-%d-%H%M%S)
 
 # copy_to <mac|solace> <what to call it> <hidden name for a file on its way> <backups folder>: copies the files in $list.
 copy_to() {
   local box=$1 where=$2 next=$3$stamp-$$ backups=$4 base=$LIBRARY/review/$1-base
-  local f i name sum was there kept ready todo match scores=() plain=() theirs=() ours=() changed=() his=()
+  local f i name sum was there kept ready todo match state scores=() plain=() theirs=() ours=() changed=() his=() unseen=() noscan=()
   mapfile -t todo < "$list"
   for f in "${todo[@]}"; do
     name=${f##*/}
@@ -135,6 +142,15 @@ copy_to() {
     sum=$("on_$box" "if [ -e $there ]; then md5 -q $there; else echo none; fi")
     if [[ $box == mac && $sum != none ]] && his_marks "$name"; then his+=("$name"); continue; fi
     match=
+    # A scanned piece is new to a box only with its overlay ready in Review (#8789): deliver_piece.py.
+    if [[ $sum == none ]]; then
+      state=$(overlay_state "$name") || state=
+      case $state in
+        ok) ;;
+        no-scan) noscan+=("$name") ;;
+        *) unseen+=("$name"); continue ;;
+      esac
+    fi
     if [[ $sum == none ]] || known_copy "$base" "$name" "$sum"; then scores+=("$f"); theirs+=("$sum"); ours+=("$match"); else changed+=("$name"); fi
   done
   echo "To $where: $(( ${#scores[@]} + ${#plain[@]} )) to copy"
@@ -146,6 +162,14 @@ copy_to() {
   if (( ${#his[@]} )); then
     echo "Not copied, he has set fingers or ties on it: Review sends it when it opens: ${#his[@]}"
     printf '  %s\n' "${his[@]}"
+  fi
+  if (( ${#unseen[@]} )); then
+    echo "Not copied, scanned but no overlay in Review yet (scripts/deliver_piece.py <slug> go): ${#unseen[@]}"
+    printf '  %s\n' "${unseen[@]}"
+  fi
+  if (( ${#noscan[@]} )); then
+    echo "New with no scan on file, not checked for review: ${#noscan[@]}"
+    printf '  %s\n' "${noscan[@]}"
   fi
   if (( DRY )); then return 0; fi
   for f in "${plain[@]}"; do "to_$box" "$f" "${f##*/}"; done

@@ -73,7 +73,8 @@ export function PianoKeyboard88({ green, red, held, tied, fadeMs, labels, tiedLa
     if (red?.has(k.midi)) return '#ef4444';
     if (green?.has(k.midi)) return '#22c55e';
     if (held?.has(k.midi)) return '#818cf8';
-    if (tied?.has(k.midi)) return k.white ? '#bbf7d0' : '#166534';
+    // #8893: the held family (blue-violet), never the green of a key to strike.
+    if (tied?.has(k.midi)) return k.white ? '#c7d2fe' : '#3730a3';
     return k.white ? '#f8fafc' : '#111827';
   };
   // Numeral paint for a key's label: by hand when hands are known (#11555), else the old rule.
@@ -83,7 +84,7 @@ export function PianoKeyboard88({ green, red, held, tied, fadeMs, labels, tiedLa
       const left = leftHand.has(k.midi);
       return { fill: left ? '#000000' : '#ffffff', stroke: left ? '#ffffff' : '#000000', 'data-hand': left ? 'L' : 'R' };
     }
-    const fill = faint ? (k.white ? '#15803d' : '#bbf7d0') : k.white || yellow === k.midi ? '#111827' : '#ffffff';
+    const fill = faint ? (k.white ? '#3730a3' : '#c7d2fe') : k.white || yellow === k.midi ? '#111827' : '#ffffff';
     return { fill, stroke: undefined, 'data-hand': undefined };
   };
   const middleC = keys.find((k) => k.midi === 60);
@@ -120,7 +121,7 @@ export function PianoKeyboard88({ green, red, held, tied, fadeMs, labels, tiedLa
       {keys.filter((k) => !k.white).map((k) => (
         <rect key={k.midi} x={k.x} y={0} width={BLACK_W} height={blackH} fill={fill(k)} stroke={OUTLINE} strokeWidth={0.4} {...events(k)} />
       ))}
-      {/* #5514: an inset green outline, over the neighbours, marks a held-over key he isn't holding yet. */}
+      {/* #5514: an inset dashed outline, over the neighbours, marks a held-over key he isn't holding yet. */}
       {tied && keys.filter((k) => tied.has(k.midi) && !held?.has(k.midi) && !green?.has(k.midi) && !red?.has(k.midi)).map((k) => (
         <rect
           key={`tied-${k.midi}`}
@@ -129,8 +130,9 @@ export function PianoKeyboard88({ green, red, held, tied, fadeMs, labels, tiedLa
           width={(k.white ? WHITE_W : BLACK_W) - 1.4}
           height={(k.white ? height : blackH) - 1.4}
           fill="none"
-          stroke="#22c55e"
+          stroke="#4f46e5"
           strokeWidth={1.2}
+          strokeDasharray="2.5 1.5"
           pointerEvents="none"
           data-tied={k.midi}
         />

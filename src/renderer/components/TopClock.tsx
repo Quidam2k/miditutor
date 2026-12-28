@@ -42,7 +42,7 @@ export function TopClock() {
   const date = now.toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' });
   const time = now.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
   return (
-    <div className="flex min-w-0 items-center gap-3 whitespace-nowrap text-sm text-gray-300" data-testid="top-clock">
+    <div className="flex shrink-0 items-center gap-3 whitespace-nowrap text-sm text-gray-300" data-testid="top-clock">
       <span data-testid="clock-now">{date} · {time}</span>
       {tally && (
         <span className="text-gray-400" title="Practice time: from your first note, leaving out gaps over 10 minutes" data-testid="practice-count">

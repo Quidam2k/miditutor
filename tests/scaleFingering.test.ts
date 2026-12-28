@@ -47,3 +47,17 @@ describe('scaleFingers', () => {
     expect(scaleFingers('H', 'major', 'RH')).toBeNull();
   });
 });
+
+describe('one octave, for a 25-key keyboard (#6294)', () => {
+  it('C major turns once and ends on the little finger', () => {
+    expect(scaleFingers('C', 'major', 'RH', 1)).toEqual([1, 2, 3, 1, 2, 3, 4, 5, 4, 3, 2, 1, 3, 2, 1]);
+    expect(scaleFingers('C', 'major', 'LH', 1)).toEqual([5, 4, 3, 2, 1, 3, 2, 1, 2, 3, 1, 2, 3, 4, 5]);
+  });
+  it.each(every)('%s %s %s has a finger for each note', (key, type, hand) => {
+    const fingers = scaleFingers(key, type, hand, 1);
+    if (fingers) expect(fingers).toHaveLength(scaleOffsets(type, 1).length);
+  });
+  it('fits 25 keys from any starting note of the lower octave', () => {
+    for (const type of TYPES) expect(Math.max(...scaleOffsets(type, 1))).toBe(12);
+  });
+});

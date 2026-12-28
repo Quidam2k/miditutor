@@ -199,6 +199,18 @@ export function matchesTriad(held: Iterable<number>, pcs: number[]): boolean {
   return heldPcs.size === pcs.length && pcs.every((p) => heldPcs.has(p));
 }
 
+/** #8834: times through a scale, arpeggio or triad drill before it is ticked, unless the item says. */
+export const DRILL_GOAL = 3;
+export const drillGoal = (item: Pick<HomeworkItem, 'daily_goal'>): number =>
+  item.daily_goal && item.daily_goal > 0 ? item.daily_goal : DRILL_GOAL;
+
+/** #8834: today's times through, per homework item; a new local day starts from nothing. */
+export interface DrillRuns { day: string; counts: Record<string, number> }
+export const runsToday = (runs: DrillRuns, id: string, day: string): number =>
+  (runs.day === day && runs.counts[id]) || 0;
+export const addRun = (runs: DrillRuns, id: string, day: string): DrillRuns =>
+  ({ day, counts: { ...(runs.day === day ? runs.counts : {}), [id]: runsToday(runs, id, day) + 1 } });
+
 /** Never-practiced items first (shuffled), then the rest oldest-practiced first. */
 export function orderUnpracticed<T extends { id: string }>(
   items: T[],

@@ -99,7 +99,17 @@ with sync_playwright() as p:
     for offset in mirrored(NATURAL_UP):
         strike(40 + offset)
     page.wait_for_timeout(1600)
-    check("Both hands done" in body.inner_text() and not key_labels(), "#5634 both hands done, no numbers on keys", key_labels())
+    # #8834: three times through (both hands each) before it is done; the next starts by itself.
+    def through(hand_start: int) -> None:
+        for offset in mirrored(NATURAL_UP):
+            strike(hand_start + offset)
+        page.wait_for_timeout(1600)
+
+    check("Right hand" in body.inner_text() and "1 of 3 times through" in body.inner_text(), "#8834 one time through, round again")
+    for n in (2, 3):
+        through(52)
+        through(40)
+    check("Done, 3 of 3" in body.inner_text() and not key_labels(), "#8834 done at three, no numbers on keys", key_labels())
     page.get_by_test_id("scale-restart").click()
     page.wait_for_timeout(200)
     check("Right hand" in body.inner_text() and set(key_labels().values()) == {"1"}, "#5634 Restart after done: right hand again", key_labels())
@@ -115,7 +125,17 @@ with sync_playwright() as p:
     names = [t.split()[0] for t in notes.all_inner_texts()]
     check(names[13] == "D#" and names[15] == "D#", "harmonic keeps the raised seventh", names)
 
+    page.get_by_test_id("octaves-1").click()
+    page.wait_for_timeout(200)
+    check(notes.count() == 15 and "one octave" in body.inner_text(), "#6294 one octave: 15 notes", notes.count())
+    check(finger_list() == mirrored([1, 2, 3, 1, 2, 3, 4, 5]), "#6294 one octave has its own fingering", finger_list())
+
     open_item("G major scale")
+    page.get_by_test_id("octaves-1").click()
+    page.wait_for_timeout(200)
+    check("JP-TEST" not in body.inner_text() and "Standard fingering" in body.inner_text(), "#6294 JP's two-octave fingering is not shown on one octave")
+    page.get_by_test_id("octaves-2").click()
+    page.wait_for_timeout(200)
     check("JP-TEST 123 1234" in body.inner_text(), "JP's written fingering shows")
     check("Standard fingering" not in body.inner_text() and fingers.count() == 0, "no numbers beside JP's")
     check(not key_labels(), "#5634 no numbers on keys beside JP's", key_labels())

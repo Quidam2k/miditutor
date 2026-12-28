@@ -2,7 +2,7 @@
 // Grand samples (CC-BY 3.0, Alexander Holm), one sample every minor third,
 // pitch-shifted to the nearest note. Raw OfflineAudioContext, not Tone.js: the
 // render runs natively off the JS thread, so a long take never freezes the UI.
-const SAMPLE_URLS = import.meta.glob('../assets/salamander/*.mp3', { eager: true, query: '?url', import: 'default' }) as Record<string, string>;
+export const SAMPLE_URLS = import.meta.glob('../assets/salamander/*.mp3', { eager: true, query: '?url', import: 'default' }) as Record<string, string>;
 
 import type { TakeEvent } from '../../main/recorder';
 

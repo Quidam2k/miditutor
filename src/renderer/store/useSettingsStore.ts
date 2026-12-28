@@ -1,3 +1,4 @@
+import { addRun, runsToday, type DrillRuns } from '../engine/Homework';
 import { create } from 'zustand';
 import type { Reaction } from '../engine/TempoClimb';
 import { EYES_UP_START_MS, EyesUpMode } from '../engine/EyesUp';
@@ -13,6 +14,8 @@ import { Clef } from '../types/music';
 import { ExerciseType } from '../types/exercise';
 import type { TrainerClef } from '../engine/NoteTrainer';
 import type { MissKind } from '../audio/missKinds';
+import type { PianoId } from '../audio/pianoPacks';
+import { thisCopy } from '../thisCopy';
 import type { SessionSnapshot } from '../components/score/sessionSnapshot';
 
 /** Strip = one long line of music, current beat centred (#5153); pages / scroll (#5137). */
@@ -141,6 +144,10 @@ interface SettingsState {
   missKind: MissKind;
   /** #5381: "Play it for me" sounds in the app (sampled piano) or on his piano itself over USB MIDI. */
   playOn: 'app' | 'piano';
+  /** #6294: the tutor sounds his keys (a keyboard with no sound of its own); null = this machine's default. */
+  soundKeys: boolean | null;
+  /** #6294: the piano for his keys and Play it for me in the app; null = this machine's default. */
+  pianoSound: PianoId | null;
   /** #5624: the notes to play now on a scrap of staff just above the keyboard. */
   miniStaff: boolean;
   /** #5630: the wheel over a note on the score changes its finger. Off: only over a key. */
@@ -198,10 +205,12 @@ interface SettingsState {
   toggleFavoritePiece: (title: string) => void;
   setPieceVersion: (slug: string, file: string) => void;
   countIntervalCorrect: () => void;
-  markHomeworkPracticed: (id: string) => void;
+  /** #8834: today's times through each drill; the item is ticked when it reaches its goal. */
+  drillRuns: DrillRuns;
+  countHomeworkRun: (id: string, goal: number) => void;
 }
 
-export type PrefKey = 'grazeMs' | 'minVelocity' | 'keepAwake' | 'trainingWheels' | 'hintsOffNew' | 'keyFirst' | 'eyesUp' | 'eyesUpMs' | 'readAhead' | 'keepClick' | 'keepStepUp' | 'climbOn' | 'climbReaction' | 'rolandClick' | 'adviceOn' | 'celebrateChime' | 'celebrateWave' | 'celebrateFinale' | 'wrapAtEnd' | 'glideHeld' | 'missSound' | 'missVolume' | 'missKind' | 'playOn' | 'miniStaff' | 'scoreWheelFingers' | 'keyWheelFingers' | 'everyBarNumbers' | 'stripFitInk' | 'blockTipSeen' | 'climbTipSeen' | 'wristReminder' | 'spotClean'; // #7230: + wrapAtEnd; #7229: + glideHeld
+export type PrefKey = 'grazeMs' | 'minVelocity' | 'keepAwake' | 'trainingWheels' | 'hintsOffNew' | 'keyFirst' | 'eyesUp' | 'eyesUpMs' | 'readAhead' | 'keepClick' | 'keepStepUp' | 'climbOn' | 'climbReaction' | 'rolandClick' | 'adviceOn' | 'celebrateChime' | 'celebrateWave' | 'celebrateFinale' | 'wrapAtEnd' | 'glideHeld' | 'missSound' | 'missVolume' | 'missKind' | 'playOn' | 'soundKeys' | 'pianoSound' | 'miniStaff' | 'scoreWheelFingers' | 'keyWheelFingers' | 'everyBarNumbers' | 'stripFitInk' | 'blockTipSeen' | 'climbTipSeen' | 'wristReminder' | 'spotClean'; // #7230: + wrapAtEnd; #7229: + glideHeld
 
 /** Today's date on this machine's clock (Pacific on Pinocchio), so the goal resets at local midnight. */
 export function localDay(now = new Date()): string {
@@ -223,6 +232,7 @@ export const useSettingsStore = create<SettingsState>()(
       pieceVersions: {},
       intervalGoal: { day: '', correct: 0 },
       homeworkPracticed: {},
+      drillRuns: { day: '', counts: {} },
       backwardTargets: '3,5',
       growBy: 'bar',
       noteClean: NOTE_CLEAN,
@@ -283,6 +293,8 @@ export const useSettingsStore = create<SettingsState>()(
       missVolume: 100,
       missKind: 'click',
       playOn: 'app', // #5381: App until he has heard the piano route
+      soundKeys: null,
+      pianoSound: null,
       miniStaff: true,
       scoreWheelFingers: false,
       keyWheelFingers: true,
@@ -384,7 +396,14 @@ export const useSettingsStore = create<SettingsState>()(
           const day = localDay();
           return { intervalGoal: { day, correct: (s.intervalGoal.day === day ? s.intervalGoal.correct : 0) + 1 } };
         }),
-      markHomeworkPracticed: (id) => set((s) => ({ homeworkPracticed: { ...s.homeworkPracticed, [id]: localDay() } })),
+      countHomeworkRun: (id, goal) =>
+        set((s) => {
+          const day = localDay();
+          const drillRuns = addRun(s.drillRuns, id, day);
+          return runsToday(drillRuns, id, day) < goal
+            ? { drillRuns }
+            : { drillRuns, homeworkPracticed: { ...s.homeworkPracticed, [id]: day } };
+        }),
     }),
     {
       name: 'miditutor-settings',
@@ -400,6 +419,10 @@ export const useSettingsStore = create<SettingsState>()(
     },
   ),
 );
+
+/** #6294: his choice, or this machine's default: silent keys and the built-in piano, unless its copy.json says otherwise. */
+export const soundsKeys = (s: Pick<SettingsState, 'soundKeys'>) => s.soundKeys ?? thisCopy().soundKeys ?? false;
+export const pianoChoice = (s: Pick<SettingsState, 'pianoSound'>): PianoId => s.pianoSound ?? (thisCopy().piano as PianoId | undefined) ?? 'mac';
 
 /** A per-piece list by title (an own key only: a piece called "constructor" has none). */
 export function own<T>(all: Record<string, T[]>, title: string): T[] {

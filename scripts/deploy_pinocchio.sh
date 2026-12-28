@@ -19,6 +19,7 @@ Environment:
   RUN_ID         GitHub Actions run ID (default: latest successful macos.yml)
   PANTHEON_CERT  the companion server's WebUI cert, pinned by "Bring in the tutor" (path; may come from scripts/local.env)
   PANTHEON_URL   written to the app's pantheon-url when set (the app has no built-in default)
+  FORCE=1        stop the app even though the gate is closed (only on his say-so)
   RELAUNCH=0     leave the app closed even if it was running (default: reopen it if it was)
 USAGE
 }
@@ -66,9 +67,6 @@ zips=("$tmpdir"/**/*.zip)
 (( ${#zips[@]} == 1 )) || { echo "Expected exactly one .zip artifact." >&2; exit 1; }
 scp "${zips[0]}" "${PINOCCHIO_HOST}:miditutor-deploy.zip"
 
-# #10236: a patch puts him back where he was, so note whether the app is open before it stops.
-was_running=$(ssh "$PINOCCHIO_HOST" 'pgrep -x MidiTutor >/dev/null && echo yes || echo no')
-
 # "Bring in the tutor" (#5154): the app pins Solace's self-signed WebUI cert (public, not a secret).
 PANTHEON_CERT=${PANTHEON_CERT:-}
 support='Library/Application Support/MidiTutor'
@@ -81,11 +79,6 @@ if [[ -n "${PANTHEON_URL:-}" ]]; then
   printf '%s\n' "$PANTHEON_URL" | ssh "$PINOCCHIO_HOST" "cat > \"\$HOME/$support/pantheon-url\""
 fi
 
-# Tell the next launch this is a patch: it puts his loop and progress back however long the wait was.
-if [[ "$was_running" == yes ]]; then
-  ssh "$PINOCCHIO_HOST" "touch \"\$HOME/$support/restore-next\""
-fi
-
 ssh "$PINOCCHIO_HOST" 'bash -s' <<'REMOTE'
 set -euo pipefail
 # Unpack and check the new build first: a bad zip must leave the old app where it is.
@@ -93,6 +86,29 @@ rm -rf "$HOME/miditutor-new"
 mkdir -p "$HOME/miditutor-new" "$HOME/miditutor-previous" "$HOME/Applications"
 ditto -x -k "$HOME/miditutor-deploy.zip" "$HOME/miditutor-new/"
 test -x "$HOME/miditutor-new/MidiTutor.app/Contents/MacOS/MidiTutor"
+REMOTE
+
+# #10236: a patch puts him back where he was, so note whether the app is open before it stops.
+# Asked after the slow part: he may have opened it meanwhile.
+was_running=$(ssh "$PINOCCHIO_HOST" 'pgrep -x MidiTutor >/dev/null && echo yes || echo no')
+
+# The last look before the app stops (#8788): piano off or 20 min quiet, else leave him be.
+quiet=
+if [[ "$was_running" == yes ]]; then
+  if ! gate=$(bash "$(dirname "${BASH_SOURCE[0]}")/pinocchio_state.sh") && [[ "${FORCE:-0}" != 1 ]]; then
+    printf '%s\n' "$gate" "Not deployed: the gate is closed (FORCE=1 only on his say-so)." >&2
+    exit 1
+  fi
+  quiet=$(sed -n 's/^quiet since: //p' <<<"$gate" | tr -d '\r')
+fi
+
+# Tell the next launch this is a patch: it puts his loop and progress back however long the wait was.
+if [[ "$was_running" == yes ]]; then
+  ssh "$PINOCCHIO_HOST" "touch \"\$HOME/$support/restore-next\""
+fi
+
+ssh "$PINOCCHIO_HOST" 'bash -s' <<'REMOTE'
+set -euo pipefail
 # Stop the app before replacing its bundle: SIGTERM, and -9 only if it won't exit.
 pkill -x MidiTutor || true
 for ((i=0; i<15; i++)); do
@@ -168,6 +184,10 @@ if [[ "$was_running" == yes && "${RELAUNCH:-1}" != 0 ]]; then
   ssh "$PINOCCHIO_HOST" 'open -a "$HOME/Applications/MidiTutor.app"'
   # Opened over ssh it may come up behind whatever is in front; no osascript to raise it (see top).
   printf 'MidiTutor reopened on %s\n' "$PINOCCHIO_HOST"
+  if [[ -n "$quiet" ]]; then
+    sleep 5
+    bash "$(dirname "${BASH_SOURCE[0]}")/pinocchio_state.sh" record "$quiet" || echo "WARNING: relaunch not recorded; the gate counts from this launch." >&2
+  fi
 else
   printf 'MidiTutor left closed on %s (it was running: %s)\n' "$PINOCCHIO_HOST" "$was_running"
 fi

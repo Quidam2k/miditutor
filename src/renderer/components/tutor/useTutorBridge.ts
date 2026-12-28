@@ -12,12 +12,15 @@ import type { PieceGroupRef } from '../../../shared/versions';
 import type { MixChoice } from '../../../shared/mix';
 import type { Homework } from '../../engine/Homework';
 import type { LessonNote } from '../../../shared/lessonNotebook';
+import type { CopyInfo } from '../../../shared/copyInfo';
 
 // Wires the renderer to the tutor API in the main process: every note that
 // goes through the store's single ingest path is reported up, and commands
 // from the personas (tasks, pieces, injected test notes) come back down.
 
 interface TutorBridge {
+  /** #6294: what this copy of the tutor is (copy.json beside the program). */
+  copy?: CopyInfo;
   note: (ev: unknown) => void;
   event?: (ev: unknown) => void;
   screen: (state: unknown) => void;
@@ -45,6 +48,8 @@ interface TutorBridge {
   inviteStatus?: () => Promise<{ state: InviteState; error?: string }>;
   inviteToggle?: () => Promise<{ state: InviteState; error?: string }>;
   setKeepAwake?: (on: boolean) => void;
+  /** #6294: a file of a recorded piano beside the app; null when it isn't on this machine. */
+  readPiano?: (id: string, file: string) => Promise<Uint8Array<ArrayBuffer> | null>;
   takePcm?: (id: string, data: Uint8Array) => void;
   takePcmDone?: (msg: { id: string; sampleRate?: number; channels?: number; error?: string }) => void;
   /** #10236: the practice snapshot. force = this launch is a patch relaunch. Null in a hidden test copy. */

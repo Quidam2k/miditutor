@@ -1,6 +1,6 @@
 import { app, BrowserWindow, dialog, ipcMain, OpenDialogOptions, powerSaveBlocker, screen, session } from 'electron';
 import os from 'node:os';
-import { createWriteStream, WriteStream } from 'node:fs';
+import { createWriteStream, mkdirSync, WriteStream } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import started from 'electron-squirrel-startup';
@@ -10,6 +10,8 @@ import { AutoInvite, InviteTimer, isKeyNote, postLive, postPantheon } from './ma
 import { ErrorReporter } from './main/errorReport';
 import { KeepAwake } from './main/keepAwake';
 import { startTabletQuiet } from './main/tabletQuiet';
+import { pianosFolder, readPianoFile } from './main/pianos';
+import { readCopyFile } from './main/copyFile';
 import { onSomeDisplay, sessionFiles, WindowState } from './main/sessionFiles';
 import { Review, mirrorConfig, reviewConfig, sshRemote } from './main/review';
 import {
@@ -28,6 +30,15 @@ import { applyTrust, mixPlanOf, parseMixes } from './shared/versions';
 if (started) {
   app.quit();
 }
+
+// #6294: a copy in its own folder keeps its data there, too (before anything reads userData).
+const copy = readCopyFile(app.getPath('exe'));
+if (copy.data) {
+  mkdirSync(copy.data, { recursive: true });
+  app.setPath('userData', copy.data);
+}
+if (copy.audioBuffer) app.commandLine.appendSwitch('audio-buffer-size', String(copy.audioBuffer));
+ipcMain.on('copy:info', (e) => { e.returnValue = copy.info; });
 
 // Web MIDI is gated behind a Chromium permission. Without a handler that
 // grants 'midi'/'midiSysex', navigator.requestMIDIAccess() (used by WebMidi.js)
@@ -77,7 +88,7 @@ const reporter = () =>
   (errorReporter ??= new ErrorReporter({
     outboxPath: path.join(app.getPath('userData'), 'error-outbox.jsonl'),
     version: app.getVersion(),
-    machine: process.env.MIDITUTOR_MACHINE || os.hostname(),
+    machine: process.env.MIDITUTOR_MACHINE || copy.info.machine || os.hostname(),
     log: (ev) =>
       tutorApi?.onEvent({
         kind: 'app-error', timestamp: Date.parse(ev.timestamp), where: ev.extras.where,
@@ -142,7 +153,7 @@ async function readNotebook() {
 }
 
 const piecesDir = () =>
-  process.env.MIDITUTOR_PIECES_DIR || path.join(app.getPath('home'), 'MidiTutor Pieces');
+  process.env.MIDITUTOR_PIECES_DIR || copy.pieces || path.join(app.getPath('home'), 'MidiTutor Pieces');
 
 // The renderer splices the mix (it has the DOM); main checks it belongs to an aligned song and writes it.
 // #9988: his fingering edit, written back over a score already in the pieces folder.
@@ -257,6 +268,7 @@ const saveMix = async (slug: string, mix: { harder: string; choice: unknown; mus
 const listPieces = () => listPiecesIn(piecesDir(), (ev) => tutorApi?.onEvent(ev));
 
 const savePiece = async (title: string, musicxml: string) => {
+  if (copy.info.practiceOnly) return; // #6294: shown, not kept
   await fs.mkdir(piecesDir(), { recursive: true });
   await fs.writeFile(path.join(piecesDir(), pieceFileName(title)), musicxml, 'utf8');
 };
@@ -587,6 +599,7 @@ ipcMain.on('session:save', (_e, snapshot: unknown) => {
   if (useSession) files().saveSession(snapshot).catch((err) => console.error('[session] save failed:', err));
 });
 handle('practice:rollup', (_e, days: number) => tutorApi?.practiceRollup(Math.max(1, Math.min(90, Math.floor(days) || 7))) ?? null);
+handle('pianos:read', (_e, id: unknown, file: unknown) => readPianoFile(pianosFolder(app.getPath('exe'), app.getPath('userData')), id, file)); // #6294
 handle('noteStats:load', () => (useSession ? files().loadNoteStats() : null));
 ipcMain.on('noteStats:save', (_e, record: unknown) => {
   if (useSession) files().saveNoteStats(record).catch((err) => console.error('[note-stats] save failed:', err));
@@ -614,6 +627,8 @@ const createWindow = async () => {
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       backgroundThrottling: !hidden,
+      // #6294: the first key he plays must sound; a MIDI key is no "user gesture" to Chromium.
+      autoplayPolicy: 'no-user-gesture-required',
     },
   });
 
