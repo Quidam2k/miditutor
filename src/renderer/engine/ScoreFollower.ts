@@ -14,6 +14,10 @@ export const CHORD_WINDOW_MS = 120;
 // that step, is a graze (his 11/4 log: grazes 7-59 ms, real next notes >= 316 ms).
 export const GRAZE_MS = 80;
 
+// #8892: a grace run whose notes all land within this of its first one counts in any order
+// (a smudged roll that sounds right isn't wrong); played more slowly, it is taken in order.
+export const GRACE_ROLL_MS = 500;
+
 export interface ScoreStep {
   /** MIDI notes newly struck at this cursor position. */
   notes: number[];
@@ -25,26 +29,49 @@ export interface ScoreStep {
   bar?: { start: number; beats: number; len: number; sig: string };
   /** Written notes still sounding here (tied or held over); a re-strike is not wrong. */
   ringing?: number[];
+  /** #8892: grace notes before this step's notes, in playing order; each group is struck together. They take no beats. */
+  grace?: number[][];
+  /** #8892: the notes of a hand with no grace notes here (the bass under the run): they may be struck during it. */
+  graceWith?: number[];
+}
+
+/**
+ * #8892: the grace groups of one cursor position, from its grace notes in score order. `entry` is
+ * the written chord a note belongs to. Two hands with runs line up on their last notes.
+ */
+export function graceGroups(notes: readonly { midi: number; staff: number; entry: unknown }[]): number[][] {
+  const byStaff = new Map<number, Map<unknown, number[]>>();
+  for (const n of notes) {
+    const entries = byStaff.get(n.staff) ?? new Map<unknown, number[]>();
+    entries.set(n.entry, [...(entries.get(n.entry) ?? []), n.midi]);
+    byStaff.set(n.staff, entries);
+  }
+  const runs = [...byStaff.values()].map((entries) => [...entries.values()]);
+  const length = Math.max(0, ...runs.map((r) => r.length));
+  return Array.from({ length }, (_, i) => [...new Set(runs.flatMap((r) => r[i - (length - r.length)] ?? []))]);
 }
 
 export type FollowResult =
-  | { kind: 'partial'; index: number; remaining: number[] }
+  // grace (#8892): the key was judged as part of a grace run; a miss there costs no lap, tick or drill.
+  | { kind: 'partial'; index: number; remaining: number[]; grace?: boolean }
   | { kind: 'advance'; from: number; to: number }
   | { kind: 'complete'; from: number }
   | { kind: 'loop'; from: number; to: number; lap: number }
   // remaining = the expected notes not yet played at this step (#9986: name only those).
-  | { kind: 'wrong'; index: number; played: number; expected: number[]; remaining: number[] }
+  | { kind: 'wrong'; index: number; played: number; expected: number[]; remaining: number[]; grace?: boolean }
   // #5516: a graze (too soon after the last step) or a key under the velocity floor.
   // Never credited and never resets the step; it only spoils a clean lap.
-  | { kind: 'stray'; index: number; played: number; reason: 'graze' | 'soft' }
+  | { kind: 'stray'; index: number; played: number; reason: 'graze' | 'soft'; grace?: boolean }
   | { kind: 'ignored' };
 
 /**
- * #10136: the tie continuations to colour as played when the cursor moves from step
- * `from` to `to`: those in the steps it passed into (empty steps included) whose pitch
- * he is still sounding (key down, or let go under the pedal). `ties[i]` = the MIDI
- * pitches tied over into step i. After a lap wrap, pass from = the loop's first step - 1.
+ * #8893: the notes he should still be holding at a step: ties still sounding from earlier
+ * (`earlier`, the notes not yet run out) and those tied over or marked "hold" at it (`unstruck`).
  */
+export function heldOverNotes<N extends { NoteTie?: unknown }>(earlier: readonly N[], unstruck: readonly N[]): N[] {
+  return [...earlier.filter((n) => n.NoteTie), ...unstruck];
+}
+
 export function soundUntil(steps: readonly ScoreStep[], i: number, last: number, runEnd: number): Map<number, number> {
   // #6425: "Play it for me" holds each note struck at step i until the first later step
   // where it is struck again or no longer rings (tie continuations, long notes under
@@ -63,6 +90,12 @@ export function soundUntil(steps: readonly ScoreStep[], i: number, last: number,
   return ends;
 }
 
+/**
+ * #10136: the tie continuations to colour as played when the cursor moves from step
+ * `from` to `to`: those in the steps it passed into (empty steps included) whose pitch
+ * he is still sounding (key down, or let go under the pedal). `ties[i]` = the MIDI
+ * pitches tied over into step i. After a lap wrap, pass from = the loop's first step - 1.
+ */
 export function heldTies(
   ties: number[][],
   from: number,
@@ -108,6 +141,13 @@ export class ScoreFollower {
   private lastHitMs = -Infinity;
   // #5516: when a strike last finished a step (not a carry settled at a later strike).
   private lastFinishMs = -Infinity;
+  // #8892, the current step's grace run: the group being waited for, what has been struck
+  // ("group:midi"), the same hand's notes struck during a roll, the other hand's, and when the roll began.
+  private graceDone = 0;
+  private graceGot = new Set<string>();
+  private graceRolled = new Set<number>();
+  private graceOther = new Set<number>();
+  private rollMs: number | null = null;
   /** #5516: graze window in ms; 0 turns it off. */
   grazeMs = GRAZE_MS;
   /** #5516: velocity floor (1-127); 0 = off. A softer key is a stray. */
@@ -130,11 +170,22 @@ export class ScoreFollower {
   }
 
   get satisfied(): ReadonlySet<number> {
-    return this.satisfiedNotes;
+    const i = this.graceIndex;
+    if (i === null) return this.satisfiedNotes;
+    return new Set(this.steps[this.currentIndex].grace![i].filter((n) => this.graceGot.has(`${i}:${n}`)));
+  }
+
+  /** #8892: which grace group is being waited for, or null once the step's main notes are. */
+  get graceIndex(): number | null {
+    const groups = this.finished ? undefined : this.steps[this.currentIndex].grace;
+    return groups && this.graceDone < groups.length ? this.graceDone : null;
   }
 
   get expected(): number[] {
-    return this.finished ? [] : [...this.steps[this.currentIndex].notes];
+    if (this.finished) return [];
+    const step = this.steps[this.currentIndex];
+    const i = this.graceIndex;
+    return [...(i === null ? step.notes : step.grace![i])];
   }
 
   get range(): { first: number; last: number } | null {
@@ -205,11 +256,14 @@ export class ScoreFollower {
     // #5516: judged before carries settle, so a graze can never complete a step or a lap.
     const stray = this.strayCheck(midi, timeMs, velocity);
     if (stray === 'bounce') return { kind: 'ignored' };
-    if (stray) return { kind: 'stray', index: this.currentIndex, played: midi, reason: stray };
+    if (stray) {
+      return { kind: 'stray', index: this.currentIndex, played: midi, reason: stray, ...(this.graceIndex !== null ? { grace: true } : {}) };
+    }
     this.settle(timeMs, held);
     if (this.finished) {
       return { kind: 'ignored' };
     }
+    if (this.graceIndex !== null) return this.graceNote(midi, timeMs, held);
 
     // A loop over bars with nothing to play (all rests): nothing to follow.
     if (this.loopRange && this.findNextPlayable(this.loopRange.first) > this.loopRange.last) {
@@ -221,7 +275,10 @@ export class ScoreFollower {
     // After a miss, a note too long after the last one starts a new attempt.
     if (this.missed && timeMs - this.lastHitMs > CHORD_WINDOW_MS) this.restartAttempt();
 
-    if (this.satisfiedNotes.has(midi)) {
+    // #8892: a double trigger of the run's last key is not a wrong note.
+    const run = this.steps[this.currentIndex].grace;
+    if (this.satisfiedNotes.has(midi) ||
+        (run && !expected.includes(midi) && run[run.length - 1].includes(midi) && timeMs - this.lastHitMs < this.grazeMs)) {
       return { kind: 'ignored' };
     }
 
@@ -248,6 +305,73 @@ export class ScoreFollower {
       return { kind: 'partial', index: this.currentIndex, remaining: this.remainingAt(expected) };
     }
 
+    return this.finishStrike(timeMs, held);
+  }
+
+  /** #8892: one key while a grace run is waited for. */
+  private graceNote(midi: number, timeMs: number, held: ReadonlySet<number>): FollowResult {
+    const step = this.steps[this.currentIndex];
+    const groups = step.grace!;
+    if (this.rollMs !== null && timeMs - this.rollMs > GRACE_ROLL_MS) this.endRoll();
+    const rolling = this.rollMs !== null && timeMs - this.rollMs <= GRACE_ROLL_MS;
+    const fresh = this.graceDone === 0 && this.graceGot.size === 0;
+    const at = groups.findIndex((g, i) => i >= this.graceDone && g.includes(midi) && !this.graceGot.has(`${i}:${midi}`));
+    if (at >= 0 && (at === this.graceDone || rolling || fresh)) {
+      this.graceGot.add(`${at}:${midi}`);
+      this.rollMs ??= timeMs;
+    } else if (at < 0 && groups.some((g) => g.includes(midi))) {
+      return { kind: 'ignored' };
+    } else if (at < 0 && step.graceWith?.includes(midi)) {
+      this.graceOther.add(midi);
+    } else if (at < 0 && rolling && step.notes.includes(midi)) {
+      this.graceRolled.add(midi);
+    } else {
+      if (at < 0 && this.harmless(midi, timeMs)) return { kind: 'ignored' };
+      // Graces already played stay played: he practises the run from where it slipped.
+      const expected = this.expected;
+      const done = this.satisfied;
+      return {
+        kind: 'wrong', index: this.currentIndex, played: midi, expected,
+        remaining: expected.filter((n) => !done.has(n)).sort((a, b) => a - b), grace: true,
+      };
+    }
+    this.prevStruck.clear();
+    this.prevRinging.clear();
+    this.lastHitMs = timeMs;
+    while (this.graceDone < groups.length && groups[this.graceDone].every((n) => this.graceGot.has(`${this.graceDone}:${n}`))) {
+      this.graceDone++;
+    }
+    if (this.graceIndex !== null) {
+      const done = this.satisfied;
+      return { kind: 'partial', index: this.currentIndex, remaining: this.expected.filter((n) => !done.has(n)), grace: true };
+    }
+    // The run is done: whatever was struck with it already counts.
+    this.missed = false;
+    this.satisfiedNotes = new Set([...this.graceOther, ...this.graceRolled]);
+    if (this.satisfiedNotes.size < step.notes.length) {
+      return { kind: 'partial', index: this.currentIndex, remaining: this.remainingAt(step.notes), grace: true };
+    }
+    return this.finishStrike(timeMs, held);
+  }
+
+  /** #8892: too slow to be one roll: only what was played in order stands. */
+  private endRoll(): void {
+    for (const key of this.graceGot) {
+      if (Number(key.split(':')[0]) > this.graceDone) this.graceGot.delete(key);
+    }
+    this.graceRolled.clear();
+    if (this.graceDone === 0 && this.graceGot.size === 0) this.rollMs = null;
+  }
+
+  private resetGrace(): void {
+    this.graceDone = 0;
+    this.graceGot.clear();
+    this.graceRolled.clear();
+    this.graceOther.clear();
+    this.rollMs = null;
+  }
+
+  private finishStrike(timeMs: number, held: ReadonlySet<number>): FollowResult {
     // The key that just finished this step is not carried: a repeated written note
     // (Auld Lang Syne's F4 F4) must be struck again (#9630). `held` already lacks it.
     const from = this.currentIndex;
@@ -273,6 +397,9 @@ export class ScoreFollower {
     if (this.finished || this.satisfiedNotes.has(midi)) return null;
     const inWindow = this.grazeMs > 0 && timeMs - this.lastFinishMs < this.grazeMs;
     if (inWindow && this.prevStruck.has(midi)) return 'bounce';
+    // #8892: a run starts the moment the step before it is done, so none of it is a graze.
+    const run = this.graceIndex === null ? undefined : this.steps[this.currentIndex].grace;
+    if (run?.some((g) => g.includes(midi))) return this.minVelocity > 0 && velocity < this.minVelocity ? 'soft' : null;
     if (!this.steps[this.currentIndex].notes.includes(midi) && this.harmless(midi, timeMs)) return null;
     if (inWindow) return 'graze';
     if (this.minVelocity > 0 && velocity < this.minVelocity) return 'soft';
@@ -299,6 +426,7 @@ export class ScoreFollower {
     this.prevStruck.clear();
     this.prevRinging.clear();
     this.pendingCarry.clear();
+    this.resetGrace();
     this.missed = false;
     this.lastFinishMs = -Infinity;
     this.completions = [];
@@ -339,6 +467,7 @@ export class ScoreFollower {
 
   /** Step past `done`; wraps inside a loop range. Returns true on a wrap. */
   private moveOn(done: number): boolean {
+    this.resetGrace();
     this.satisfiedNotes.clear();
     this.pendingCarry.clear();
     this.missed = false;
@@ -370,7 +499,8 @@ export class ScoreFollower {
     this.prevRinging = new Set(this.steps[done].ringing ?? []);
     // Never carry across a lap wrap: the note just struck would cover its own step.
     if (this.moveOn(done)) return true;
-    if (!this.finished) {
+    // #8892: a chord after a grace run is struck again, not carried.
+    if (!this.finished && !this.steps[this.currentIndex].grace) {
       const before = this.steps[done].notes;
       for (const note of this.steps[this.currentIndex].notes) {
         if (held.has(note) && before.includes(note)) this.pendingCarry.add(note);

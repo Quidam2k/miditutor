@@ -36,7 +36,7 @@ import { Spinner } from '../Spinner';
 import { startNote } from '../../engine/StartNote';
 import { FindPiece } from './FindPiece';
 import { compareTitles } from '../../../shared/pieceList';
-import { ScoreFollower, ScoreStep, heldTies, soundUntil } from '../../engine/ScoreFollower';
+import { ScoreFollower, ScoreStep, graceGroups, heldOverNotes, heldTies, soundUntil } from '../../engine/ScoreFollower';
 import { ExpressionTracker, describeMark, parseExpression, type ExpressionFinding } from '../../engine/Expression';
 import { PedalCoach } from '../../engine/PedalCoach';
 import { PedalBlur, blurBars, harmonySteps, type PedalBlurHit, type StepHarmony } from '../../engine/PedalBlur';
@@ -341,10 +341,15 @@ function extractSteps(osmd: OpenSheetMusicDisplay, hand: 'both' | 'right' | 'lef
   chords: (StepChord | null)[];
   restBefore: boolean[];
   rests: OsmdNote[][];
+  graces: OsmdNote[][];
+  holding: OsmdNote[][];
 } {
   const steps: ScoreStep[] = [];
   const notes: OsmdNote[][] = [];
   const rests: OsmdNote[][] = [];
+  // #8892: each step's grace notes, and #8893: its keys still sounding from a tie or his hold mark.
+  const graces: OsmdNote[][] = [];
+  const holding: OsmdNote[][] = [];
   const ringing: OsmdNote[][] = [];
   // #10136: tie continuations of the selected hand, coloured blue while he holds them.
   const ties: OsmdNote[][] = [];
@@ -374,10 +379,22 @@ function extractSteps(osmd: OpenSheetMusicDisplay, hand: 'both' | 'right' | 'lef
     active = active.filter((a) => a.end > beat + 1e-6);
     restBefore.push(steps.length > 0 && soundEnd < beat - 1e-6);
     // The other hand is optional, so playing its written notes is not wrong.
-    const unstruck = all.filter((n) => !n.isRest() && (!isStruck(n) || isHeld(n)));
+    // #8892: grace notes are played before the step, so they are not sounding at it.
+    const unstruck = all.filter((n) => !n.isRest() && !n.IsGraceNote && (!isStruck(n) || isHeld(n)));
+    const mine = (n: OsmdNote) => selectedStaff === null || staffOf(n) === selectedStaff;
+    // A step with nothing to strike is skipped, so its graces are not asked for.
+    const grace = under.length === 0 ? [] : all.filter((n) =>
+      mine(n) && !n.isRest() && n.IsGraceNote && !(n.NoteTie && n.NoteTie.StartNote !== n) && !isHeld(n));
     const ring = [...active.map((a) => a.note), ...unstruck, ...other];
+    const withRun = under.filter((n) => !grace.some((g) => staffOf(g) === staffOf(n))).map(toMidi);
     steps.push({
       notes: under.map(toMidi),
+      ...(grace.length
+        ? {
+            grace: graceGroups(grace.map((n) => ({ midi: toMidi(n), staff: staffOf(n), entry: n.ParentVoiceEntry }))),
+            graceWith: withRun,
+          }
+        : {}),
       beat,
       measure,
       ...(bar ? { bar } : {}),
@@ -386,7 +403,9 @@ function extractSteps(osmd: OpenSheetMusicDisplay, hand: 'both' | 'right' | 'lef
     notes.push(under);
     rests.push(all.filter((n) => n.isRest() && (selectedStaff === null || staffOf(n) === selectedStaff)));
     ringing.push(ring);
-    ties.push(unstruck.filter((n) => !n.IsGraceNote && (selectedStaff === null || staffOf(n) === selectedStaff)));
+    ties.push(unstruck.filter(mine));
+    graces.push(grace);
+    holding.push(heldOverNotes(active.map((a) => a.note), unstruck).filter(mine));
     const entries = cursor.iterator.CurrentVoiceEntries as unknown as OsmdVoiceEntry[];
     for (const c of entries.flatMap((ve) => ve.ParentSourceStaffEntry?.ChordContainers ?? [])) {
       const sym = c.RootPitch && chordSymbol(pcOf(c.RootPitch), c.ChordKind, c.BassPitch && pcOf(c.BassPitch));
@@ -395,7 +414,7 @@ function extractSteps(osmd: OpenSheetMusicDisplay, hand: 'both' | 'right' | 'lef
     }
     chords.push(chord);
     for (const n of all) {
-      if (!n.isRest() && n.Length) {
+      if (!n.isRest() && !n.IsGraceNote && n.Length) {
         active.push({ note: n, end: beat + n.Length.RealValue * 4 });
         soundEnd = Math.max(soundEnd, beat + n.Length.RealValue * 4);
       }
@@ -403,7 +422,7 @@ function extractSteps(osmd: OpenSheetMusicDisplay, hand: 'both' | 'right' | 'lef
     cursor.iterator.moveToNextVisibleVoiceEntry(false);
   }
   cursor.reset();
-  return { steps, notes, ringing, ties, chords, restBefore, rests };
+  return { steps, notes, ringing, ties, chords, restBefore, rests, graces, holding };
 }
 
 // Colour a chord symbol's text (green = he is playing that chord), or reset it.
@@ -730,6 +749,10 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
   const osmdRef = useRef<OpenSheetMusicDisplay | null>(null);
   const followerRef = useRef<ScoreFollower | null>(null);
   const stepNotesRef = useRef<OsmdNote[][]>([]);
+  const graceNotesRef = useRef<OsmdNote[][]>([]);
+  const holdingRef = useRef<OsmdNote[][]>([]);
+  // #8892: the grace group the cursor is waiting on (or playing), null on a step's main notes.
+  const [graceAt, setGraceAt] = useState<number | null>(null);
   const stepRestsRef = useRef<OsmdNote[][]>([]);
   const ringNotesRef = useRef<OsmdNote[][]>([]);
   const tieNotesRef = useRef<OsmdNote[][]>([]);
@@ -1848,7 +1871,8 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
     const left = f.expected.filter((m) => !f.satisfied.has(m));
     setRemaining(left);
     setStepKeys(f.expected);
-    setPlayHint(hintFor(osmdRef.current, stepNotesRef.current[f.index] ?? [], left));
+    setGraceAt(f.graceIndex);
+    setPlayHint(hintFor(osmdRef.current, [...(graceNotesRef.current[f.index] ?? []), ...(stepNotesRef.current[f.index] ?? [])], left));
     // Parked past the end of a loop (#5382 target reached): stay on the loop's last bar. Only
     // parked: wheeled past the loop (#5560), he's in the bar he's in.
     const step = f.steps[Math.min(f.index, (f.finished ? f.range?.last : undefined) ?? f.steps.length - 1)];
@@ -1964,13 +1988,15 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
   }, [endWrap]);
 
   const buildFollower = useCallback((osmd: OpenSheetMusicDisplay) => {
-    const { steps, notes, ringing, ties, chords, restBefore, rests } = extractSteps(osmd, handRef.current, holdsOf(drawnXml));
+    const { steps, notes, ringing, ties, chords, restBefore, rests, graces, holding } = extractSteps(osmd, handRef.current, holdsOf(drawnXml));
     stepRestRef.current = restBefore;
     pedalCoachRef.current.reset();
     pedalBlurRef.current.reset();
     blurStepRef.current = -1;
     harmonyRef.current = harmonySteps(steps, chords.map((c) => c?.pcs ?? null));
     stepNotesRef.current = notes;
+    graceNotesRef.current = graces;
+    holdingRef.current = holding;
     stepRestsRef.current = rests;
     ringNotesRef.current = ringing;
     tieNotesRef.current = ties;
@@ -2035,20 +2061,31 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
     setWatching(true);
     reportEvent('watch', { on: true, bpm, out: player ? 'piano' : wantPiano ? 'piano-missing' : 'app' });
 
-    const playStep = (i: number) => {
+    const playStep = (i: number, graceFrom = 0, graceSpent = 0) => {
       if (run !== watchRunRef.current) return;
       const step = f.steps[i];
       const nextBeat = i < last ? f.steps[i + 1].beat : step.beat + 1;
-      const durationSeconds = (nextBeat - step.beat) * 60 / bpm;
+      const fullSeconds = (nextBeat - step.beat) * 60 / bpm;
       moveCursorTo(i);
       setMeasure(step.measure);
+      // #8892: the grace notes go by quickly first, their time taken out of the notes they lead to.
+      const group = step.grace?.[graceFrom];
+      setGraceAt(group ? graceFrom : null);
+      if (group) {
+        const each = Math.min(0.09, fullSeconds / 2 / step.grace!.length);
+        setWatchNotes(group);
+        sound(group, each);
+        watchTimerRef.current = window.setTimeout(() => playStep(i, graceFrom + 1, graceSpent + each), each * 1000);
+        return;
+      }
+      const durationSeconds = fullSeconds - graceSpent;
       setWatchNotes(step.notes);
       // #6425: tied chords and held notes sound their full written length.
       const byEnd = new Map<number, number[]>();
       for (const [midi, end] of soundUntil(f.steps, i, last, f.steps[last].beat + 1)) {
         byEnd.set(end, [...(byEnd.get(end) ?? []), midi]);
       }
-      for (const [end, group] of byEnd) sound(group, (end - step.beat) * 60 / bpm);
+      for (const [end, group] of byEnd) sound(group, (end - step.beat) * 60 / bpm - graceSpent);
       watchTimerRef.current = window.setTimeout(() => {
         if (i < last) playStep(i + 1);
         else if (range) playStep(first);
@@ -2172,6 +2209,7 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
     if (followerRef.current !== f || keepRef.current || useMidiStore.getState().pausedAt !== null) return;
     const run = startKeep(first, last, bpm, Date.now() + count * beatMs(bpm));
     // A climb, or a Roland that won't click, always has the app's click (this run only; his Click setting is never changed).
+    setGraceAt(null); // #8892
     keepRef.current = { run, timer: 0, step: -2, clicks: [...countInClicks(steps, first), ...lapClicks(steps, first, last)], ci: 0, counting: true,
       climb: climbing, roland, rolandOn: false, climbKey, click: slowerBpm !== undefined || !!climbing || (startPrefs.rolandClick && !roland) };
     setClimb(climbing);
@@ -2698,6 +2736,7 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
     if (!positions.length) return;
     const held = useMidiStore.getState().held;
     const i = Math.min(at, positions.length - 1);
+    setGraceAt(null); // #8892
     setBlock({ ...startBlocking(positions, held), at: i, armed: !positions[i].keys.some((k) => held.has(k)) });
     moveCursorTo(positions[i].firstStep);
     reportEvent('block', { on: true, firstBar: bars.first, lastBar: bars.last, positions: positions.length, at: i });
@@ -3736,6 +3775,8 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
       const result = f.noteOn(ev.note, ev.timestamp, keysDown, ev.velocity);
       // A note that does count may be the one the continuation starts with too (C C D ...).
       if (result.kind === 'advance' || result.kind === 'partial') overrunNote(overrunRef.current, f.steps, ev.note, ev.timestamp);
+      const graceMiss = (result.kind === 'wrong' || result.kind === 'stray') && result.grace === true;
+      const graceStrike = 'grace' in result && result.grace === true;
       // #5568: a tied note struck again turns blue, here or at the step he just left
       // (only steps with nothing to play lie between: he has not played on yet).
       if (result.kind === 'ignored') {
@@ -3750,7 +3791,9 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
       // A stray (#5516) earns nothing; like a wrong note it only shows red and spoils the lap.
       const credited = result.kind !== 'wrong' && result.kind !== 'ignored' && result.kind !== 'stray';
       if (result.kind !== 'ignored') {
-        const mark = placePlayed(idx, ev.note, result.kind === 'wrong' || result.kind === 'stray');
+        // #8892: a grace note's mark sits on its own little head.
+        const anchor = step?.notes.includes(ev.note) ? undefined : graceNotesRef.current[idx]?.find((n) => toMidi(n) === ev.note);
+        const mark = placePlayed(idx, ev.note, result.kind === 'wrong' || result.kind === 'stray', anchor);
         if (mark) setMarks((m) => [...m, mark]);
       }
       reportEvent('follow', {
@@ -3769,6 +3812,7 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
               : undefined,
         step: idx,
         bar: step?.measure,
+        ...(graceStrike ? { grace: true } : step?.grace ? { afterRun: true } : {}),
         velocity: ev.velocity,
         expected: expectedNames,
         pedal,
@@ -3784,13 +3828,16 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
           expr.reset();
           exprNewPassRef.current = false;
         }
-        reportExpression(expr.hit({ step: idx, note: ev.note, velocity: ev.velocity, timeMs: ev.timestamp }));
+        // (#8892: a grace note carries no expression mark.)
+        if (step?.notes.includes(ev.note)) {
+          reportExpression(expr.hit({ step: idx, note: ev.note, velocity: ev.velocity, timeMs: ev.timestamp }));
+        }
         if (result.kind === 'complete' || result.kind === 'loop') reportExpression(expr.finish());
         if (result.kind === 'loop') exprNewPassRef.current = true;
       }
 
       // #6530 E: what the advice rules learn from each credited note (before noteCredit moves lastAdvance).
-      if (credited && step) {
+      if (credited && step && !graceStrike) {
         const d = adviceData();
         const n = (stepNotesRef.current[idx] ?? []).find((x) => !x.IsGraceNote && toMidi(x) === ev.note);
         if (n && ev.velocity > 0) {
@@ -3805,7 +3852,8 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
           if (prev && beats > 0) {
             const perBeat = (ev.timestamp - prev.at) / beats;
             const startBar = f.range ? f.steps[f.range.first]?.measure : f.steps[0]?.measure;
-            if (step.measure !== prev.bar && step.measure !== startBar && d.perBeat.length >= 4) {
+            // (#8892: nor is the time a grace run takes.)
+            if (!step.grace && step.measure !== prev.bar && step.measure !== startBar && d.perBeat.length >= 4) {
               const sorted = [...d.perBeat].sort((a, b) => a - b);
               const usual = sorted[Math.floor(sorted.length / 2)];
               const list = d.entries.get(step.measure) ?? [];
@@ -3819,7 +3867,7 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
       }
       if (credited) noteCredit(result.kind === 'advance' || result.kind === 'loop' ? ev.timestamp : null);
       if (step && credited) bumpBare((r) => bareNote(r, step.measure));
-      if (step && (result.kind === 'wrong' || result.kind === 'stray')) bumpBare((r) => bareMiss(r, step.measure));
+      if (step && !graceMiss && (result.kind === 'wrong' || result.kind === 'stray')) bumpBare((r) => bareMiss(r, step.measure));
       if (result.kind === 'complete' || result.kind === 'loop') bumpBare(closeBar);
       if (lapStartRef.current === null && credited) {
         runStartBarRef.current = step?.measure ?? null;
@@ -3903,7 +3951,9 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
         }
         case 'wrong': {
           setWrongCount((c) => c + 1);
-          spoilLap(step?.measure);
+          // #8892: a missed grace note thuds, but costs no clean lap, tick or drill.
+          if (graceMiss) void thudMiss();
+          else spoilLap(step?.measure);
           setFeedback({
             kind: 'wrong',
             played: result.played,
@@ -3918,7 +3968,8 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
         }
         case 'stray':
           // #5516: no credit and the step stands; the lap just isn't clean any more.
-          spoilLap(step?.measure);
+          if (graceMiss) void thudMiss();
+          else spoilLap(step?.measure);
           flashWrong();
           break;
         case 'ignored':
@@ -4247,7 +4298,7 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
     const osmd = osmdRef.current;
     if (!osmd || blankStep === null) return;
     const blanked: SVGGElement[] = [];
-    for (const n of stepNotesRef.current[blankStep] ?? []) {
+    for (const n of [...(graceNotesRef.current[blankStep] ?? []), ...(stepNotesRef.current[blankStep] ?? [])]) {
       const el = gNoteOf(osmd, n)?.getSVGGElement?.();
       if (!el || blanked.includes(el)) continue;
       el.style.visibility = 'hidden';
@@ -4259,6 +4310,26 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
       setBlanked(0);
     };
   }, [blankStep, drawn, layoutTick]);
+
+  // #8892: while a grace run is waited for, the green column moves left onto the little note.
+  // `translate`, so the glide's `transform` is left alone.
+  useEffect(() => {
+    const osmd = osmdRef.current;
+    const el = osmd?.cursor.cursorElement;
+    if (!osmd || !el || status !== 'ready') return;
+    const group = graceAt === null ? undefined : followerRef.current?.steps[cursorStep]?.grace?.[graceAt];
+    const centre = (n: OsmdNote | undefined) => {
+      const r = n && headOf(gNoteOf(osmd, n))?.getBoundingClientRect();
+      return r ? r.left + r.width / 2 : null;
+    };
+    const little = centre(group && graceNotesRef.current[cursorStep]?.find((n) => group.includes(toMidi(n))));
+    const main = centre(stepNotesRef.current[cursorStep]?.[0]);
+    if (little === null || main === null) return;
+    el.style.translate = `${little - main}px`;
+    return () => {
+      el.style.translate = '';
+    };
+  }, [graceAt, cursorStep, status, drawn, layoutTick]);
 
   // Paint the note being edited, and take the paint off afterwards so its colour survives.
   useEffect(() => {
@@ -4713,18 +4784,20 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
   // #11555: the keys whose finger numeral is the left hand's (staff 2), drawn black; right is white.
   const leftKeys = new Set<number>();
   const loopRange = followerRef.current?.range;
+  // #8893: on every step, the keys still sounding from a tie (a key also struck here shows as a strike).
+  const heldOver = watching ? [] : [...(holdingRef.current[cursorStep] ?? [])];
   if (loopRange && !watching && cursorStep >= loopRange.first &&
       followerRef.current!.steps.slice(loopRange.first, cursorStep).every((st) => st.notes.length === 0)) {
-    for (let i = loopRange.first; i <= cursorStep; i++) {
-      for (const n of tieNotesRef.current[i] ?? []) {
-        tiedKeys.add(toMidi(n));
-        // #5562: the finger is written on the note the tie starts from.
-        const start = (n.NoteTie?.StartNote ?? n) as OsmdNote;
-        const finger = start.Fingering?.value?.trim() || n.Fingering?.value?.trim();
-        if (finger) tiedLabels.set(toMidi(n), finger);
-        if (staffOf(start) === 1) leftKeys.add(toMidi(n));
-      }
-    }
+    for (let i = loopRange.first; i <= cursorStep; i++) heldOver.push(...(tieNotesRef.current[i] ?? []));
+  }
+  for (const n of heldOver) {
+    if (followerRef.current?.steps[cursorStep]?.notes.includes(toMidi(n))) continue;
+    tiedKeys.add(toMidi(n));
+    // #5562: the finger is written on the note the tie starts from.
+    const start = (n.NoteTie?.StartNote ?? n) as OsmdNote;
+    const finger = start.Fingering?.value?.trim() || n.Fingering?.value?.trim();
+    if (finger) tiedLabels.set(toMidi(n), finger);
+    if (staffOf(start) === 1) leftKeys.add(toMidi(n));
   }
   // #5519: with training wheels, the keys he's to play show only in his run's first bar,
   // on a hesitation, or after a wrong note. Red and his own held keys always show.
@@ -4752,8 +4825,12 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
   });
   const mini = useMemo(() => {
     const osmd = osmdRef.current;
-    const notes = (stepNotesRef.current[cursorStep] ?? []).filter((n) => !n.IsGraceNote);
-    const rests = stepRestsRef.current[cursorStep] ?? [];
+    // #8892: during a grace run it shows the little note being waited for.
+    const group = graceAt === null ? undefined : followerRef.current?.steps[cursorStep]?.grace?.[graceAt];
+    const notes = group
+      ? (graceNotesRef.current[cursorStep] ?? []).filter((n) => group.includes(toMidi(n)))
+      : stepNotesRef.current[cursorStep] ?? [];
+    const rests = group ? [] : stepRestsRef.current[cursorStep] ?? [];
     if (!miniStaff || status !== 'ready' || !osmd || notes.length === 0 || (hintsOff && !hints)) return null;
     const lengthOf = (n: OsmdNote) => miniDuration(n.TypeLength?.RealValue, n.DotsXml, n.Length?.RealValue);
     const bar = followerRef.current?.steps[cursorStep]?.measure ?? 1;
@@ -4783,7 +4860,7 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
       };
     };
     return miniStaffPlacements(part(0), part(1));
-  }, [miniStaff, status, cursorStep, stepsVersion, hintsOff, hints]);
+  }, [miniStaff, status, cursorStep, graceAt, stepsVersion, hintsOff, hints]);
   // #5657c: while blocking, the keyboard shows the whole hand position with its fingers;
   // with training wheels it fades after his first clean hold and comes back on a slip.
   const blockPos = block ? blockPosition(block) : null;
@@ -4830,8 +4907,13 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
   const meterSpot = loopBars ? spotForLoop(spotList, loopBars) : null;
   const meterDots = (n: number) => '●'.repeat(Math.min(n, spotClean)) + '○'.repeat(Math.max(0, spotClean - n));
   const meterRule = `A spot clears at ${spotClean} clean laps alone + ${spotClean} clean passes in context (inside a longer loop or the whole piece). Change the number in Practice settings.`;
-  const keyLabels = fingersOf(stepNotesRef.current[cursorStep]);
-  for (const n of stepNotesRef.current[cursorStep] ?? []) if (staffOf(n) === 1) leftKeys.add(toMidi(n));
+  // #8892: during a grace run the keys lit are the little notes', so fingers and hands come from them.
+  const graceGroup = graceAt === null ? undefined : followerRef.current?.steps[cursorStep]?.grace?.[graceAt];
+  const lit = graceGroup
+    ? (graceNotesRef.current[cursorStep] ?? []).filter((n) => graceGroup.includes(toMidi(n)))
+    : stepNotesRef.current[cursorStep];
+  const keyLabels = fingersOf(lit);
+  for (const n of lit ?? []) if (staffOf(n) === 1) leftKeys.add(toMidi(n));
   for (const n of blockPos?.fingers ?? []) if (n.hand === 'L') leftKeys.add(n.midi);
   if (wheelLive && hoverKey === wheelLive.target.midi) {
     if (wheelLive.digit) keyLabels.set(hoverKey, wheelLive.digit);

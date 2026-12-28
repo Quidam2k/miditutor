@@ -171,6 +171,9 @@ export function keepNote(run: KeepRun, steps: ScoreStep[], midi: number, t: numb
   if (has(i)) return strike(i);
   // A held-over or tied note re-struck isn't wrong; nor is repeating a note he just hit.
   if (steps[i].ringing?.includes(midi) || run.struck.get(i)?.has(midi)) return 'ignored';
+  // #8892: grace notes take no time here: playing them (on this step or just before the next) is never wrong.
+  // (At the lap's end the next step is the loop's first again.)
+  if ([i, next > run.last ? run.first : next].some((j) => steps[j].grace?.some((g) => g.includes(midi)))) return 'ignored';
   // #5945: the piece carrying on past the loop's end: it thuds, but isn't a wrong note.
   if (overrunNote(run.over, steps, midi, t)) return 'overrun';
   run.wrong++;

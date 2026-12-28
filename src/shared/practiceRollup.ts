@@ -112,6 +112,8 @@ export function rollup(days: DayLog[], opts?: { topBars?: number; minStrikes?: n
       if (!lap && (entry.kind !== 'follow' ||
         typeof entry.result !== 'string' || !results.has(entry.result))) continue;
 
+      // #8892: a grace note never counts for or against a bar, so it can't make a trouble spot.
+      if (entry.grace === true) continue;
       const piece = getPiece(current);
       let stat = piece.dayMap.get(day.date);
       if (!stat) {
@@ -144,7 +146,8 @@ export function rollup(days: DayLog[], opts?: { topBars?: number; minStrikes?: n
         if (MOVED_ON.has(entry.result as string) && typeof entry.timestamp === 'number' &&
           Number.isFinite(entry.timestamp) && typeof entry.step === 'number' && Number.isInteger(entry.step)) {
           const gap = prev && prev.piece === current && prev.step !== entry.step ? entry.timestamp - prev.at : 0;
-          if (gap > 0 && gap <= MAX_GAP_MS) piece.gaps.push({ bar: entry.bar, gap });
+          // The time a grace run took is not a pause (#8892).
+          if (gap > 0 && gap <= MAX_GAP_MS && entry.afterRun !== true) piece.gaps.push({ bar: entry.bar, gap });
           prev = { piece: current, step: entry.step, at: entry.timestamp };
         }
       }
