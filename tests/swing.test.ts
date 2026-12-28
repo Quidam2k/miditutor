@@ -198,3 +198,12 @@ describe('measuring his swing', () => {
     expect(swingCard(verdict(play(eightBars, 0.5))!).text).toBe('Bars 1-4 came out even. This piece swings: long, short.');
   });
 });
+
+describe('a step with a grace run (#8892)', () => {
+  it('its beats are not measured: the run takes time of its own', () => {
+    const plain = measureSwing(eightBars, play(eightBars, 2 / 3));
+    const graced = eightBars.map((s, i) => (i === 8 ? { ...s, grace: [[72]] } : s));
+    const beats = measureSwing(graced, play(graced, 2 / 3));
+    expect(beats.length).toBe(plain.length - 2);
+  });
+});

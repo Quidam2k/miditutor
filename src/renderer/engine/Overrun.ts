@@ -34,6 +34,8 @@ export function startOverrun(steps: ScoreStep[], last: number, wrapMs: number): 
 export function overrunNote(o: Overrun | null, steps: ScoreStep[], midi: number, t: number): boolean {
   if (!o || t - o.wrapMs > GRACE_MS || t < o.wrapMs) return false;
   const notes = steps[o.pos]?.notes;
+  // #8892: carrying on into the next step's grace run is carrying on too.
+  if (notes && !notes.includes(midi) && steps[o.pos].grace?.some((g) => g.includes(midi))) return true;
   if (!notes || !notes.includes(midi) || o.struck.has(midi)) return false;
   o.struck.add(midi);
   if (o.struck.size >= notes.length) {

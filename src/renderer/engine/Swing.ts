@@ -134,7 +134,8 @@ export interface SwungBeat { bar: number; share: number; ms: number }
 /** Each beat we could measure: the off-beat's place between this beat and the next. The rest are left out. */
 export function measureSwing(steps: readonly ScoreStep[], run: SwingRun): SwungBeat[] {
   const when = (i: number | undefined): { at: number; spread: number } | null => {
-    if (i === undefined || run.spoiled.has(i)) return null;
+    // #8892: a grace run takes time of its own, so its step's beats aren't measured.
+    if (i === undefined || steps[i].grace || run.spoiled.has(i)) return null;
     const hits = run.struck.get(i);
     // A note carried over from before was not struck here, so the step has no full strike to time.
     if (!hits?.length || hits.length !== new Set(steps[i].notes).size) return null;

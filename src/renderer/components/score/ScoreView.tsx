@@ -2936,7 +2936,8 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
     const { from, to, start, land } = chunk.notes;
     const out: NoteRing[] = [];
     for (let i = from; i <= to; i++) {
-      for (const n of stepNotesRef.current[i] ?? []) {
+      // #8892: the little notes the loop waits for are ringed too.
+      for (const n of [...(graceNotesRef.current[i] ?? []), ...(stepNotesRef.current[i] ?? [])]) {
         const r = headOf(osmd.EngravingRules.GNote(n as never) as unknown as OsmdGraphicalNote | undefined)?.getBoundingClientRect();
         if (r) out.push({ x: r.left + r.width / 2 - layerRect.left, y: r.top + r.height / 2 - layerRect.top, r: 8 * osmd.Zoom, start: i === start || i === land });
       }
@@ -3913,7 +3914,9 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
       }
       // #5945: the piece carrying on past the loop's end, soon after the wrap. Taken before the
       // follower judges it, so it can't reset a chord in progress or be called a graze.
-      if (ev.velocity >= prefs.minVelocity && !f.expected.includes(ev.note) &&
+      // (#8892: nor is a note of the grace run he is on, or one that may be struck with it.)
+      const withRun = f.graceIndex !== null && !!(step?.notes.includes(ev.note) || step?.grace?.some((g) => g.includes(ev.note)));
+      if (ev.velocity >= prefs.minVelocity && !f.expected.includes(ev.note) && !withRun &&
           overrunNote(overrunRef.current, f.steps, ev.note, ev.timestamp)) {
         const played = thudMiss(); // he hears it was off, but it isn't a failure: no red, no count
         if (played) void played.then((audio) => reportEvent('overrun', { audio, note: ev.note, name: playedName, bar: step?.measure }));
@@ -3978,8 +3981,7 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
         const s = swingRunRef.current;
         if (idx < s.run.last) judgeSwingRef.current();
         if (s.steps !== f.steps || s.share !== swing || idx < s.run.last) swingRunRef.current = { steps: f.steps, share: swing, run: newSwingRun() };
-        // (#8892: a grace run takes time of its own, so its step's beats aren't measured.)
-        swingNote(swingRunRef.current.run, idx, ev.timestamp, credited && !step?.grace);
+        swingNote(swingRunRef.current.run, idx, ev.timestamp, credited);
         if (result.kind === 'loop' || result.kind === 'complete') judgeSwingRef.current();
       }
 

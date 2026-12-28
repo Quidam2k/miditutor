@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { graceGroups, heldOverNotes, ScoreFollower, type ScoreStep } from '../src/renderer/engine/ScoreFollower';
 import { keepNote, type KeepRun } from '../src/renderer/engine/KeepGoing';
+import { overrunNote, startOverrun } from '../src/renderer/engine/Overrun';
 
 // #8892: Saint Louis Blues. Printed bars 20/24: C5 E5 G5 A5 as grace notes into C6, over a bass C.
 // Printed bar 17: a single Eb5 grace.
@@ -125,5 +126,15 @@ describe('grace runs (#8892)', () => {
       { midi: 72, staff: 0, entry: e[0] }, { midi: 76, staff: 0, entry: e[0] }, { midi: 79, staff: 0, entry: e[1] },
       { midi: 48, staff: 1, entry: e[2] },
     ])).toEqual([[72, 76], [79, 48]]);
+  });
+});
+
+describe('a loop ending just before a grace run (#8892)', () => {
+  it('carrying on into the little notes is an overrun, not a wrong note', () => {
+    const steps = [before, run(), after];
+    const o = startOverrun(steps, 0, 1000);
+    for (const midi of run().grace!.flat()) expect(overrunNote(o, steps, midi, 1100)).toBe(true);
+    for (const midi of run().notes) expect(overrunNote(o, steps, midi, 1200)).toBe(true);
+    expect(overrunNote(o, steps, after.notes[0], 1300)).toBe(true);
   });
 });
