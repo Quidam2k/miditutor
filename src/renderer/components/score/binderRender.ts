@@ -5,6 +5,7 @@ import {
 import { orderChordFingers } from './chordFingers';
 import { drawRangeByPosition } from './drawRange';
 import { forOsmd } from '../../engine/osmdXml';
+import { paintFingerOrigins } from './paintFingers';
 
 interface FingeringEntry {
   FingeringEntries?: { SVGNode?: unknown }[];
@@ -24,8 +25,10 @@ function escapeHtml(value: string): string {
     .replace(/"/g, '&quot;');
 }
 
-/** Fingerings navy bold sans-serif, so they never read as the (plain serif black) bar numbers, even on a grey print (#6107). */
-function inkFingerings(osmd: OpenSheetMusicDisplay) {
+/** Fingerings bold sans-serif, so they never read as the (plain serif) bar numbers, even on a grey print (#6107),
+ *  in the screen's three colours (#9068: black score, blue added, orange changed; none is a hint colour). */
+function inkFingerings(osmd: OpenSheetMusicDisplay, xml: string) {
+  paintFingerOrigins(osmd, xml);
   for (const staves of osmd.GraphicSheet.MeasureList) {
     for (const measure of staves) {
       for (const entry of measure?.staffEntries ?? []) {
@@ -33,10 +36,7 @@ function inkFingerings(osmd: OpenSheetMusicDisplay) {
           const node = label.SVGNode;
           if (!(node instanceof SVGElement)) continue;
           for (const element of [node, ...node.querySelectorAll('*')]) {
-            if (!(element instanceof SVGElement)) continue;
-            element.style.fill = FINGER_INK;
-            element.style.fontWeight = 'bold';
-            element.style.fontFamily = 'Arial, Helvetica, sans-serif';
+            if (element instanceof SVGElement) element.style.fontFamily = 'Arial, Helvetica, sans-serif';
           }
         }
       }
@@ -121,9 +121,6 @@ function numberLineEnds(osmd: OpenSheetMusicDisplay) {
     }
   }
 }
-
-/** Navy, not one of the app's hint colours (those are blanked in print). */
-const FINGER_INK = '#1e3a8a';
 
 // Draw widths (px): wide keeps his paper's line breaks; no narrower than this or bars get crowded.
 const WIDE_PX = 1400;
@@ -248,7 +245,7 @@ export async function renderBinderHtml(opts: {
           osmd.render();
         }
       }
-      inkFingerings(osmd);
+      inkFingerings(osmd, musicxml);
       oneWordStyle(div);
       numberLineEnds(osmd);
       svgs.push(...Array.from(div.querySelectorAll('svg')).map((svg) => svg.cloneNode(true) as SVGSVGElement));

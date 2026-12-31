@@ -23,7 +23,7 @@ const score = (extra: { e4?: string; g4?: string; a4?: string; g?: string } = {}
   `<measure number="1"><attributes><divisions>1</divisions></attributes>${note('C', 4)}${note('E', 4, extra.e4)}</measure>` +
   `<measure number="2">${note(extra.g ?? 'G', 4, extra.g4)}${note('A', 4, extra.a4)}</measure></part></score-partwise>\n`;
 /** Each note's finger and tie, in order. */
-const marksIn = (xml: string) => xml.split('<note>').slice(1).map((n) => [/<fingering>(\d)/.exec(n)?.[1], n.includes('other-play')]);
+const marksIn = (xml: string) => xml.split('<note>').slice(1).map((n) => [/<fingering>(\d)/.exec(n)?.[1], n.includes('>hold<')]);
 const shaOf = (s: string) => createHash('sha256').update(s).digest('hex');
 
 const FAKE_LAYOUT = String.raw`

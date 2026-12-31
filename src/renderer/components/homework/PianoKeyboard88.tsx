@@ -1,5 +1,6 @@
 import { useMemo, type MouseEvent } from 'react';
 import { isWhiteKey } from '../../engine/MusicTheory';
+import { FINGER_COLOURS } from '../../../shared/fingering';
 
 interface Props {
   green?: ReadonlySet<number>;
@@ -19,6 +20,11 @@ interface Props {
    * reads as a left-hand 1. Left out (the one-hand homework strip), numerals keep the old look.
    */
   leftHand?: ReadonlySet<number>;
+  /**
+   * #9068: keys whose finger is his own, not the score's. Those numerals sit on a badge in the score's
+   * colours (blue added, orange changed), keeping the hand rule: left a dark numeral, right a white one.
+   */
+  origins?: ReadonlyMap<number, 'added' | 'replaced'>;
   /** The key being edited (#10238): outranks every other colour. */
   yellow?: number | null;
   onKeyHover?: (midi: number | null) => void;
@@ -63,7 +69,7 @@ export function keyCenterPct(midi: number, low = 21, high = 108): number {
 }
 
 /** Display-only 88-key piano that scales to its container; keys light red / green / held. */
-export function PianoKeyboard88({ green, red, held, tied, fadeMs, labels, tiedLabels, leftHand, yellow, onKeyHover, onKeyClick, low = 21, high = 108, heightRatio = 7 }: Props) {
+export function PianoKeyboard88({ green, red, held, tied, fadeMs, labels, tiedLabels, leftHand, origins, yellow, onKeyHover, onKeyClick, low = 21, high = 108, heightRatio = 7 }: Props) {
   const { keys, width } = useMemo(() => layout(low, high), [low, high]);
   const height = Math.round(width / heightRatio);
   const blackH = height * 0.62;
@@ -82,10 +88,35 @@ export function PianoKeyboard88({ green, red, held, tied, fadeMs, labels, tiedLa
   const numeral = (k: KeyGeom, faint: boolean) => {
     if (leftHand) {
       const left = leftHand.has(k.midi);
+      const origin = origins?.get(k.midi);
+      if (origin) {
+        return { fill: left ? FINGER_COLOURS[origin] : '#ffffff', stroke: undefined, 'data-hand': left ? 'L' : 'R' };
+      }
       return { fill: left ? '#000000' : '#ffffff', stroke: left ? '#ffffff' : '#000000', 'data-hand': left ? 'L' : 'R' };
     }
     const fill = faint ? (k.white ? '#3730a3' : '#c7d2fe') : k.white || yellow === k.midi ? '#111827' : '#ffffff';
     return { fill, stroke: undefined, 'data-hand': undefined };
+  };
+  const badge = (k: KeyGeom, faint: boolean) => {
+    const origin = origins?.get(k.midi);
+    if (!origin) return null;
+    const w = k.white ? WHITE_W : BLACK_W;
+    const size = k.white ? WHITE_W * 0.8 : BLACK_W * 0.9;
+    const baseline = k.white ? height - WHITE_W * 0.35 : blackH - BLACK_W * 0.3;
+    const left = leftHand?.has(k.midi);
+    return (
+      <circle
+        cx={k.x + w / 2}
+        cy={baseline - size * 0.36}
+        r={Math.min(w * 0.48, size * 0.6)}
+        fill={left ? '#ffffff' : FINGER_COLOURS[origin]}
+        stroke={left ? FINGER_COLOURS[origin] : '#ffffff'}
+        strokeWidth={0.6}
+        opacity={faint ? 0.6 : undefined}
+        pointerEvents="none"
+        data-origin={origin}
+      />
+    );
   };
   const middleC = keys.find((k) => k.midi === 60);
   // Only a strip that edits notes reacts to the pointer.
@@ -140,8 +171,9 @@ export function PianoKeyboard88({ green, red, held, tied, fadeMs, labels, tiedLa
       {/* A finger number on middle C takes the dot's place. */}
       {middleC && !labels?.has(60) && <circle cx={middleC.x + WHITE_W / 2} cy={height - WHITE_W * 0.9} r={WHITE_W * 0.2} fill="#9ca3af" />}
       {labels && keys.filter((k) => labels.has(k.midi)).map((k) => (
+        <g key={`label-${k.midi}`}>
+        {badge(k, false)}
         <text
-          key={`label-${k.midi}`}
           x={k.x + (k.white ? WHITE_W : BLACK_W) / 2}
           y={k.white ? height - WHITE_W * 0.35 : blackH - BLACK_W * 0.3}
           textAnchor="middle"
@@ -155,11 +187,13 @@ export function PianoKeyboard88({ green, red, held, tied, fadeMs, labels, tiedLa
         >
           {labels.get(k.midi)}
         </text>
+        </g>
       ))}
       {/* #5562: a faint finger on a held-over chord's keys, so he knows which finger keeps holding. */}
       {tiedLabels && keys.filter((k) => tiedLabels.has(k.midi) && !labels?.has(k.midi)).map((k) => (
+        <g key={`tied-label-${k.midi}`}>
+        {badge(k, true)}
         <text
-          key={`tied-label-${k.midi}`}
           x={k.x + (k.white ? WHITE_W : BLACK_W) / 2}
           y={k.white ? height - WHITE_W * 0.35 : blackH - BLACK_W * 0.3}
           textAnchor="middle"
@@ -174,6 +208,7 @@ export function PianoKeyboard88({ green, red, held, tied, fadeMs, labels, tiedLa
         >
           {tiedLabels.get(k.midi)}
         </text>
+        </g>
       ))}
     </svg>
   );

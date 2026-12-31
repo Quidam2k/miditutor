@@ -99,7 +99,35 @@ function noteMidi(note: Element): number | null {
   return (octave + 1) * 12 + offset + value(pitch, 'alter', 0);
 }
 
+// #9068: when he changes a note's finger, the note keeps what the score said before, so the screen
+// can tell the score's fingering from his. Stored like the hold mark below, never drawn:
+// <play><other-play type="miditutor">was 3</other-play></play>; "was -" = the score had none.
+function wasMarks(note: Element): Element[] {
+  return children(note, 'play').flatMap((play) =>
+    children(play, 'other-play').filter(
+      (o) => o.getAttribute('type') === HOLD_TYPE && (o.textContent || '').trim().startsWith('was '),
+    ),
+  );
+}
+
+function fingerText(note: Element): string {
+  return children(note, 'notations')
+    .flatMap((n) => children(n, 'technical'))
+    .flatMap((t) => children(t, 'fingering'))
+    .map((f) => (f.textContent || '').trim())
+    .join(' ');
+}
+
+/** Set or remove the finger, keeping the score's own one on record. Setting it back drops the record. */
 function edit(doc: Document, note: Element, digit: Digit | null): void {
+  const mark = wasMarks(note)[0];
+  const original = mark ? (mark.textContent || '').trim().slice(4) : fingerText(note) || '-';
+  writeDigit(doc, note, digit);
+  for (const old of wasMarks(note)) removePlayMark(note, old);
+  if ((digit ?? '-') !== original) addPlayMark(doc, note, `was ${original}`);
+}
+
+function writeDigit(doc: Document, note: Element, digit: Digit | null): void {
   const notations = children(note, 'notations');
 
   // Remove fingerings from every technical element.
@@ -166,13 +194,13 @@ function holdMarks(note: Element): Element[] {
   );
 }
 
-function editHold(doc: Document, note: Element, on: boolean): void {
-  for (const mark of holdMarks(note)) {
-    const play = mark.parentNode as Element;
-    play.removeChild(mark);
-    if (empty(play)) note.removeChild(play);
-  }
-  if (!on) return;
+function removePlayMark(note: Element, mark: Element): void {
+  const play = mark.parentNode as Element;
+  play.removeChild(mark);
+  if (empty(play)) note.removeChild(play);
+}
+
+function addPlayMark(doc: Document, note: Element, text: string): void {
   let play = child(note, 'play');
   if (!play) {
     play = create(doc, note, 'play');
@@ -182,8 +210,13 @@ function editHold(doc: Document, note: Element, on: boolean): void {
   }
   const mark = create(doc, play, 'other-play');
   mark.setAttribute('type', HOLD_TYPE);
-  mark.textContent = 'hold';
+  mark.textContent = text;
   play.appendChild(mark);
+}
+
+function editHold(doc: Document, note: Element, on: boolean): void {
+  for (const mark of holdMarks(note)) removePlayMark(note, mark);
+  if (on) addPlayMark(doc, note, 'hold');
 }
 
 function parseScore(xml: string, impl?: XmlImpl): { doc: Document; part: Element; impl: XmlImpl } | string {
@@ -365,11 +398,7 @@ export function marksOf(xml: string, impl?: XmlImpl): NoteMarks {
   if (typeof parsed === 'string') throw new Error(parsed);
   const out: NoteMarks = new Map();
   walkNotes(parsed.part, Infinity, (note, at) => {
-    const finger = children(note, 'notations')
-      .flatMap((n) => children(n, 'technical'))
-      .flatMap((t) => children(t, 'fingering'))
-      .map((f) => (f.textContent || '').trim())
-      .join(' ');
+    const finger = fingerText(note);
     const tie = holdMarks(note).length ? 'hold' : '';
     if (!finger && !tie) return;
     const key = `${at.measure}/${at.staff}/${Math.round(at.onset * 1e4)}/${at.midi}`;
@@ -388,6 +417,33 @@ export function holdsOf(xml: string, impl?: XmlImpl): FingerTarget[] {
     const out: FingerTarget[] = [];
     walkNotes(parsed.part, Infinity, (note, at) => {
       if (holdMarks(note).length) out.push(at);
+    });
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+/** #9068: where a finger on screen comes from. "score" came with the piece; the others are his. */
+export type FingerOrigin = 'score' | 'added' | 'replaced';
+
+/** Colour-blind safe (black, blue, orange), on screen and on paper. */
+export const FINGER_COLOURS: Record<FingerOrigin, string> = { score: '#000000', added: '#0057b8', replaced: '#c25700' };
+
+/** Every fingered note that is his, not the score's; [] when the score can't be read. */
+export function ownFingersOf(xml: string, impl?: XmlImpl): (FingerTarget & { origin: 'added' | 'replaced' })[] {
+  if (!xml.includes('>was ')) return [];
+  try {
+    const parsed = parseScore(xml, impl);
+    if (typeof parsed === 'string') return [];
+    const out: (FingerTarget & { origin: 'added' | 'replaced' })[] = [];
+    walkNotes(parsed.part, Infinity, (note, at) => {
+      const mark = wasMarks(note)[0];
+      if (!mark) return;
+      const original = (mark.textContent || '').trim().slice(4);
+      // A tool may have put the score's own finger back under an old mark: that is the score's again.
+      const finger = fingerText(note);
+      if (finger && finger !== original) out.push({ ...at, origin: original === '-' ? 'added' : 'replaced' });
     });
     return out;
   } catch {

@@ -51,7 +51,37 @@ def _empty(element):
     return len(element) == 0 and not (element.text or "").strip()
 
 
+def _was_marks(note):
+    """#9068: the score's own finger, kept on a note he changed ("was 3", "was -" for none)."""
+    return [
+        (play, mark)
+        for play in _children(note, "play")
+        for mark in _children(play, "other-play")
+        if mark.get("type") == "miditutor" and (mark.text or "").strip().startswith("was ")
+    ]
+
+
+def _finger_text(note):
+    return " ".join(
+        (fingering.text or "").strip()
+        for notations in _children(note, "notations")
+        for technical in _children(notations, "technical")
+        for fingering in _children(technical, "fingering")
+    )
+
+
 def _edit(note, digit):
+    """Set or remove the finger, keeping the score's own one on record. Same rule as fingering.ts."""
+    marks = _was_marks(note)
+    original = marks[0][1].text.strip()[4:] if marks else _finger_text(note) or "-"
+    _write_digit(note, digit)
+    for play, mark in _was_marks(note):
+        _remove_play_mark(note, play, mark)
+    if (digit or "-") != original:
+        _add_play_mark(note, f"was {original}")
+
+
+def _write_digit(note, digit):
     notations = _children(note, "notations")
     for notation in notations:
         for technical in _children(notation, "technical"):
@@ -100,13 +130,13 @@ def _hold_marks(note):
     ]
 
 
-def _edit_hold(note, on):
-    for play, mark in _hold_marks(note):
-        play.remove(mark)
-        if _empty(play):
-            note.remove(play)
-    if not on:
-        return
+def _remove_play_mark(note, play, mark):
+    play.remove(mark)
+    if _empty(play):
+        note.remove(play)
+
+
+def _add_play_mark(note, text):
     play = _child(note, "play")
     if play is None:
         play = ET.Element(_tag(note, "play"))
@@ -115,7 +145,14 @@ def _edit_hold(note, on):
             note.append(play)
         else:
             note.insert(list(note).index(listen), play)
-    _subelement(play, "other-play", "hold").set("type", "miditutor")
+    _subelement(play, "other-play", text).set("type", "miditutor")
+
+
+def _edit_hold(note, on):
+    for play, mark in _hold_marks(note):
+        _remove_play_mark(note, play, mark)
+    if on:
+        _add_play_mark(note, "hold")
 
 
 def set_fingering(score_path, measure, staff, onset, midi, digit) -> None:

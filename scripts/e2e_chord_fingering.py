@@ -210,7 +210,7 @@ def main() -> int:
         page.wait_for_timeout(1500)
         xml = score.read_text(encoding="utf-8")
         measure = re.search(r'<measure[^>]*number="25".*?</measure>', xml, re.S).group(0)
-        held = [n for n in re.findall(r"<note\b.*?</note>", measure, re.S) if "other-play" in n]
+        held = [n for n in re.findall(r"<note\b.*?</note>", measure, re.S) if ">hold<" in n]
         check(len(held) == 1 and "<step>B</step>" in held[0], "hold lands on B2 only", held)
         low, high = chord_at_cursor(page)
         page.mouse.click(low["x"], low["y"])

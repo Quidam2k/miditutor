@@ -44,7 +44,7 @@ def held_in_bar(path: Path, bar: int) -> list[str]:
     measure = re.search(rf'<measure[^>]*number="{bar}".*?</measure>', xml, re.S).group(0)
     out = []
     for n in re.findall(r"<note\b.*?</note>", measure, re.S):
-        if 'other-play type="miditutor"' in n:
+        if 'other-play type="miditutor">hold<' in n:
             p = re.search(r"<step>(\w)</step>\s*(?:<alter>(-?\d)</alter>)?\s*<octave>(\d)</octave>", n)
             out.append(p.group(1) + (p.group(2) or "") + p.group(3))
     return out

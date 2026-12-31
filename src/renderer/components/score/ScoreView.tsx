@@ -44,6 +44,7 @@ import { PedalBlur, blurBars, harmonySteps, type PedalBlurHit, type StepHarmony 
 import { rememberRef, resolvePieceId } from './lastPiece';
 import { orderChordFingers } from './chordFingers';
 import { renderBinderHtml } from './binderRender';
+import { originLookup, paintFingerOrigins } from './paintFingers';
 import { BinderPreview, type BinderPreviewData } from './BinderPreview';
 import { fingersLowToHigh, nextFinger, passLoopEdge, prevPlayable, stepForWheel, stepOfBar, wheelNotch } from './noteEdit';
 import { chunkLabel, grewLabel, lapDone, loopEnd, parseTargets, rangeEdited, reachedLabel, startChunk, type ChunkState } from '../../engine/BackwardChunk';
@@ -88,7 +89,7 @@ import { applyQueued, droppedLine, isFinalSaveError, waitingLine } from './unsav
 import type { UnsavedEdit } from '../../../main/scoreFiles';
 import { PRACTICE_ONLY } from '../../../shared/copyInfo';
 import { thisCopy } from '../../thisCopy';
-import { holdsOf, nextSamePitch, planSpread, setFingering, setHold, spreadFingering, type Digit, type FingerTarget } from '../../../shared/fingering';
+import { FINGER_COLOURS, holdsOf, nextSamePitch, ownFingersOf, planSpread, setFingering, setHold, spreadFingering, type Digit, type FingerTarget } from '../../../shared/fingering';
 import { ChordSymbol, chordSymbol, playsChord } from './chordSymbols';
 import {
   WrittenNote,
@@ -450,22 +451,8 @@ function paintChord(osmd: OpenSheetMusicDisplay, container: OsmdChordContainer, 
 }
 
 // Keep fingerings distinct from measure numbers at a glance.
-function paintFingerings(osmd: OpenSheetMusicDisplay, container: HTMLElement) {
-  const list = osmd.GraphicSheet.MeasureList as unknown as ({ staffEntries?: OsmdStaffEntry[] } | undefined)[][];
-  for (const staves of list) {
-    for (const m of staves) {
-      for (const se of m?.staffEntries ?? []) {
-        for (const label of se.FingeringEntries ?? []) {
-          const node = label.SVGNode;
-          if (!(node instanceof SVGElement)) continue;
-          for (const el of [node, ...node.querySelectorAll('*')] as SVGElement[]) {
-            el.style.fill = '#7c3aed';
-            el.style.fontWeight = 'bold';
-          }
-        }
-      }
-    }
-  }
+function paintFingerings(osmd: OpenSheetMusicDisplay, container: HTMLElement, xml: string) {
+  paintFingerOrigins(osmd, xml);
   for (const node of container.querySelectorAll<SVGElement>('.measure-number')) {
     for (const el of [node, ...node.querySelectorAll('*')] as SVGElement[]) {
       el.style.fill = '#9ca3af';
@@ -1402,6 +1389,8 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
   const latestXmlRef = useRef(piece.xml);
   latestXmlRef.current = piece.xml;
   const fifths = useMemo(() => fifthsOf(piece.xml), [piece.xml]);
+  const hasOwnFingers = useMemo(() => ownFingersOf(piece.xml).length > 0, [piece.xml]);
+  const fingerOriginOf = useMemo(() => originLookup(piece.xml), [piece.xml]);
   // #6530 B: the tempo the score marks (a bundled piece's own target wins), on screen and in lap/pass events.
   // Only a bundled target caps Keep going: a MIDI import's mark is often just the file's default 120.
   const markedBpm = useMemo(() => piece.targetBpm ?? markedTempo(piece.xml), [piece.targetBpm, piece.xml]);
@@ -3650,7 +3639,7 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
       if (scoreLayout === 'pages') fitPages(osmd, container);
       render();
       if (strip && fitStrip(osmd, container, panelRef.current)) render();
-      paintFingerings(osmd, container);
+      paintFingerings(osmd, container, latestXmlRef.current);
       paintHolds(osmd, holdsFor(latestXmlRef.current));
       liftStrip(osmd, layerRef.current, strip ? panelRef.current : null); // no panel: lift cleared
       centerCursor('auto'); // a re-layout moves the cursor along the strip
@@ -4580,6 +4569,7 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
       const was = mark.value;
       mark.value = digit;
       if (swapFingerLabel(osmd, note, was, digit)) {
+        paintFingerOrigins(osmd, latestXmlRef.current);
         setZoneTick((t) => t + 1);
         return true;
       }
@@ -4618,6 +4608,7 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
       setFingerMsg(`Couldn't change that note's finger: ${result.reason}`);
       return;
     }
+    latestXmlRef.current = result.xml; // the repaint colours by what the score now says (#9068)
     if (setFingerInPlace(pick.target, digit)) {
       quietXmlRef.current = result.xml;
       setXmlEdits((e) => ({ ...e, [piece.id]: result.xml }));
@@ -4946,6 +4937,14 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
   // bar shows as "hold these" (it still needn't be struck), so he can pick it up mid-way.
   const tiedKeys = new Set<number>();
   const tiedLabels = new Map<number, string>();
+  // #9068: keys whose numeral is his own (added or changed); the rest are the score's.
+  const keyOrigins = new Map<number, 'added' | 'replaced'>();
+  const noteOrigin = (n: OsmdNote) => {
+    const at = (n as unknown as { SourceMeasure?: { measureListIndex?: number } }).SourceMeasure?.measureListIndex;
+    const origin = at === undefined ? 'score' : fingerOriginOf(n as never, at + 1);
+    if (origin === 'score') keyOrigins.delete(toMidi(n));
+    else keyOrigins.set(toMidi(n), origin);
+  };
   // #11555: the keys whose finger numeral is the left hand's (staff 2), drawn black; right is white.
   const leftKeys = new Set<number>();
   const loopRange = followerRef.current?.range;
@@ -4961,7 +4960,10 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
     // #5562: the finger is written on the note the tie starts from.
     const start = (n.NoteTie?.StartNote ?? n) as OsmdNote;
     const finger = start.Fingering?.value?.trim() || n.Fingering?.value?.trim();
-    if (finger) tiedLabels.set(toMidi(n), finger);
+    if (finger) {
+      tiedLabels.set(toMidi(n), finger);
+      noteOrigin(start.Fingering?.value?.trim() ? start : n);
+    }
     if (staffOf(start) === 1) leftKeys.add(toMidi(n));
   }
   // #5519: with training wheels, the keys he's to play show only in his run's first bar,
@@ -5078,9 +5080,12 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
     ? (graceNotesRef.current[cursorStep] ?? []).filter((n) => graceGroup.includes(toMidi(n)))
     : stepNotesRef.current[cursorStep];
   const keyLabels = fingersOf(lit);
+  const positionNotes = blockPos ? stepNotesRef.current.slice(blockPos.firstStep, blockPos.lastStep + 1).flat() : lit;
+  for (const n of positionNotes ?? []) if (n.Fingering?.value?.trim()) noteOrigin(n);
   for (const n of lit ?? []) if (staffOf(n) === 1) leftKeys.add(toMidi(n));
   for (const n of blockPos?.fingers ?? []) if (n.hand === 'L') leftKeys.add(n.midi);
   if (wheelLive && hoverKey === wheelLive.target.midi) {
+    keyOrigins.delete(hoverKey); // a number still being wheeled isn't anyone's yet
     if (wheelLive.digit) keyLabels.set(hoverKey, wheelLive.digit);
     else keyLabels.delete(hoverKey);
     if (wheelLive.target.staff === 2) leftKeys.add(hoverKey);
@@ -6579,6 +6584,14 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
         {showPhoto && piece.photo && (
           <img src={piece.photo} alt={`Photo of ${piece.label}`} className="mx-auto max-h-[70vh] w-auto max-w-full" />
         )}
+        {/* #9068: the key to the finger colours, only once some of them are his. */}
+        {hasOwnFingers && !showPhoto && !strip && (
+          <p data-testid="finger-key" className="mb-1 text-right text-xs font-bold">
+            <span style={{ color: FINGER_COLOURS.score }}>Fingers: from the score</span>
+            <span className="ml-3" style={{ color: FINGER_COLOURS.added }}>you added</span>
+            <span className="ml-3" style={{ color: FINGER_COLOURS.replaced }}>you changed</span>
+          </p>
+        )}
         <div ref={layerRef} className={showPhoto ? 'hidden' : strip ? 'relative shrink-0' : 'relative'}>
           {/* OSMD makes each page as wide as this container, so it is half the panel and
               the second column of pages overflows into the other half on purpose. */}
@@ -6751,6 +6764,7 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
             tied={hints && !blockPos ? tiedKeys : undefined}
             tiedLabels={hints && !blockPos ? tiedLabels : undefined}
             leftHand={leftKeys}
+            origins={keyOrigins}
             fadeMs={(blockPos ? blockHints : hints) ? undefined : 500}
             labels={blockPos ? blockLabels : hints ? keyLabels : undefined}
             yellow={wheelTarget && hoverKey === wheelTarget.midi ? hoverKey : null}

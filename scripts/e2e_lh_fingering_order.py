@@ -76,7 +76,7 @@ def drawn_stack(page) -> list[str]:
           if (!c) return [];
           const cx = c.left + c.width / 2;
           return [...document.querySelectorAll('svg text')]
-            .filter((t) => /^[1-5]$/.test(t.textContent.trim()) && t.style.fill.replace(/ /g, '') === 'rgb(124,58,237)')
+            .filter((t) => /^[1-5]$/.test(t.textContent.trim()) && t.closest('[data-finger-origin]'))
             .map((t) => ({ text: t.textContent.trim(), r: t.getBoundingClientRect() }))
             .filter(({ r }) => Math.abs(r.left + r.width / 2 - cx) < 14 && r.top >= c.top)
             .sort((a, b) => a.r.top - b.r.top)

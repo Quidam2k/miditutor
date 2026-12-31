@@ -262,7 +262,7 @@ describe('setFingering', () => {
         tags.push((node as Element).localName);
       }
     }
-    expect(tags).toEqual(['pitch', 'duration', 'notations', 'lyric']);
+    expect(tags).toEqual(['pitch', 'duration', 'notations', 'lyric', 'play']); // #9068: <play> keeps "was -"
   });
 
   it('carries divisions across measures and only uses the first part', () => {
