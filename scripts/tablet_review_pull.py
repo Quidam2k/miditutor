@@ -23,7 +23,6 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import re
 import shutil
 import subprocess
 import sys
@@ -32,14 +31,16 @@ from pathlib import Path
 
 from playwright.sync_api import sync_playwright
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from review_outbox_home import (  # noqa: E402,F401  (#9039: shared with deploy_athena.py sync)
+    ID_RE, REMOTE_REVIEW_DIR, SLUG_RE, Failure, _is_number, _is_valid_event, append_lines, parse_ids,
+    read_home_ids, select_fresh, split_unsent,
+)
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 STORAGE_KEY = "miditutor.web.reviewOutbox"
 PAGE_MARKER = "MidiTutor/index.html"
 FALLBACK_ADB = "C:/Users/Todd/AppData/Local/Android/Sdk/platform-tools/adb.exe"
-REMOTE_REVIEW_DIR = "MidiTutor Pieces/review"
-
-SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
-ID_RE = re.compile(r"^[A-Za-z0-9-]{1,64}$")
 
 MARK_SENT_JS = """(ids) => {
   const key = 'miditutor.web.reviewOutbox';
@@ -57,10 +58,6 @@ MARK_SENT_JS = """(ids) => {
   if (n > 0) localStorage.setItem(key, JSON.stringify(arr));
   return n;
 }"""
-
-
-class Failure(Exception):
-    """A run-stopping problem with a plain message."""
 
 
 def adb_path() -> str:
@@ -87,122 +84,6 @@ def remove_forward(adb: str, serial: str, port: int) -> None:
         )
     except OSError:
         pass
-
-
-def _is_number(value) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool)
-
-
-def _is_valid_event(obj) -> bool:
-    if not isinstance(obj, dict):
-        return False
-    slug, eid = obj.get("slug"), obj.get("id")
-    return (
-        isinstance(slug, str)
-        and SLUG_RE.match(slug) is not None
-        and isinstance(eid, str)
-        and ID_RE.match(eid) is not None
-        and isinstance(obj.get("kind"), str)
-        and _is_number(obj.get("ts"))
-    )
-
-
-def split_unsent(outbox: list) -> tuple[list, int]:
-    """Return (valid unsent events, count of bad lines). Sent lines are ignored."""
-    valid: list = []
-    bad = 0
-    for obj in outbox:
-        if isinstance(obj, dict) and obj.get("sent") is True:
-            continue
-        if _is_valid_event(obj):
-            valid.append(obj)
-        else:
-            bad += 1
-    return valid, bad
-
-
-def select_fresh(outbox: list, home_ids: set) -> tuple[list, int, int]:
-    """Pick events to send.
-
-    Returns (fresh events without "sent", count already home, count bad).
-    Repeated ids inside the outbox are only sent once.
-    """
-    valid, bad = split_unsent(outbox)
-    fresh: list = []
-    already = 0
-    seen: set = set()
-    for obj in valid:
-        eid = obj["id"]
-        if eid in home_ids:
-            already += 1
-            continue
-        if eid in seen:
-            continue
-        seen.add(eid)
-        fresh.append({k: v for k, v in obj.items() if k != "sent"})
-    return fresh, already, bad
-
-
-def _ssh_base(host: str) -> list[str]:
-    return ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", host]
-
-
-def parse_ids(text: str) -> set:
-    ids: set = set()
-    for line in text.splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            obj = json.loads(line)
-        except ValueError:
-            continue
-        if isinstance(obj, dict) and isinstance(obj.get("id"), str):
-            ids.add(obj["id"])
-    return ids
-
-
-def read_home_ids(host: str, slugs) -> set:
-    """Collect every id already on Pinocchio (outbox plus per-slug event files)."""
-    paths = [f"{REMOTE_REVIEW_DIR}/outbox.jsonl"]
-    for slug in sorted(set(slugs)):
-        if not SLUG_RE.match(slug):
-            raise Failure(f"Refusing unsafe slug: {slug!r}")
-        paths.append(f"{REMOTE_REVIEW_DIR}/{slug}.events.jsonl")
-    parts = [f"cat \"$HOME\"/'{p}' 2>/dev/null" for p in paths]
-    remote_cmd = "; ".join(parts) + "; true"
-    try:
-        result = subprocess.run(
-            _ssh_base(host) + [remote_cmd],
-            capture_output=True,
-            timeout=60,
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise Failure(f"Could not reach {host}: {exc}")
-    if result.returncode != 0:
-        err = result.stderr.decode("utf-8", errors="replace").strip()
-        raise Failure(f"ssh to {host} failed (exit {result.returncode}): {err}")
-    return parse_ids(result.stdout.decode("utf-8", errors="replace"))
-
-
-def append_lines(host: str, lines: list[str]) -> None:
-    remote_cmd = (
-        f"mkdir -p \"$HOME\"/'{REMOTE_REVIEW_DIR}' && "
-        f"cat >> \"$HOME\"/'{REMOTE_REVIEW_DIR}/outbox.jsonl'"
-    )
-    data = "".join(lines).encode("utf-8")
-    try:
-        result = subprocess.run(
-            _ssh_base(host) + [remote_cmd],
-            input=data,
-            capture_output=True,
-            timeout=60,
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise Failure(f"Append to {host} failed: {exc}")
-    if result.returncode != 0:
-        err = result.stderr.decode("utf-8", errors="replace").strip()
-        raise Failure(f"Append to {host} failed (exit {result.returncode}): {err}")
 
 
 def resolve_tablet(arg: str | None) -> str | None:
