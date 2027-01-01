@@ -32,6 +32,7 @@ def world(tmp_path, monkeypatch):
     (athena / "pieces" / "stray.pre-8699o.musicxml").write_text("left alone")
     (athena / "pieces" / da.OUTBOX).write_text(json.dumps(FLAG) + "\n")
     monkeypatch.setattr(da, "ATHENA", athena)
+    monkeypatch.setattr(da, "LAST_RUN", tmp_path / "last.json")
     monkeypatch.setattr(da.localcfg, "get", lambda key, env=None, default=None: str(lib) if key == "library" else "mac")
     return lib, athena
 
@@ -51,6 +52,7 @@ def test_sync_copies_changed_files_and_never_touches_the_outbox(world):
     assert (p / da.OUTBOX).read_bytes() == before
     assert sent == [FLAG]
     assert not list(p.rglob("*.sync-tmp"))
+    assert json.loads((lib.parent / "last.json").read_text())["copied"] == 6
 
 
 def test_second_sync_copies_nothing(world, capsys):
@@ -80,6 +82,7 @@ def test_interrupted_copy_leaves_the_old_file(world, monkeypatch):
 
 def test_drive_unreachable_does_nothing(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(da, "ATHENA", tmp_path / "nope")
+    monkeypatch.setattr(da, "LAST_RUN", tmp_path / "last.json")
     assert da.sync(send=lambda h, lines: pytest.fail("no send")) == 0
     assert "can't be reached" in capsys.readouterr().out
 

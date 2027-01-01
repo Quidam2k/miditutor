@@ -157,9 +157,21 @@ def read_outbox(box):
     return lines
 
 
+LAST_RUN = BUILD.parent / "athena-sync-last.json"  # #9039: proof a quiet run happened (the scheduler logs only changes)
+
+
+def stamp(**what):
+    try:
+        LAST_RUN.parent.mkdir(exist_ok=True)
+        LAST_RUN.write_text(json.dumps({"at": time.strftime("%Y-%m-%d %H:%M:%S"), **what}), encoding="utf-8")
+    except OSError:
+        pass
+
+
 def sync(host=None, send=send_home):
     if not ATHENA.anchor or not Path(ATHENA.anchor).exists() or not (ATHENA / "pieces").is_dir():
         print("Athena's drive can't be reached (or has no tutor yet); nothing done")
+        stamp(reached=False)
         return 0
     library = Path(localcfg.get("library", "MIDITUTOR_LIBRARY") or sys.exit("library is not set"))
     pieces = ATHENA / "pieces"
@@ -174,6 +186,7 @@ def sync(host=None, send=send_home):
             failed.append(rel.as_posix())
     print(f"sync: {copied} file(s) brought up to date on Athena" + (f"; in use, try next time: {', '.join(failed[:5])}" if failed else ""))
     flags = read_outbox(pieces / OUTBOX)
+    stamp(reached=True, copied=copied, failed=len(failed), flags=len(flags))
     if flags:
         host = host or localcfg.get("pinocchio_host", "PINOCCHIO_HOST")
         try:
