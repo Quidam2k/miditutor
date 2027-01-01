@@ -4,7 +4,7 @@ import { cp, mkdtemp, mkdir, readFile, rm, utimes, writeFile } from 'node:fs/pro
 import { createHash } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
-import { Review, reviewConfig } from '../src/main/review';
+import { PRACTICE_ONLY_REVIEW, Review, mirrorConfig, reviewConfig } from '../src/main/review';
 import { folderRemote } from './folderRemote';
 
 const SCORE = '<?xml version="1.0"?><score-partwise><work><work-title>Tiny</work-title></work><part id="P1"/></score-partwise>\n';
@@ -465,6 +465,28 @@ describe.runIf(existsSync(PYTHON))('fingering from Pinocchio', () => {
       expect(await readFile(path.join(pin, 'tiny.musicxml'), 'utf8')).toBe(xml);
     } finally {
       await rm(pin, { recursive: true, force: true });
+    }
+  });
+
+  it('#9039 a practice-only copy (Athena) sends marks and confirms but refuses fingering and accepting', async () => {
+    await writeFile(path.join(lib, 'review', 'tiny.layout.json'), JSON.stringify(layout({ score_sha256: sha })));
+    const athena = await mkdtemp(path.join(os.tmpdir(), 'athena-'));
+    try {
+      for (const rel of ['tiny.musicxml', 'trust.json', 'review']) {
+        await cp(path.join(lib, rel), path.join(athena, rel), { recursive: true });
+      }
+      expect(mirrorConfig(athena)?.practiceOnly).toBeUndefined();
+      const cfg = mirrorConfig(athena, true)!;
+      expect(cfg).toMatchObject({ mirror: true, practiceOnly: true });
+      const copy = new Review(cfg);
+      await copy.append('tiny', { kind: 'mark', bar: 1, note: 'wrong note' });
+      await expect(copy.append('tiny', { kind: 'fingering', measure: 1, staff: 1, onset: 1, midi: 64, digit: '3' }))
+        .rejects.toThrow(PRACTICE_ONLY_REVIEW);
+      await expect(copy.accept('tiny', 'p1')).rejects.toThrow(PRACTICE_ONLY_REVIEW);
+      const box = (await readFile(path.join(athena, 'review', 'outbox.jsonl'), 'utf8')).trim().split('\n').map((l) => JSON.parse(l));
+      expect(box.map((e) => e.kind)).toEqual(['mark']);
+    } finally {
+      await rm(athena, { recursive: true, force: true });
     }
   });
 });

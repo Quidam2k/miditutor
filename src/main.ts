@@ -492,7 +492,7 @@ const startTutorApi = () => {
   // --review-pinocchio=<ssh host> to take Pinocchio's marks); Pinocchio, once the
   // desk has synced a review folder into his pieces folder (#9666).
   const deskCfg = reviewConfig(process.argv, app.getAppPath());
-  const reviewCfg = deskCfg ?? mirrorConfig(piecesDir());
+  const reviewCfg = deskCfg ?? mirrorConfig(piecesDir(), copy.info.practiceOnly);
   const review = reviewCfg
     ? new Review(reviewCfg, deskCfg?.pinocchio ? sshRemote(deskCfg.pinocchio, deskCfg.library) : null)
     : null;

@@ -30,6 +30,11 @@ export interface ReviewConfig {
   backup?: string;
   /** Pinocchio's copy: his actions go to the outbox for the desk to pull. */
   mirror?: boolean;
+  /**
+   * #9039: a copy that may not change scores (Athena, copy.json practiceOnly): marks, confirms and
+   * review-done travel; fingering and accepting a fix are refused (one editable copy, #8543).
+   */
+  practiceOnly?: boolean;
   /** The "MidiTutor Review" shortcut (--start-review): open on the Review tab (#8269). */
   startHere?: boolean;
   /** Desk only: the ssh destination whose outbox it pulls (and pushes results to). */
@@ -79,10 +84,15 @@ export function reviewConfig(argv: string[], appPath: string): ReviewConfig | nu
   };
 }
 
-/** Pinocchio: review on when the desk has synced a review folder into his pieces folder. */
-export function mirrorConfig(piecesDir: string): ReviewConfig | null {
-  return existsSync(path.join(piecesDir, 'review')) ? { library: piecesDir, python: '', scripts: '', mirror: true } : null;
+/** Pinocchio (and Athena, #9039): review on when a review folder has been synced into the pieces folder. */
+export function mirrorConfig(piecesDir: string, practiceOnly = false): ReviewConfig | null {
+  return existsSync(path.join(piecesDir, 'review'))
+    ? { library: piecesDir, python: '', scripts: '', mirror: true, ...(practiceOnly ? { practiceOnly } : {}) }
+    : null;
 }
+
+/** #9039: what a practice-only copy says when asked to change a score. */
+export const PRACTICE_ONLY_REVIEW = 'This copy only practises: change fingering or accept fixes on the desk or Pinocchio.';
 
 /** Pinocchio's pieces folder over ssh; scp speaks SFTP (OpenSSH 9+), so remote paths are literal. */
 export function sshRemote(host: string, library: string, dir = process.env.MIDITUTOR_REVIEW_REMOTE_DIR || 'MidiTutor Pieces', run = runRemote): Remote {
@@ -471,6 +481,7 @@ export class Review {
   async accept(slug: string, proposal: string): Promise<ReviewPiece> {
     this.check(slug);
     if (!ID.test(proposal)) throw new Error(`bad proposal id: ${proposal}`);
+    if (this.cfg.practiceOnly) throw new Error(PRACTICE_ONLY_REVIEW);
     if (this.mirror) {
       const record = await this.readJson<Proposal>(path.join(this.proposalsDir(slug), `${proposal}.json`));
       if (!record) throw new Error('That proposal is gone.');
@@ -834,6 +845,7 @@ export class Review {
     if (typeof input.kind !== 'string' || !USER_KINDS.has(input.kind)) {
       throw new Error(`not an event he can add: ${String(input.kind)}`);
     }
+    if (this.cfg.practiceOnly && input.kind === 'fingering') throw new Error(PRACTICE_ONLY_REVIEW);
     const { next, fingering } = await this.serial(async (): Promise<{ next: ReviewPiece; fingering?: Extract<ReviewEvent, { kind: 'fingering' }> }> => {
       const piece = await this.piece(slug);
       const origin = this.mirror ? 'pinocchio' : 'solace';

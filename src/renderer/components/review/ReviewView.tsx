@@ -22,6 +22,7 @@ import { useSettingsStore } from '../../store/useSettingsStore';
 import { useTutorStore } from '../../store/useTutorStore';
 import { PieceTrust, trustMark } from '../../../shared/trust';
 import { forOsmd } from '../../engine/osmdXml';
+import { thisCopy } from '../../thisCopy';
 
 // Scan review (#9664): check an OMR'd score against the scan, one printed line at
 // a time. Lines are presumed right (#5729): a click on a bar flags it (click again
@@ -1567,7 +1568,10 @@ function CheckDetail(props: {
         </div>
       )}
       <div className="flex flex-wrap items-center gap-2">
-        {ready && (
+        {ready && thisCopy().practiceOnly && (
+          <span className="text-sm text-gray-400" data-testid="review-accept-elsewhere">Accept it on the desk or Pinocchio.</span>
+        )}
+        {ready && !thisCopy().practiceOnly && (
           <button title="Accept the proposed fix for this bar."
             data-testid="review-accept"
             onClick={() => props.onAccept(proposal.id)}
