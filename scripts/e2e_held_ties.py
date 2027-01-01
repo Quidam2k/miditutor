@@ -12,6 +12,11 @@ continuation he passed got a blue mark (marks = keys struck + ties held).
 Run it with --release to let each key go at once: then no tie may turn blue.
 --hold (#10146) marks bar 3's 8va A-flat "hold" in a copy of the score (his file is not
 touched), as JP has him play it: the tutor must not ask for it, and it turns blue too.
+
+#9148 (Todd msg 88021, "the blue should be like the red"): a blue head, struck or tie-held, lasts
+only while its key is down. So the tie count is now the most seen at once while holding, every head
+goes once all keys are up, and with MIDITUTOR_CDP set (the app started with --remote-debugging-port
+on a spare port, not 9333) a step back with the keys still down clears the old pass's blue.
 """
 from __future__ import annotations
 
@@ -132,8 +137,10 @@ def main() -> int:
     down: set[int] = set()
     struck = 0
     asked_ab6_in_bar3 = False
+    most_ties = 0  # #9148: the most tie heads seen at once
     for _ in range(80):
         s = screen()
+        most_ties = max(most_ties, s.get("tieMarks", 0))
         if s.get("measure", 0) >= 5:
             break
         remaining = [midi_of(n) for n in s.get("remaining", [])]
@@ -156,17 +163,43 @@ def main() -> int:
             time.sleep(0.03)
         time.sleep(0.4)
     s = screen()
+    most_ties = max(most_ties, s.get("tieMarks", 0))
+    cdp = os.environ.get("MIDITUTOR_CDP")
+    if cdp and not release:
+        from playwright.sync_api import sync_playwright
+
+        check(s.get("playedMarks", 0) > 0, "#9148 blue heads while the keys are down", s)
+        with sync_playwright() as p:
+            browser = p.chromium.connect_over_cdp(cdp)
+            page = next(pg for ctx in browser.contexts for pg in ctx.pages if "devtools" not in pg.url)
+            page.get_by_title("Move back one note or chord in the score.").click()
+            time.sleep(0.6)
+        back = screen()
+        check(back.get("playedMarks") == 0, "#9148 a step back clears the last pass's blue", back)
+        # Step forward again to where he was, so the rest reads the same screen.
+        with sync_playwright() as p:
+            browser = p.chromium.connect_over_cdp(cdp)
+            page = next(pg for ctx in browser.contexts for pg in ctx.pages if "devtools" not in pg.url)
+            page.get_by_title("Move forward one note or chord in the score.").click()
+            time.sleep(0.6)
+    elif not release:
+        print("SKIP step-back check (set MIDITUTOR_CDP to run it)")
     for note in down:
         send("noteoff", note)
+    time.sleep(0.6)
+    up = screen()  # #9148: every key is up now
 
     check(s.get("measure") == 5, "cursor reached bar 5", s.get("measure"))
     check(s.get("wrongCount") == 0, "no wrong notes", s.get("feedback"))
-    painted = s.get("playedMarks", 0) - struck
-    # The held Ab6 itself and its tie into bar 4 ring on the Ab5 he holds.
-    expected = 0 if release else ties_before_bar(xml, 5) + (1 if hold else 0)
+    # #9148: a tie's blue lasts while its key is held, so count the most seen at once.
+    ties_passed = ties_before_bar(xml, 5) + (1 if hold else 0)
     if hold:
         check(not asked_ab6_in_bar3, "bar 3 never asks for the held Ab6")
-    check(painted == expected, f"tie continuations painted blue = {expected}", f"got {painted} (marks {s.get('playedMarks')}, struck {struck})")
+    if release:
+        check(most_ties == 0, "no tie turns blue when every key is let go at once", most_ties)
+    else:
+        check(0 < most_ties <= ties_passed, f"held ties painted blue (1..{ties_passed} at once)", f"got {most_ties} (struck {struck})")
+    check(up.get("playedMarks") == 0, "#9148 every blue head gone once all keys are up", up)
     print("FAILED: " + ", ".join(FAILS) if FAILS else "ALL PASS")
     return 1 if FAILS else 0
 

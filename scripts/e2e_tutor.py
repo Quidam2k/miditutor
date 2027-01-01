@@ -151,10 +151,17 @@ def main() -> int:
     held_scr: dict = {}
     play([68], during=lambda: held_scr.update(tc.state()["screen"]))  # G#4 where G4 is written
     check(held_scr.get("redAccidentals") == ["sharp"], "red sharp drawn for G#4 vs written G4 (key down)", held_scr)
-    check(held_scr.get("playedMarks") == 3, "two blue heads + the red one while the key is down", held_scr)
+    # #9148: the blue heads of D5 + G3 went when those keys came up, as red does.
+    check(held_scr.get("playedMarks") == 1, "only the red head while the key is down (blue gone with its keys)", held_scr)
     time.sleep(0.5)
     scr = tc.state()["screen"]
-    check(scr.get("playedMarks") == 2 and not scr.get("redAccidentals"), "red note gone once the key is up (#9630)", scr)
+    check(scr.get("playedMarks") == 0 and not scr.get("redAccidentals"), "red note gone once the key is up (#9630)", scr)
+    blue_scr: dict = {}
+    play([67], during=lambda: blue_scr.update(tc.state()["screen"]))  # the written G4
+    check(blue_scr.get("playedMarks") == 1 and blue_scr.get("wrongMarks") == 0, "#9148 blue head while the right key is down", blue_scr)
+    time.sleep(0.5)
+    scr = tc.state()["screen"]
+    check(scr.get("playedMarks") == 0, "#9148 blue head gone once the key is up, like the red", scr)
     play([61])  # wrong key
     time.sleep(0.5)
     scr = tc.state()["screen"]

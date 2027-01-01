@@ -1537,6 +1537,7 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
       loopOn,
       playedMarks: marks.length,
       wrongMarks: marks.filter((m) => m.wrong).length,
+      tieMarks: marks.filter((m) => m.tie).length, // #9148
       redAccidentals: marks.flatMap((m) => (m.accidental ? [m.accidental] : [])),
       expressionMarks: exprMarks.slice(0, 40),
       expression: exprFindings,
@@ -1646,7 +1647,8 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
       const picks = heldTies(ties.map((t) => t.map(pitchesOf)), from, to, sounding);
       const added = picks.flatMap(({ step, index }): PlayedMark[] => {
         const mark = placePlayed(step, toMidi(ties[step][index]), false, ties[step][index]);
-        return mark ? [{ ...mark, tie: `${step}:${index}` }] : [];
+        // #9148: it goes when the key he holds is let go, which under an 8va is not the written pitch.
+        return mark ? [{ ...mark, midi: pitchesOf(ties[step][index]), tie: `${step}:${index}` }] : [];
       });
       // A tie already painted (held, then struck again) is not drawn twice.
       if (added.length) setMarks((m) => [...m, ...added.filter((a) => !m.some((k) => k.tie === a.tie))]);
@@ -4193,13 +4195,14 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
   }, [blockOn, setBlock, flashWrong, noteCredit, moveCursorTo, noteName, closeBlockTip]);
 
   // Key releases, for the length of a fermata on the last note. A wrong note shows
-  // only while its key is down (#9630), so the score doesn't fill up with red.
+  // only while its key is down (#9630), so the score doesn't fill up with red. #9148 (Todd msg 88021:
+  // "the blue should be like the red"): a right one, and a tie he holds, go the same way.
   useEffect(() => {
     if (!following) return;
     return subscribeMidi((state, prev) => {
       const latest = state.noteLog[0];
       if (!latest || latest === prev.noteLog[0] || latest.kind !== 'noteoff') return;
-      setMarks((m) => (m.some((k) => k.wrong && k.midi === latest.note) ? m.filter((k) => !(k.wrong && k.midi === latest.note)) : m));
+      setMarks((m) => (m.some((k) => k.midi === latest.note) ? m.filter((k) => k.midi !== latest.note) : m));
       const expr = exprRef.current;
       if (expr && status === 'ready') reportExpression(expr.noteOff(latest.note, latest.timestamp));
     });
@@ -4589,6 +4592,8 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
     performance.measure('finger-render', { start: began, end: performance.now() });
     // The symbols were drawn afresh, uncoloured, as on a resize.
     chordLitRef.current = noChord();
+    // #9148: the notes moved; a blue head left at its old spot would mark the wrong note.
+    setMarks([]);
     setLayoutTick((t) => t + 1);
     return true;
   };
@@ -4770,6 +4775,10 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
     // A jump starts a new pass: spans he skipped must not be judged.
     exprRef.current?.reset();
     adviceDataRef.current.prev = null; // #6530 E: the time spent jumping is not a pause before a bar
+    // #9148: nor does the blue of the last pass stay: it would read as notes he just played right,
+    // and its tie keys would stop a real re-hold from painting.
+    setMarks([]);
+    tieLeftRef.current = null;
     moveCursorTo(Math.min(f.index, f.steps.length - 1));
     setFeedback({ kind: 'idle' });
     syncUi();

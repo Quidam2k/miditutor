@@ -15,7 +15,7 @@ export interface PlayedMark {
   accidental: 'sharp' | 'flat' | 'natural' | null;
   /** Not a note the score asked for here: drawn red instead of blue. */
   wrong?: boolean;
-  /** The key he struck; a wrong mark goes away when it is released (#9630). */
+  /** The key he struck (or holds, for a tie); the mark goes away when it is released (#9630, #9148). */
   midi?: number;
   /** #5568: the tie note this paints ("step:index"), so it is painted once. */
   tie?: string;
