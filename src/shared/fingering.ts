@@ -431,7 +431,7 @@ export type FingerOrigin = 'score' | 'added' | 'replaced';
 export const FINGER_COLOURS: Record<FingerOrigin, string> = { score: '#000000', added: '#0057b8', replaced: '#c25700' };
 
 /** #9146: every note he changed, with the score's own finger (`was`, '-' for none) and what it has now ('' for none). */
-export function changedFingersOf(xml: string, impl?: XmlImpl): (FingerTarget & { was: string; finger: string })[] {
+function changedFingersOf(xml: string, impl?: XmlImpl): (FingerTarget & { was: string; finger: string })[] {
   if (!xml.includes('>was ')) return [];
   try {
     const parsed = parseScore(xml, impl);

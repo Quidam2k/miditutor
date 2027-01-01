@@ -462,47 +462,62 @@ function paintFingerings(osmd: OpenSheetMusicDisplay, container: HTMLElement, xm
   }
 }
 
-// #6661: his tie marks ("hold", tie to previous) are never in the engraving, so draw a small
-// sky-blue arc arriving at each marked notehead from the left, redrawn with every render.
 let holdsMemo: { xml: string; holds: FingerTarget[] } = { xml: '', holds: [] };
 const holdsFor = (xml: string) => (holdsMemo.xml === xml ? holdsMemo : (holdsMemo = { xml, holds: holdsOf(xml) })).holds;
 type OsmdSourceMeasure = { VerticalSourceStaffEntryContainers?: { StaffEntries?: ({ VoiceEntries?: { Notes?: OsmdNote[] }[] } | undefined)[] }[] };
-function paintHolds(osmd: OpenSheetMusicDisplay, holds: FingerTarget[]) {
-  if (!holds.length) return;
+const SVG_NS = 'http://www.w3.org/2000/svg';
+
+/**
+ * Walk every drawn notehead; `draw` gets the note's target, its root svg, the head's box in its own
+ * units and `pt`, which maps a point in those units into the root svg's (through the screen, so
+ * one space for every mark), plus `len`, the same for a vertical length.
+ */
+function forEachHead(
+  osmd: OpenSheetMusicDisplay,
+  draw: (at: FingerTarget, svg: SVGSVGElement, b: DOMRect, pt: (x: number, y: number) => DOMPoint, len: (h: number) => number) => void,
+) {
   const measures = (osmd.Sheet as unknown as { SourceMeasures?: OsmdSourceMeasure[] }).SourceMeasures ?? [];
   measures.forEach((m, i) => {
     for (const c of m.VerticalSourceStaffEntryContainers ?? []) {
       for (const se of c.StaffEntries ?? []) {
         for (const n of (se?.VoiceEntries ?? []).flatMap((ve) => ve.Notes ?? [])) {
           const at = n.isRest() ? null : targetOf(n, i + 1);
-          if (!at || !holds.some((h) => sameTarget(h, at))) continue;
+          if (!at) continue;
           const head = headOf(gNoteOf(osmd, n));
           const svg = head instanceof SVGGraphicsElement ? head.ownerSVGElement : null;
           if (!head || !svg) continue;
-          const b = (head as SVGGraphicsElement).getBBox();
-          // The head's own units into the root svg's, both through the screen: one space for both ends.
           const fromHead = (head as SVGGraphicsElement).getScreenCTM();
           const toSvg = svg.getScreenCTM()?.inverse();
           if (!fromHead || !toSvg) continue;
-          const m = toSvg.multiply(fromHead);
-          const pt = (x: number, y: number) => new DOMPoint(x, y).matrixTransform(m);
-          const end = pt(b.x + b.width * 0.15, b.y + b.height * 0.1);
-          const start = pt(b.x - b.width * 1.6, b.y + b.height * 0.1);
-          const lift = Math.max(4, b.height * 1.4);
-          const arc = document.createElementNS('http://www.w3.org/2000/svg', 'path');
-          arc.setAttribute('d', `M ${start.x} ${start.y} Q ${(start.x + end.x) / 2} ${start.y - lift} ${end.x} ${end.y}`);
-          arc.setAttribute('fill', 'none');
-          arc.setAttribute('stroke', '#0ea5e9');
-          arc.setAttribute('stroke-width', String(Math.max(1.2, b.height * 0.18)));
-          arc.setAttribute('stroke-linecap', 'round');
-          arc.setAttribute('pointer-events', 'none');
-          arc.setAttribute('class', 'miditutor-tie-mark');
-          arc.setAttribute('data-testid', 'tie-mark');
-          arc.setAttribute('data-target', `${at.measure}:${at.staff}:${at.onset}:${at.midi}`);
-          svg.appendChild(arc);
+          const mat = toSvg.multiply(fromHead);
+          const pt = (x: number, y: number) => new DOMPoint(x, y).matrixTransform(mat);
+          draw(at, svg, (head as SVGGraphicsElement).getBBox(), pt, (h) => pt(0, h).y - pt(0, 0).y);
         }
       }
     }
+  });
+}
+
+const markAttrs = (el: SVGElement, attrs: Record<string, string | number>) => {
+  for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, String(v));
+  return el;
+};
+const targetAttr = (at: FingerTarget) => `${at.measure}:${at.staff}:${at.onset}:${at.midi}`;
+
+// #6661: his tie marks ("hold", tie to previous) are never in the engraving, so draw a small
+// sky-blue arc arriving at each marked notehead from the left, redrawn with every render.
+function paintHolds(osmd: OpenSheetMusicDisplay, holds: FingerTarget[]) {
+  if (!holds.length) return;
+  forEachHead(osmd, (at, svg, b, pt) => {
+    if (!holds.some((h) => sameTarget(h, at))) return;
+    const end = pt(b.x + b.width * 0.15, b.y + b.height * 0.1);
+    const start = pt(b.x - b.width * 1.6, b.y + b.height * 0.1);
+    const lift = Math.max(4, b.height * 1.4);
+    svg.appendChild(markAttrs(document.createElementNS(SVG_NS, 'path'), {
+      d: `M ${start.x} ${start.y} Q ${(start.x + end.x) / 2} ${start.y - lift} ${end.x} ${end.y}`,
+      fill: 'none', stroke: '#0ea5e9', 'stroke-width': Math.max(1.2, b.height * 0.18), 'stroke-linecap': 'round',
+      'pointer-events': 'none', class: 'miditutor-tie-mark', 'data-testid': 'tie-mark', 'data-target': targetAttr(at),
+    }));
   });
 }
 
@@ -512,41 +527,17 @@ let ghostsMemo: { xml: string; ghosts: (FingerTarget & { was: string })[] } = { 
 const ghostsFor = (xml: string) => (ghostsMemo.xml === xml ? ghostsMemo : (ghostsMemo = { xml, ghosts: ghostFingersOf(xml) })).ghosts;
 function paintGhostFingers(osmd: OpenSheetMusicDisplay, ghosts: (FingerTarget & { was: string })[]) {
   if (!ghosts.length) return;
-  const measures = (osmd.Sheet as unknown as { SourceMeasures?: OsmdSourceMeasure[] }).SourceMeasures ?? [];
-  measures.forEach((m, i) => {
-    for (const c of m.VerticalSourceStaffEntryContainers ?? []) {
-      for (const se of c.StaffEntries ?? []) {
-        for (const n of (se?.VoiceEntries ?? []).flatMap((ve) => ve.Notes ?? [])) {
-          const at = n.isRest() ? null : targetOf(n, i + 1);
-          const ghost = at && ghosts.find((g) => sameTarget(g, at));
-          if (!at || !ghost) continue;
-          const head = headOf(gNoteOf(osmd, n));
-          const svg = head instanceof SVGGraphicsElement ? head.ownerSVGElement : null;
-          if (!head || !svg) continue;
-          const b = (head as SVGGraphicsElement).getBBox();
-          const fromHead = (head as SVGGraphicsElement).getScreenCTM();
-          const toSvg = svg.getScreenCTM()?.inverse();
-          if (!fromHead || !toSvg) continue;
-          const m2 = toSvg.multiply(fromHead);
-          const spot = new DOMPoint(b.x + b.width * 1.3, b.y + b.height * 0.5).matrixTransform(m2);
-          const size = new DOMPoint(0, b.height).matrixTransform(m2).y - new DOMPoint(0, 0).matrixTransform(m2).y;
-          const text = document.createElementNS('http://www.w3.org/2000/svg', 'text');
-          text.setAttribute('x', String(spot.x));
-          text.setAttribute('y', String(spot.y));
-          text.setAttribute('dominant-baseline', 'central');
-          text.setAttribute('font-size', String(Math.max(8, size * 1.7)));
-          text.setAttribute('font-style', 'italic');
-          text.setAttribute('font-family', 'Times New Roman, serif');
-          text.setAttribute('fill', '#94a3b8');
-          text.setAttribute('pointer-events', 'none');
-          text.setAttribute('class', 'miditutor-ghost-finger');
-          text.setAttribute('data-testid', 'ghost-finger');
-          text.setAttribute('data-target', `${at.measure}:${at.staff}:${at.onset}:${at.midi}`);
-          text.textContent = ghost.was;
-          svg.appendChild(text);
-        }
-      }
-    }
+  forEachHead(osmd, (at, svg, b, pt, len) => {
+    const ghost = ghosts.find((g) => sameTarget(g, at));
+    if (!ghost) return;
+    const spot = pt(b.x + b.width * 1.3, b.y + b.height * 0.5);
+    const text = markAttrs(document.createElementNS(SVG_NS, 'text'), {
+      x: spot.x, y: spot.y, 'dominant-baseline': 'central', 'font-size': Math.max(8, len(b.height) * 1.7),
+      'font-style': 'italic', 'font-family': 'Times New Roman, serif', fill: '#94a3b8', 'pointer-events': 'none',
+      class: 'miditutor-ghost-finger', 'data-testid': 'ghost-finger', 'data-target': targetAttr(at),
+    });
+    text.textContent = ghost.was;
+    svg.appendChild(text);
   });
 }
 
