@@ -638,3 +638,25 @@ describe('wheel by where the pointer is (#9103)', () => {
     expect(wheelZone([el('input'), panel])).toBe('none');
   });
 });
+
+describe('the wheel skips fingers the chord already has (#9101)', () => {
+  const used = (...d: string[]) => new Set(d);
+  it('an empty key starts at the first free finger, either way', () => {
+    expect(nextFinger(null, true, used('1'))).toBe('2');
+    expect(nextFinger(null, true, used('1', '2', '3'))).toBe('4');
+    expect(nextFinger(null, false, used('5'))).toBe('4');
+  });
+  it('steps past used fingers, both ways, and goes empty past the last free one', () => {
+    expect(nextFinger('2', true, used('3', '4'))).toBe('5');
+    expect(nextFinger('4', false, used('3', '2'))).toBe('1');
+    expect(nextFinger('4', true, used('5'))).toBeNull();
+    expect(nextFinger('2', false, used('1'))).toBeNull();
+  });
+  it('all used: nothing to give', () => {
+    expect(nextFinger(null, true, used('1', '2', '3', '4', '5'))).toBeNull();
+  });
+  it('no chord: as before', () => {
+    expect(nextFinger('3', true)).toBe('4');
+    expect(nextFinger('5', true)).toBeNull();
+  });
+});

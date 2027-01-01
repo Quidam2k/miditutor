@@ -179,6 +179,30 @@ def main() -> int:
         check(shown == ["1", "–", "5", "–"], "empty B2: up 1, down to empty, down 5, up to empty", shown)
         page.wait_for_timeout(1500)
         check(bar_notes(score, 25)[("B", "2")] is None, "wheel back to empty leaves B2 empty")
+
+        # #9101: the chord's Db3 has 3, so the wheel on B2 skips 3 both ways. The last save's redraw
+        # lands late in a hidden window: let it settle, or the heads move under the spin.
+        page.wait_for_timeout(3000)
+        low, high = chord_at_cursor(page)
+        page.mouse.move(low["x"], low["y"])
+        page.wait_for_timeout(200)
+        shown = page.evaluate(
+            """async ({ x, y }) => {
+              const out = [];
+              for (const deltaY of [-100, -100, -100, 100, 100, 100]) {
+                // Found again each notch: a late redraw from the last save can replace the head.
+                const on = document.elementFromPoint(x, y);
+                on.dispatchEvent(new WheelEvent('wheel', { deltaY, clientX: x, clientY: y, bubbles: true, cancelable: true }));
+                await new Promise((r) => setTimeout(r, 40));
+                out.push(document.querySelector('[data-testid=finger-live]')?.textContent);
+              }
+              return out;
+            }""",
+            low,
+        )
+        check(shown == ["1", "2", "4", "2", "1", "–"], "B2 under Db3=3: up 1, 2, 4 (skips 3), down 2, 1, empty", shown)
+        page.wait_for_timeout(1500)
+        check(bar_notes(score, 25)[("B", "2")] is None, "the skip spin leaves B2 empty")
         low, high = chord_at_cursor(page)
         page.mouse.move(5, 400)
 

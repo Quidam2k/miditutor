@@ -89,7 +89,7 @@ import { applyQueued, droppedLine, isFinalSaveError, waitingLine } from './unsav
 import type { UnsavedEdit } from '../../../main/scoreFiles';
 import { PRACTICE_ONLY } from '../../../shared/copyInfo';
 import { thisCopy } from '../../thisCopy';
-import { FINGER_COLOURS, ghostFingersOf, holdsOf, nextSamePitch, ownFingersOf, planSpread, scoreFingerOf, setFingering, setHold, spreadFingering, type Digit, type FingerTarget } from '../../../shared/fingering';
+import { FINGER_COLOURS, ghostFingersOf, holdsOf, marksOf, nextSamePitch, type NoteMarks, ownFingersOf, planSpread, scoreFingerOf, setFingering, setHold, spreadFingering, type Digit, type FingerTarget } from '../../../shared/fingering';
 import { ChordSymbol, chordSymbol, playsChord } from './chordSymbols';
 import {
   WrittenNote,
@@ -463,6 +463,22 @@ function paintFingerings(osmd: OpenSheetMusicDisplay, container: HTMLElement, xm
 }
 
 let holdsMemo: { xml: string; holds: FingerTarget[] } = { xml: '', holds: [] };
+// #9101: the fingers on the other notes of a chord (same bar, hand and beat), by the score as it now stands.
+let marksMemo: { xml: string; marks: NoteMarks } = { xml: '', marks: new Map() };
+function chordFingers(xml: string, target: FingerTarget): Set<string> {
+  if (marksMemo.xml !== xml) {
+    let marks: NoteMarks = new Map();
+    try { marks = marksOf(xml); } catch { /* unreadable: nothing to skip */ }
+    marksMemo = { xml, marks };
+  }
+  const used = new Set<string>();
+  for (const { at, finger } of marksMemo.marks.values()) {
+    if (at.measure === target.measure && at.staff === target.staff && at.midi !== target.midi && Math.abs(at.onset - target.onset) < 1e-4) {
+      for (const d of finger.split(' ')) if (d) used.add(d);
+    }
+  }
+  return used;
+}
 const holdsFor = (xml: string) => (holdsMemo.xml === xml ? holdsMemo : (holdsMemo = { xml, holds: holdsOf(xml) })).holds;
 type OsmdSourceMeasure = { VerticalSourceStaffEntryContainers?: { StaffEntries?: ({ VoiceEntries?: { Notes?: OsmdNote[] }[] } | undefined)[] }[] };
 const SVG_NS = 'http://www.w3.org/2000/svg';
@@ -4890,7 +4906,8 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
   const wheelFinger = (ev: WheelEvent, target: FingerTarget, notch: -1 | 1) => {
     if (wheelPendingRef.current && !sameTarget(wheelPendingRef.current.target, target)) commitWheel();
     const pending = wheelPendingRef.current;
-    const digit = nextFinger(pending ? pending.digit : noteOf(target)?.Fingering?.value?.trim(), notch < 0);
+    // A pending edit on another key was committed just above, so the score text is current.
+    const digit = nextFinger(pending ? pending.digit : noteOf(target)?.Fingering?.value?.trim(), notch < 0, chordFingers(latestXmlRef.current, target));
     wheelPendingRef.current = { pieceId: piece.id, target, digit };
     setWheelLive({ x: ev.clientX, y: ev.clientY, target, digit });
     window.clearTimeout(wheelTimerRef.current);

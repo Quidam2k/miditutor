@@ -2,10 +2,13 @@
 // past either end it's empty again, which is how a mark comes off.
 export type FingerDigit = '1' | '2' | '3' | '4' | '5';
 
-export function nextFinger(current: string | null | undefined, up: boolean): FingerDigit | null {
+// #9101: on a chord, the fingers its other notes already have are skipped (either way), so the
+// next key's first notch lands on the next free finger; past the last free one it's empty.
+export function nextFinger(current: string | null | undefined, up: boolean, used: ReadonlySet<string> = new Set()): FingerDigit | null {
   const n = Number(current);
-  if (!current || !Number.isInteger(n) || n < 1 || n > 5) return up ? '1' : '5';
-  const next = up ? n + 1 : n - 1;
+  const step = up ? 1 : -1;
+  let next = !current || !Number.isInteger(n) || n < 1 || n > 5 ? (up ? 1 : 5) : n + step;
+  while (next >= 1 && next <= 5 && used.has(String(next))) next += step;
   return next < 1 || next > 5 ? null : (String(next) as FingerDigit);
 }
 
