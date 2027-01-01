@@ -15,15 +15,12 @@ interface Props {
   /** #5562: the finger written for a held-over (tied) key, drawn faint on it. */
   tiedLabels?: ReadonlyMap<number, string>;
   /**
-   * #11555: which hand each label belongs to. Given, a left-hand numeral is drawn black and a
-   * right-hand one white (a lit key is green, and both read on green), so a right-hand 1 never
-   * reads as a left-hand 1. Left out (the one-hand homework strip), numerals keep the old look.
+   * Which hand each label belongs to (#11555). Given, every numeral sits on a white badge in the
+   * sheet music's colour (#9147): round for the right hand, square for the left. Left out (the
+   * one-hand homework strip), numerals keep the old look.
    */
   leftHand?: ReadonlySet<number>;
-  /**
-   * #9068: keys whose finger is his own, not the score's. Those numerals sit on a badge in the score's
-   * colours (blue added, orange changed), keeping the hand rule: left a dark numeral, right a white one.
-   */
+  /** #9068: keys whose finger is his own, not the score's: blue added, orange changed (else the score's black). */
   origins?: ReadonlyMap<number, 'added' | 'replaced'>;
   /** The key being edited (#10238): outranks every other colour. */
   yellow?: number | null;
@@ -39,6 +36,15 @@ interface Props {
 const WHITE_W = 10;
 const BLACK_W = WHITE_W * 0.6;
 const OUTLINE = '#475569';
+
+/**
+ * #9147: a key's finger number in the sheet music's colours (black score, blue added, orange
+ * changed), on a white badge whose shape tells the hands apart. To use another hand marker, change
+ * `shape` here; nothing else reads it.
+ */
+export function keyFingerPaint(origin: 'score' | 'added' | 'replaced', left: boolean) {
+  return { numeral: FINGER_COLOURS[origin], badge: '#ffffff', edge: OUTLINE, shape: left ? 'square' : 'round' } as const;
+}
 
 interface KeyGeom {
   midi: number;
@@ -83,40 +89,38 @@ export function PianoKeyboard88({ green, red, held, tied, fadeMs, labels, tiedLa
     if (tied?.has(k.midi)) return k.white ? '#c7d2fe' : '#3730a3';
     return k.white ? '#f8fafc' : '#111827';
   };
-  // Numeral paint for a key's label: by hand when hands are known (#11555), else the old rule.
-  // A thin outline in the opposite shade keeps white-on-white and black-on-black keys readable.
+  const originOf = (k: KeyGeom) => origins?.get(k.midi) ?? 'score';
+  // Numeral paint: the sheet's colours when hands are known (#9147), else the old rule.
   const numeral = (k: KeyGeom, faint: boolean) => {
     if (leftHand) {
       const left = leftHand.has(k.midi);
-      const origin = origins?.get(k.midi);
-      if (origin) {
-        return { fill: left ? FINGER_COLOURS[origin] : '#ffffff', stroke: undefined, 'data-hand': left ? 'L' : 'R' };
-      }
-      return { fill: left ? '#000000' : '#ffffff', stroke: left ? '#ffffff' : '#000000', 'data-hand': left ? 'L' : 'R' };
+      return { fill: keyFingerPaint(originOf(k), left).numeral, 'data-hand': left ? 'L' : 'R' };
     }
     const fill = faint ? (k.white ? '#3730a3' : '#c7d2fe') : k.white || yellow === k.midi ? '#111827' : '#ffffff';
-    return { fill, stroke: undefined, 'data-hand': undefined };
+    return { fill, 'data-hand': undefined };
   };
   const badge = (k: KeyGeom, faint: boolean) => {
-    const origin = origins?.get(k.midi);
-    if (!origin) return null;
+    if (!leftHand) return null;
     const w = k.white ? WHITE_W : BLACK_W;
     const size = k.white ? WHITE_W * 0.8 : BLACK_W * 0.9;
     const baseline = k.white ? height - WHITE_W * 0.35 : blackH - BLACK_W * 0.3;
-    const left = leftHand?.has(k.midi);
-    return (
-      <circle
-        cx={k.x + w / 2}
-        cy={baseline - size * 0.36}
-        r={Math.min(w * 0.48, size * 0.6)}
-        fill={left ? '#ffffff' : FINGER_COLOURS[origin]}
-        stroke={left ? FINGER_COLOURS[origin] : '#ffffff'}
-        strokeWidth={0.6}
-        opacity={faint ? 0.6 : undefined}
-        pointerEvents="none"
-        data-origin={origin}
-      />
-    );
+    const origin = originOf(k);
+    const paint = keyFingerPaint(origin, leftHand.has(k.midi));
+    const r = Math.min(w * 0.48, size * 0.6);
+    const cx = k.x + w / 2;
+    const cy = baseline - size * 0.36;
+    const common = {
+      fill: paint.badge,
+      stroke: paint.edge,
+      strokeWidth: 0.4,
+      opacity: faint ? 0.6 : undefined,
+      pointerEvents: 'none' as const,
+      'data-origin': origin,
+      'data-shape': paint.shape,
+    };
+    return paint.shape === 'round'
+      ? <circle cx={cx} cy={cy} r={r} {...common} />
+      : <rect x={cx - r * 0.9} y={cy - r * 0.9} width={r * 1.8} height={r * 1.8} {...common} />;
   };
   const middleC = keys.find((k) => k.midi === 60);
   // Only a strip that edits notes reacts to the pointer.
@@ -180,8 +184,6 @@ export function PianoKeyboard88({ green, red, held, tied, fadeMs, labels, tiedLa
           fontSize={k.white ? WHITE_W * 0.8 : BLACK_W * 0.9}
           fontWeight="bold"
           {...numeral(k, false)}
-          strokeWidth={0.35}
-          paintOrder="stroke"
           pointerEvents="none"
           data-label={k.midi}
         >
@@ -200,8 +202,6 @@ export function PianoKeyboard88({ green, red, held, tied, fadeMs, labels, tiedLa
           fontSize={k.white ? WHITE_W * 0.8 : BLACK_W * 0.9}
           fontWeight="bold"
           {...numeral(k, true)}
-          strokeWidth={0.35}
-          paintOrder="stroke"
           opacity={0.6}
           pointerEvents="none"
           data-tied-label={k.midi}

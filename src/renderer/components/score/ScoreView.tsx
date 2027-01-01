@@ -5044,7 +5044,7 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
     if (origin === 'score') keyOrigins.delete(toMidi(n));
     else keyOrigins.set(toMidi(n), origin);
   };
-  // #11555: the keys whose finger numeral is the left hand's (staff 2), drawn black; right is white.
+  // #11555: the keys whose finger numeral is the left hand's (staff 2); #9147 draws them on a square badge, right on a round one.
   const leftKeys = new Set<number>();
   const loopRange = followerRef.current?.range;
   // #8893: on every step, the keys still sounding from a tie (a key also struck here shows as a strike).

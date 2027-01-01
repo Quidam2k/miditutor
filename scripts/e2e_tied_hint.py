@@ -84,20 +84,21 @@ SCORE3 = f"""<?xml version="1.0" encoding="UTF-8"?>
 </part></score-partwise>"""
 
 
-def hand_numerals(page) -> dict[int, tuple[str, str]]:
+def hand_numerals(page) -> dict[int, tuple[str, str, str]]:
     return dict(page.eval_on_selector_all(
-        "[data-label]", "els => els.map(e => [+e.dataset.label, [e.dataset.hand, e.getAttribute('fill')]])"))
+        "[data-label]", "els => els.map(e => [+e.dataset.label, [e.dataset.hand, e.getAttribute('fill'),"
+        " e.previousElementSibling?.dataset.shape ?? '']])"))
 
 
 def hand_colour_check(page) -> None:
-    """#11555: on the strip a right-hand numeral is white, a left-hand one black."""
+    """#9147: key numerals in the sheet's black; the badge is round for the right hand, square for the left."""
     tc.load_piece("Hands (e2e)", SCORE3)
     time.sleep(3)
     tc.request("POST", "/loop", {"firstBar": 1, "lastBar": 1})
     time.sleep(1)
     got = hand_numerals(page)
-    check(got.get(60) == ["R", "#ffffff"] and got.get(48) == ["L", "#000000"],
-          "#11555 right-hand 1 is white, left-hand 5 is black", got)
+    check(got.get(60) == ["R", "#000000", "round"] and got.get(48) == ["L", "#000000", "square"],
+          "#9147 score fingers black on the keys: right-hand 1 round badge, left-hand 5 square", got)
     page.screenshot(path="screengrab/e2e-hand-numerals.png")
     tc.request("DELETE", "/loop")
 

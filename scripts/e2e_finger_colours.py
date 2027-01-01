@@ -100,12 +100,13 @@ def main() -> int:
             """() => [...document.querySelectorAll('[data-testid=keyboard-strip] text[data-label]')].map((t) => ({
                  digit: t.textContent.trim(), hand: t.dataset.hand, fill: getComputedStyle(t).fill,
                  badge: t.previousElementSibling?.dataset.origin ?? 'score',
-                 disc: t.previousElementSibling ? getComputedStyle(t.previousElementSibling).fill : '' }))"""
+                 shape: t.previousElementSibling?.dataset.shape ?? '' }))"""
         )
         check(len(keys) >= 6, "keys under the cursor are numbered", keys)
         check(all(k["badge"] == ORIGIN[k["digit"]] for k in keys), "each key number is its own note's colour", keys)
-        check(all((k["fill"] if k["hand"] == "L" else k["disc"]) == FILL[k["badge"]] for k in keys if k["badge"] != "score"),
-              "key badges use the score's colours, hand rule kept", keys)
+        check(all(k["fill"] == FILL[k["badge"]] for k in keys), "#9147 every key number is drawn in the sheet's colour", keys)
+        check(all(k["shape"] == ("square" if k["hand"] == "L" else "round") for k in keys),
+              "#9147 badge shape tells the hands apart (round R, square L)", keys)
         if shot:
             page.screenshot(path=shot.replace(".png", "-keys.png"))
 
