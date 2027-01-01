@@ -39,3 +39,12 @@ def test_tie_mark_is_a_separate_thing(tmp_path):
     assert ">hold<" in text and "was " not in text
     text = run(tmp_path, (0, 60, "4"), (0, 60, "hold"), (0, 60, "unhold"))
     assert ">was 3<" in text and ">hold<" not in text
+
+
+def test_put_back_after_a_clear_drops_the_record(tmp_path):
+    """#9146: the app's "Clear override" after a change and a clear sends the score's own digit;
+    the desk copy must end with no record, as fingering.ts does."""
+    text = run(tmp_path, (0, 60, "4"), (0, 60, None))
+    assert ">was 3<" in text and "<fingering>" not in text
+    text = run(tmp_path, (0, 60, "4"), (0, 60, None), (0, 60, "3"))
+    assert "was " not in text and "<fingering>3</fingering>" in text

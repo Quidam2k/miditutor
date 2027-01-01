@@ -430,24 +430,58 @@ export type FingerOrigin = 'score' | 'added' | 'replaced';
 /** Colour-blind safe (black, blue, orange), on screen and on paper. */
 export const FINGER_COLOURS: Record<FingerOrigin, string> = { score: '#000000', added: '#0057b8', replaced: '#c25700' };
 
-/** Every fingered note that is his, not the score's; [] when the score can't be read. */
-export function ownFingersOf(xml: string, impl?: XmlImpl): (FingerTarget & { origin: 'added' | 'replaced' })[] {
+/** #9146: every note he changed, with the score's own finger (`was`, '-' for none) and what it has now ('' for none). */
+export function changedFingersOf(xml: string, impl?: XmlImpl): (FingerTarget & { was: string; finger: string })[] {
   if (!xml.includes('>was ')) return [];
   try {
     const parsed = parseScore(xml, impl);
     if (typeof parsed === 'string') return [];
-    const out: (FingerTarget & { origin: 'added' | 'replaced' })[] = [];
+    const out: (FingerTarget & { was: string; finger: string })[] = [];
     walkNotes(parsed.part, Infinity, (note, at) => {
       const mark = wasMarks(note)[0];
-      if (!mark) return;
-      const original = (mark.textContent || '').trim().slice(4);
-      // A tool may have put the score's own finger back under an old mark: that is the score's again.
-      const finger = fingerText(note);
-      if (finger && finger !== original) out.push({ ...at, origin: original === '-' ? 'added' : 'replaced' });
+      if (mark) out.push({ ...at, was: (mark.textContent || '').trim().slice(4), finger: fingerText(note) });
     });
     return out;
   } catch {
     return [];
+  }
+}
+
+/** Every fingered note that is his, not the score's; [] when the score can't be read. */
+export function ownFingersOf(xml: string, impl?: XmlImpl): (FingerTarget & { origin: 'added' | 'replaced'; was: string })[] {
+  // A tool may have put the score's own finger back under an old mark: that is the score's again.
+  return changedFingersOf(xml, impl)
+    .filter((c) => c.finger && c.finger !== c.was)
+    .map(({ finger: _f, ...c }) => ({ ...c, origin: c.was === '-' ? ('added' as const) : ('replaced' as const) }));
+}
+
+/** #9146: the notes whose score finger he removed and left empty: drawn as a faint "ghost" of the score's number. */
+export function ghostFingersOf(xml: string, impl?: XmlImpl): (FingerTarget & { was: string })[] {
+  return changedFingersOf(xml, impl)
+    .filter((c) => !c.finger && /^[1-5]$/.test(c.was))
+    .map(({ finger: _f, ...c }) => c);
+}
+
+/**
+ * #9146: the score's own finger for one note, whatever he has done to it (the kept record if he
+ * changed it, else the finger it has; null = the score gives it none), and the finger it has now
+ * ('' for none). null when the note isn't there.
+ */
+export function scoreFingerOf(xml: string, target: FingerTarget, impl?: XmlImpl): { score: Digit | null; now: string } | null {
+  try {
+    const parsed = parseScore(xml, impl);
+    if (typeof parsed === 'string') return null;
+    let found: { score: Digit | null; now: string } | null = null;
+    walkNotes(parsed.part, target.measure, (note, at) => {
+      if (found || at.measure !== target.measure || at.staff !== target.staff || at.midi !== target.midi || Math.abs(at.onset - target.onset) > 1e-6) return;
+      const mark = wasMarks(note)[0];
+      const now = fingerText(note);
+      const score = mark ? (mark.textContent || '').trim().slice(4) : now;
+      found = { score: /^[1-5]$/.test(score) ? (score as Digit) : null, now };
+    });
+    return found;
+  } catch {
+    return null;
   }
 }
 

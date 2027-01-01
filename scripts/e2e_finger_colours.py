@@ -127,6 +127,67 @@ def main() -> int:
             mine = [g for g in labels(page) if g["digit"] == digit and g["origin"] == want]
             check(bool(mine) and all(g["fill"] == FILL[want] for g in mine), f"finger {digit} is drawn {want}", labels(page)[:6])
 
+        # #9146: see the score's own finger, put it back, clear it completely (a grey ghost stays).
+        def pick_c4():
+            page.locator("[data-testid=keyboard-strip] [data-midi='60']").first.click()
+            picker = page.get_by_test_id("finger-picker")
+            picker.wait_for()
+            return picker
+
+        def wait_file(pred, label):
+            for _ in range(40):
+                if pred(path.read_text(encoding="utf-8")):
+                    return True
+                time.sleep(0.25)
+            check(False, label, "file never matched")
+            return False
+
+        def ghosts():
+            return page.evaluate("() => [...document.querySelectorAll('[data-testid=ghost-finger]')].map((t) => t.textContent.trim())")
+
+        picker = pick_c4()
+        check(picker.get_by_test_id("finger-put-back").count() == 0, "a note with the score's own finger offers no put-back")
+        picker.get_by_role("button", name="5", exact=True).click()
+        wait_file(lambda t: "was 1</other-play>" in t, "finger 5 saved")
+        page.wait_for_timeout(700)
+        titles = page.evaluate("() => [...document.querySelectorAll('[data-finger-origin=replaced] > title')].map((t) => t.textContent)")
+        check("Yours; the score had 1" in titles, "hovering his orange number says the score's", titles)
+        picker = pick_c4()
+        put_back = picker.get_by_test_id("finger-put-back")
+        check(put_back.count() == 1 and "score's 1" in put_back.inner_text(), "picker offers Clear override (score's 1)",
+              put_back.inner_text() if put_back.count() else "none")
+        picker.get_by_test_id("finger-clear").click()
+        wait_file(lambda t: "was 1</other-play>" in t and "<fingering>5</fingering>" not in t, "Clear completely saved, record kept")
+        page.wait_for_timeout(900)
+        check("1" in ghosts(), "a cleared score finger shows as a grey ghost", ghosts())
+        check("grey" in page.get_by_test_id("finger-key").inner_text(), "the key explains the grey ghost")
+        if shot:
+            page.screenshot(path=shot.replace(".png", "-ghost.png"))
+        picker = pick_c4()
+        picker.get_by_test_id("finger-put-back").click()
+        wait_file(lambda t: "was 1</other-play>" not in t, "Clear override drops the record")
+        page.wait_for_timeout(900)
+        check("1" not in ghosts(), "put back: no ghost", ghosts())
+        check(any(g["digit"] == "1" and g["fill"] == FILL["score"] for g in labels(page)), "put back: the 1 is black again")
+        # Clear it, then type the score's own number: it says so and draws it black.
+        pick_c4().get_by_test_id("finger-clear").click()
+        wait_file(lambda t: "was 1</other-play>" in t, "cleared again")
+        page.wait_for_timeout(700)
+        pick_c4().get_by_role("button", name="1", exact=True).click()
+        page.wait_for_timeout(700)
+        msg = page.get_by_test_id("finger-msg").inner_text() if page.get_by_test_id("finger-msg").count() else ""
+        check("same as the score's" in msg, "setting the score's own number says so", msg)
+        wait_file(lambda t: "was 1</other-play>" not in t, "the score's number again: no record")
+
+        # Strip shows the colour key too.
+        page.get_by_test_id("layout-strip").click()
+        page.wait_for_timeout(2500)
+        check(page.get_by_test_id("finger-key").is_visible(), "Strip: the colour key shows")
+        if shot:
+            page.screenshot(path=shot.replace(".png", "-strip.png"))
+        page.get_by_test_id("layout-scroll").click()
+        page.wait_for_timeout(1500)
+
         if shot and page.get_by_test_id("print-binder").count():
             page.get_by_test_id("print-binder").click()
             page.wait_for_timeout(8000)

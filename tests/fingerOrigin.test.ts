@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { DOMParser, XMLSerializer } from '@xmldom/xmldom';
-import { holdsOf, ownFingersOf, setFingering, setHold, spreadFingering, type Digit, type FingerTarget, type XmlImpl } from '../src/shared/fingering';
+import { ghostFingersOf, holdsOf, ownFingersOf, scoreFingerOf, setFingering, setHold, spreadFingering, type Digit, type FingerTarget, type XmlImpl } from '../src/shared/fingering';
 
 const impl: XmlImpl = {
   parse: (s) => new DOMParser().parseFromString(s, 'text/xml') as unknown as Document,
@@ -66,5 +66,38 @@ describe('whose finger is it (#9068)', () => {
     const r = spreadFingering(score(note('C', '3') + note('C')), C, impl);
     if (!r.ok) throw new Error(r.reason);
     expect(origins(r.xml)).toEqual([[60, 'added']]);
+  });
+});
+
+describe('seeing and putting back the score\'s finger (#9146)', () => {
+  const ghosts = (xml: string) => ghostFingersOf(xml, impl).map((g) => [g.midi, g.was]);
+
+  it('knows the score\'s finger whatever he did to the note', () => {
+    expect(scoreFingerOf(start, C, impl)).toEqual({ score: '3', now: '3' });
+    expect(scoreFingerOf(set(start, C, '4'), C, impl)).toEqual({ score: '3', now: '4' });
+    expect(scoreFingerOf(set(set(start, C, '4'), C, null), C, impl)).toEqual({ score: '3', now: '' });
+    expect(scoreFingerOf(set(start, D, '2'), D, impl)).toEqual({ score: null, now: '2' });
+    expect(scoreFingerOf(start, { ...D, midi: 61 }, impl)).toBeNull();
+  });
+
+  it('a score finger he cleared is a ghost; one he changed or added is not', () => {
+    expect(ghosts(set(start, C, null))).toEqual([[60, '3']]);
+    expect(ghosts(set(start, C, '4'))).toEqual([]);
+    expect(ghosts(set(set(start, D, '2'), D, null))).toEqual([]);
+  });
+
+  it('"Clear override" (set the score\'s number) makes it the score\'s again: black, no record, no ghost', () => {
+    for (const changed of [set(start, C, '4'), set(set(start, C, '4'), C, null)]) {
+      const back = set(changed, C, scoreFingerOf(changed, C, impl)!.score);
+      expect(origins(back)).toEqual([]);
+      expect(ghosts(back)).toEqual([]);
+      expect(back).not.toContain('was ');
+    }
+  });
+
+  it('"Clear completely" keeps the record so it can still be put back', () => {
+    const cleared = set(set(start, C, '4'), C, null);
+    expect(cleared).toContain('>was 3<');
+    expect(ownFingersOf(set(cleared, C, '5'), impl)).toMatchObject([{ midi: 60, origin: 'replaced', was: '3' }]);
   });
 });

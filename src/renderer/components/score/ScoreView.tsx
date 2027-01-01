@@ -89,7 +89,7 @@ import { applyQueued, droppedLine, isFinalSaveError, waitingLine } from './unsav
 import type { UnsavedEdit } from '../../../main/scoreFiles';
 import { PRACTICE_ONLY } from '../../../shared/copyInfo';
 import { thisCopy } from '../../thisCopy';
-import { FINGER_COLOURS, holdsOf, nextSamePitch, ownFingersOf, planSpread, setFingering, setHold, spreadFingering, type Digit, type FingerTarget } from '../../../shared/fingering';
+import { FINGER_COLOURS, ghostFingersOf, holdsOf, nextSamePitch, ownFingersOf, planSpread, scoreFingerOf, setFingering, setHold, spreadFingering, type Digit, type FingerTarget } from '../../../shared/fingering';
 import { ChordSymbol, chordSymbol, playsChord } from './chordSymbols';
 import {
   WrittenNote,
@@ -205,6 +205,8 @@ interface FingerPick {
   alts?: FingerTarget[];
   /** #6661 "Tie to next": the next note of this pitch on this staff, and whether it is tied already. */
   next?: { target: FingerTarget; held: boolean } | null;
+  /** #9146: the score's own finger for this note (kept when he changed it) and the one it has now. */
+  origin?: { score: Digit | null; now: string } | null;
 }
 
 /** #6661: "Tie to next" reaches at most this many bars ahead, so a slip can't tie a note pages away. */
@@ -498,6 +500,50 @@ function paintHolds(osmd: OpenSheetMusicDisplay, holds: FingerTarget[]) {
           arc.setAttribute('data-testid', 'tie-mark');
           arc.setAttribute('data-target', `${at.measure}:${at.staff}:${at.onset}:${at.midi}`);
           svg.appendChild(arc);
+        }
+      }
+    }
+  });
+}
+
+// #9146: a score finger he removed stays faintly on the page, small grey italic beside its head, so he
+// can still see what the score said (and put it back from the finger box). Never a finger to play.
+let ghostsMemo: { xml: string; ghosts: (FingerTarget & { was: string })[] } = { xml: '', ghosts: [] };
+const ghostsFor = (xml: string) => (ghostsMemo.xml === xml ? ghostsMemo : (ghostsMemo = { xml, ghosts: ghostFingersOf(xml) })).ghosts;
+function paintGhostFingers(osmd: OpenSheetMusicDisplay, ghosts: (FingerTarget & { was: string })[]) {
+  if (!ghosts.length) return;
+  const measures = (osmd.Sheet as unknown as { SourceMeasures?: OsmdSourceMeasure[] }).SourceMeasures ?? [];
+  measures.forEach((m, i) => {
+    for (const c of m.VerticalSourceStaffEntryContainers ?? []) {
+      for (const se of c.StaffEntries ?? []) {
+        for (const n of (se?.VoiceEntries ?? []).flatMap((ve) => ve.Notes ?? [])) {
+          const at = n.isRest() ? null : targetOf(n, i + 1);
+          const ghost = at && ghosts.find((g) => sameTarget(g, at));
+          if (!at || !ghost) continue;
+          const head = headOf(gNoteOf(osmd, n));
+          const svg = head instanceof SVGGraphicsElement ? head.ownerSVGElement : null;
+          if (!head || !svg) continue;
+          const b = (head as SVGGraphicsElement).getBBox();
+          const fromHead = (head as SVGGraphicsElement).getScreenCTM();
+          const toSvg = svg.getScreenCTM()?.inverse();
+          if (!fromHead || !toSvg) continue;
+          const m2 = toSvg.multiply(fromHead);
+          const spot = new DOMPoint(b.x + b.width * 1.3, b.y + b.height * 0.5).matrixTransform(m2);
+          const size = new DOMPoint(0, b.height).matrixTransform(m2).y - new DOMPoint(0, 0).matrixTransform(m2).y;
+          const text = document.createElementNS('http://www.w3.org/2000/svg', 'text');
+          text.setAttribute('x', String(spot.x));
+          text.setAttribute('y', String(spot.y));
+          text.setAttribute('dominant-baseline', 'central');
+          text.setAttribute('font-size', String(Math.max(8, size * 1.7)));
+          text.setAttribute('font-style', 'italic');
+          text.setAttribute('font-family', 'Times New Roman, serif');
+          text.setAttribute('fill', '#94a3b8');
+          text.setAttribute('pointer-events', 'none');
+          text.setAttribute('class', 'miditutor-ghost-finger');
+          text.setAttribute('data-testid', 'ghost-finger');
+          text.setAttribute('data-target', `${at.measure}:${at.staff}:${at.onset}:${at.midi}`);
+          text.textContent = ghost.was;
+          svg.appendChild(text);
         }
       }
     }
@@ -1390,6 +1436,7 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
   latestXmlRef.current = piece.xml;
   const fifths = useMemo(() => fifthsOf(piece.xml), [piece.xml]);
   const hasOwnFingers = useMemo(() => ownFingersOf(piece.xml).length > 0, [piece.xml]);
+  const hasGhostFingers = useMemo(() => ghostFingersOf(piece.xml).length > 0, [piece.xml]);
   const fingerOriginOf = useMemo(() => originLookup(piece.xml), [piece.xml]);
   // #6530 B: the tempo the score marks (a bundled piece's own target wins), on screen and in lap/pass events.
   // Only a bundled target caps Keep going: a MIDI import's mark is often just the file's default 120.
@@ -3643,6 +3690,7 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
       if (strip && fitStrip(osmd, container, panelRef.current)) render();
       paintFingerings(osmd, container, latestXmlRef.current);
       paintHolds(osmd, holdsFor(latestXmlRef.current));
+      paintGhostFingers(osmd, ghostsFor(latestXmlRef.current));
       liftStrip(osmd, layerRef.current, strip ? panelRef.current : null); // no panel: lift cleared
       centerCursor('auto'); // a re-layout moves the cursor along the strip
       if (scoreLayout === 'pages') showSpread(spreadRef.current, true); // new page divs: hide again
@@ -4382,7 +4430,7 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
     const held = holds.some((h) => sameTarget(h, target));
     const after = nextSamePitch(piece.xml, target);
     const next = after && { target: after, held: holds.some((h) => sameTarget(h, after)) };
-    setFingerPick({ x, y, target, name: noteName(target.midi), held, alts, next });
+    setFingerPick({ x, y, target, name: noteName(target.midi), held, alts, next, origin: scoreFingerOf(piece.xml, target) });
   };
 
   // #9988: tap a notehead to give it a finger number, or (#10146) mark it "hold".
@@ -4620,7 +4668,9 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
     } else {
       showEditedXml(result.xml);
     }
-    const what = digit ? `Finger ${digit} on ${pick.name}` : `Finger removed from ${pick.name}`;
+    // #9146: a number equal to the score's own is the score's again, drawn black, not his.
+    const same = digit !== null && scoreFingerOf(piece.xml, pick.target)?.score === digit;
+    const what = digit ? `Finger ${digit} on ${pick.name}${same ? " (same as the score's: shown black)" : ''}` : `Finger removed from ${pick.name}`;
     reportEvent('fingering', { ...pick.target, digit, name: pick.name });
     setSpreadFrom(digit ? { target: pick.target, name: pick.name } : null);
     const bridge = window.tutorBridge;
@@ -5103,6 +5153,15 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
   const btn =
     'rounded-md px-3 py-1 text-sm font-medium disabled:opacity-40 bg-gray-800 text-gray-200 hover:bg-gray-700';
   const showPhoto = view === 'photo' && !!piece.photo;
+  // #9068/#9146: the key to the finger colours, in every layout, once some of them are his.
+  const fingerKey = (hasOwnFingers || hasGhostFingers) && !showPhoto && (
+    <p data-testid="finger-key" className={`text-right text-xs font-bold ${strip ? 'mb-1 ml-auto w-fit rounded bg-white px-2 py-0.5' : 'mb-1'}`}>
+      <span style={{ color: FINGER_COLOURS.score }}>Fingers: from the score</span>
+      <span className="ml-3" style={{ color: FINGER_COLOURS.added }}>you added</span>
+      <span className="ml-3" style={{ color: FINGER_COLOURS.replaced }}>you changed (hover: the score's)</span>
+      {hasGhostFingers && <span className="ml-3 italic" style={{ color: '#94a3b8' }}>grey: the score's, you cleared it</span>}
+    </p>
+  );
 
   const openPiece = async () => {
     setOpenError('');
@@ -6577,6 +6636,8 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
         <p className="text-sm text-gray-400">Photo only: the notes could not be read from it.</p>
       )}
 
+      {/* Strip: the panel is a sideways row, so the key sits just above it. */}
+      {strip && fingerKey}
       {/* OSMD draws black notation, so give it a light panel. Blue heads = what he played
           right; red heads = a wrong note; red accidental = wrong sharp/flat/natural;
           yellow = the loop range. */}
@@ -6593,14 +6654,7 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
         {showPhoto && piece.photo && (
           <img src={piece.photo} alt={`Photo of ${piece.label}`} className="mx-auto max-h-[70vh] w-auto max-w-full" />
         )}
-        {/* #9068: the key to the finger colours, only once some of them are his. */}
-        {hasOwnFingers && !showPhoto && !strip && (
-          <p data-testid="finger-key" className="mb-1 text-right text-xs font-bold">
-            <span style={{ color: FINGER_COLOURS.score }}>Fingers: from the score</span>
-            <span className="ml-3" style={{ color: FINGER_COLOURS.added }}>you added</span>
-            <span className="ml-3" style={{ color: FINGER_COLOURS.replaced }}>you changed</span>
-          </p>
-        )}
+        {!strip && fingerKey}
         <div ref={layerRef} className={showPhoto ? 'hidden' : strip ? 'relative shrink-0' : 'relative'}>
           {/* OSMD makes each page as wide as this container, so it is half the panel and
               the second column of pages overflows into the other half on purpose. */}
@@ -6695,7 +6749,29 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
               {d}
             </button>
           ))}
-          <button onClick={() => applyFinger(null)} title="Remove its finger number" className="rounded bg-gray-700 px-2 py-1 text-sm text-gray-200">×</button>
+          {/* #9146: his change can go back to the score's own number (shown black again) ... */}
+          {fingerPick.origin?.score && fingerPick.origin.now !== fingerPick.origin.score ? (
+            <button
+              onClick={() => applyFinger(fingerPick.origin?.score ?? null)}
+              title={`Put back the score's own finger, ${fingerPick.origin.score}. It shows black again.`}
+              className="rounded bg-gray-200 px-2 py-1 text-sm text-gray-900 hover:bg-white"
+              data-testid="finger-put-back"
+            >
+              Clear override <span className="font-bold">(score's {fingerPick.origin.score})</span>
+            </button>
+          ) : null}
+          {/* ... or lose its number altogether (the score's one stays faintly on the page, grey). */}
+          <button
+            onClick={() => applyFinger(null)}
+            disabled={!fingerPick.origin?.now}
+            title={fingerPick.origin?.score
+              ? `Remove its finger number. The score's ${fingerPick.origin.score} stays faintly in grey, so you can put it back.`
+              : 'Remove its finger number.'}
+            className="rounded bg-gray-700 px-2 py-1 text-sm text-gray-200 disabled:opacity-40"
+            data-testid="finger-clear"
+          >
+            Clear completely
+          </button>
           <button
             onClick={() => applyHold(!fingerPick.held, 'previous')}
             title={fingerPick.held

@@ -38,20 +38,27 @@ function marksInLabelOrder(entry: Entry, upper: boolean): Instruction[] {
   return marks;
 }
 
-/** Where an OSMD note's finger comes from, by the score as it now stands. `bar` counts from 1. */
-export function originLookup(xml: string) {
+type OwnFinger = ReturnType<typeof ownFingersOf>[number];
+
+function ownLookup(xml: string) {
   const own = ownFingersOf(xml);
-  return (n: SourceNote | undefined, bar: number): FingerOrigin => {
-    if (!n) return 'score';
+  return (n: SourceNote | undefined, bar: number): OwnFinger | undefined => {
+    if (!n) return undefined;
     const onset = (n.ParentVoiceEntry?.Timestamp?.RealValue ?? NaN) * 4;
     const staff = (n.ParentStaff?.idInMusicSheet ?? 0) + 1;
-    return own.find((o) => o.measure === bar && o.staff === staff && o.midi === n.halfTone + 12 && Math.abs(o.onset - onset) < 1e-4)?.origin ?? 'score';
+    return own.find((o) => o.measure === bar && o.staff === staff && o.midi === n.halfTone + 12 && Math.abs(o.onset - onset) < 1e-4);
   };
+}
+
+/** Where an OSMD note's finger comes from, by the score as it now stands. `bar` counts from 1. */
+export function originLookup(xml: string) {
+  const ownOf = ownLookup(xml);
+  return (n: SourceNote | undefined, bar: number): FingerOrigin => ownOf(n, bar)?.origin ?? 'score';
 }
 
 /** Colour every drawn finger number by where it came from. */
 export function paintFingerOrigins(osmd: OpenSheetMusicDisplay, xml: string) {
-  const originOf = originLookup(xml);
+  const ownOf = ownLookup(xml);
   const list = osmd.GraphicSheet.MeasureList as unknown as (Measure | undefined)[][];
   list.forEach((staves, i) => {
     for (const m of staves) {
@@ -64,12 +71,21 @@ export function paintFingerOrigins(osmd: OpenSheetMusicDisplay, xml: string) {
           const node = label.SVGNode;
           if (!(node instanceof SVGElement)) return;
           // A number that doesn't match its mark stays the score's black rather than guess.
-          const origin = marks[k] && marks[k].value === label.Label?.text ? originOf(marks[k].sourceNote, i + 1) : 'score';
+          const own = marks[k] && marks[k].value === label.Label?.text ? ownOf(marks[k].sourceNote, i + 1) : undefined;
+          const origin = own?.origin ?? 'score';
           for (const el of [node, ...node.querySelectorAll('*')] as SVGElement[]) {
             el.style.fill = FINGER_COLOURS[origin];
             el.style.fontWeight = 'bold';
           }
           node.setAttribute('data-finger-origin', origin);
+          // #9146: hovering one of his says what the score had, so he can tell what "put back" gives.
+          node.querySelector(':scope > title.miditutor-finger-was')?.remove();
+          if (own) {
+            const title = document.createElementNS('http://www.w3.org/2000/svg', 'title');
+            title.setAttribute('class', 'miditutor-finger-was');
+            title.textContent = own.was === '-' ? 'Yours; the score had no finger here' : `Yours; the score had ${own.was}`;
+            node.appendChild(title);
+          }
         });
       }
     }
