@@ -146,7 +146,6 @@ def main() -> int:
         page.get_by_role("button", name="Score", exact=True).click()
         page.wait_for_selector("[data-testid=loop-bars]", timeout=30000)
         tid(page, "score-wheel-fingers").check()  # #5630: off by default
-        tid(page, "wheel-steps").check()  # #10259 checks walk the note-a-notch wheel (#6369 made it opt-in)
         page.wait_for_timeout(1500)
         sel = page.locator("select").first
         value = sel.evaluate(
@@ -239,19 +238,17 @@ def main() -> int:
         page.mouse.move(5, 400)
         page.wait_for_timeout(200)
         check(yellow_heads(page) == 0, "off a note: no yellow", yellow_heads(page))
-        panel = page.evaluate(
-            """() => { const r = document.querySelector('.ring-transparent, .ring-4')?.getBoundingClientRect();
-                 return { x: r.left + 4, y: r.top + 4 }; }"""
-        )
-        page.mouse.move(panel["x"], panel["y"])
+        # #9103: stepping is the mini staff's (the score only looks, in Strip).
+        band = page.get_by_test_id("mini-staff-band").bounding_box()
+        page.mouse.move(band["x"] + band["width"] * 0.7, band["y"] + band["height"] / 2)
         page.wait_for_timeout(200)
         at = cursor_left(page)
         page.mouse.wheel(0, 100)
         page.wait_for_timeout(300)
-        check(cursor_left(page) != at, "off a note: wheel down moves a note on (#10259)", cursor_left(page))
+        check(cursor_left(page) != at, "mini staff: wheel down moves a note on (#10259, #9103)", cursor_left(page))
         page.mouse.wheel(0, -100)
         page.wait_for_timeout(300)
-        check(cursor_left(page) == at, "off a note: wheel up comes a note back (#10259)", cursor_left(page))
+        check(cursor_left(page) == at, "mini staff: wheel up comes a note back (#10259, #9103)", cursor_left(page))
 
         # #10238: keys. In the step: yellow, and the wheel edits. Not in it: neither.
         check(bar(page) == 25, "back on bar 25", bar(page))
@@ -280,9 +277,7 @@ def main() -> int:
         at = cursor_left(page)
         page.mouse.wheel(0, 100)
         page.wait_for_timeout(300)
-        check(cursor_left(page) != at, "wheel on out-of-step key moves a note (#10259)", cursor_left(page))
-        page.mouse.wheel(0, -100)
-        page.wait_for_timeout(300)
+        check(cursor_left(page) == at, "wheel on out-of-step key: nothing moves (#9103)", cursor_left(page))
 
         # Yellow follows the cursor off a key.
         key = page.locator(f"[data-midi='{B2}']")

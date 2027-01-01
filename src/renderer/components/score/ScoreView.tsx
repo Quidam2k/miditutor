@@ -46,7 +46,7 @@ import { orderChordFingers } from './chordFingers';
 import { renderBinderHtml } from './binderRender';
 import { originLookup, paintFingerOrigins } from './paintFingers';
 import { BinderPreview, type BinderPreviewData } from './BinderPreview';
-import { fingersLowToHigh, nextFinger, passLoopEdge, prevPlayable, stepForWheel, stepOfBar, wheelNotch } from './noteEdit';
+import { fingersLowToHigh, nextFinger, passLoopEdge, prevPlayable, stepForWheel, stepOfBar, wheelNotch, wheelZone, type WheelHit } from './noteEdit';
 import { chunkLabel, grewLabel, lapDone, loopEnd, parseTargets, rangeEdited, reachedLabel, startChunk, type ChunkState } from '../../engine/BackwardChunk';
 import {
   byNote, moveStart, noteGrewLabel, noteLabel, noteLapDone, noteRangeEdited, notesFit, playable, startNotes, stopRange, widestLeap, type NoteChunk,
@@ -941,8 +941,6 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
   const trainingWheels = useSettingsStore((s) => s.trainingWheels);
   const reverseWheel = useSettingsStore((s) => s.reverseWheel);
   const pageTurn = useSettingsStore((s) => s.pageTurn);
-  const wheelSteps = useSettingsStore((s) => s.wheelSteps);
-  const setWheelSteps = useSettingsStore((s) => s.setWheelSteps);
   // #6369: the strip's wheel slid the music away from his place; the next note brings it back.
   const [looking, setLooking] = useState(false);
   const lookingRef = useRef(false);
@@ -4881,11 +4879,77 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
     panel.scrollLeft += originX + next.x + next.w / 2 - middle;
   };
 
-  // #10237 #10238: on a yellow note the wheel steps its finger; anywhere else it scrolls.
-  // The strip has no scroll of its own, so there it goes a bar at a time.
+  // #10259: which way this wheel event moves, if at all. macOS turns a Shift+wheel into a sideways
+  // scroll: the notch arrives as deltaX.
+  const notchOf = (ev: WheelEvent) => {
+    const delta = ev.shiftKey && !ev.deltaY ? ev.deltaX : ev.deltaY;
+    return wheelNotch(wheelAccRef.current, ev.deltaMode === 1 ? delta * 40 : delta, performance.now());
+  };
+
+  // #10237 #10238: on a yellow note (in the score or on a key) the wheel steps its finger.
+  const wheelFinger = (ev: WheelEvent, target: FingerTarget, notch: -1 | 1) => {
+    if (wheelPendingRef.current && !sameTarget(wheelPendingRef.current.target, target)) commitWheel();
+    const pending = wheelPendingRef.current;
+    const digit = nextFinger(pending ? pending.digit : noteOf(target)?.Fingering?.value?.trim(), notch < 0);
+    wheelPendingRef.current = { pieceId: piece.id, target, digit };
+    setWheelLive({ x: ev.clientX, y: ev.clientY, target, digit });
+    window.clearTimeout(wheelTimerRef.current);
+    wheelTimerRef.current = window.setTimeout(() => commitWheelRef.current(), 400);
+  };
+
+  // #10259: one note per notch. The loop itself never changes; the wheel stops at its edges, and
+  // (#5560) a notch after a pause at the edge goes past it, for one hand on a trackball.
+  // `pastLoop`: Shift+wheel off the score goes past its edges at once, to reach notes outside it.
+  const wheelStep = (ev: WheelEvent, way: -1 | 1, pastLoop = false) => {
+    const f = followerRef.current;
+    if (!f) return;
+    setLooking(false);
+    const from = cursorIndexRef.current;
+    const range = loopBars && !pastLoop ? (byNote(chunkRef.current) ? f.range : stepRangeOf(f.steps, loopBars.first, loopBars.last)) : null;
+    let step = stepForWheel(f.steps, from, way, range || null);
+    const past = range && step === null ? stepForWheel(f.steps, from, way, null) : null;
+    if (past !== null) {
+      window.clearTimeout(edgeTipTimerRef.current);
+      // When he turned the wheel, not when a busy page got to it: a fast spin stays fast.
+      if (passLoopEdge(edgeRef.current, from, way, ev.timeStamp)) {
+        setEdgeTip(null);
+        step = past;
+      } else {
+        setEdgeTip({ x: ev.clientX, y: ev.clientY });
+        edgeTipTimerRef.current = window.setTimeout(() => setEdgeTip(null), 4000);
+      }
+    }
+    // A step inside the loop forgets the last stop, so coming back to the edge stops again.
+    if (past === null) edgeRef.current.from = -1;
+    if (step === null) return;
+    setEdgeTip(null);
+    // Notes skipped by scrolling mustn't earn a clean lap in Build backwards, or count for a spot.
+    if (chunk) lapWrongRef.current++;
+    lapSkippedRef.current = true;
+    manualMove(step - cursorIndexRef.current);
+  };
+
+  // #9103: the wheel does what the pointer is over (wheelZone): keys set a finger and never scroll;
+  // the mini staff moves his place a note a notch; the score keeps its per-layout rules below;
+  // anywhere else on the Score tab is previous/next. A box with its own wheel (the bar number,
+  // a menu, a list that scrolls, the finger box) is left alone.
   const onWheel = (ev: WheelEvent) => {
     const f = followerRef.current;
-    if (!f || status !== 'ready') return;
+    if (ev.defaultPrevented || !scoreActive.current || !f || status !== 'ready') return;
+    const path: WheelHit[] = [];
+    for (let el = ev.target instanceof Element ? ev.target : null; el && el !== document.body; el = el.parentElement) {
+      const css = el instanceof HTMLElement ? getComputedStyle(el) : null;
+      path.push({
+        tag: el.tagName.toLowerCase(),
+        testid: el.getAttribute('data-testid'),
+        role: el.getAttribute('role'),
+        midi: el.hasAttribute('data-midi'),
+        fixed: css?.position === 'fixed',
+        scrolls: !!css && el.tagName !== 'MAIN' && /auto|scroll/.test(css.overflowY) && el.scrollHeight > el.clientHeight + 1,
+      });
+    }
+    const zone = wheelZone(path);
+    if (zone === 'none') return;
     // #10254: a bar he typed and hasn't landed goes now, or leaving the box later would jump him
     // back to it. If that moved him, this notch is spent: the note under the pointer has gone.
     const typing = document.activeElement;
@@ -4899,81 +4963,49 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
       }
     }
     const target = wheelTarget;
-    // #6373: in Pages, a notch off the notes turns a spread.
-    if (!target && scoreLayout === 'pages') {
+    if (zone === 'keys' || (zone === 'score' && target)) {
+      ev.preventDefault(); // a key never scrolls, even one with no note at the cursor
+      const notch = target ? notchOf(ev) : 0;
+      if (target && notch !== 0) wheelFinger(ev, target, notch);
+      return;
+    }
+    if (zone !== 'score') {
       ev.preventDefault();
-      const n = wheelNotch(wheelAccRef.current, ev.deltaMode === 1 ? ev.deltaY * 40 : ev.deltaY, performance.now());
+      if (watching || keeping) return;
+      const notch = notchOf(ev);
+      if (notch !== 0) wheelStep(ev, reverseWheel ? (-notch as -1 | 1) : notch, ev.shiftKey);
+      return;
+    }
+    // #6373: in Pages, a notch off the notes turns a spread.
+    if (scoreLayout === 'pages') {
+      ev.preventDefault();
+      const n = notchOf(ev);
       if (n !== 0) turnSpread(reverseWheel ? -n : n);
       return;
     }
-    if (!target && !strip) return;
+    // Scroll: the view scrolls as any page does.
+    if (!strip) return;
     ev.preventDefault();
-    // macOS turns a Shift+wheel into a sideways scroll: the notch arrives as deltaX.
-    const delta = ev.shiftKey && !ev.deltaY ? ev.deltaX : ev.deltaY;
-    const notch = wheelNotch(wheelAccRef.current, ev.deltaMode === 1 ? delta * 40 : delta, performance.now());
-    if (notch === 0) return;
-    const up = notch < 0;
-    if (!target) {
-      const way = reverseWheel ? (-notch as -1 | 1) : notch;
-      // #10259: one note per notch. The loop itself never changes; the wheel stops at its edges,
-      // and Shift+wheel goes past them to tag notes outside it. #5560: so does a notch after a
-      // pause at the edge, for one hand on a trackball.
-      if (watching) return;
-      // #6369: the plain wheel only looks: the music slides a bar a notch and his place stays.
-      // The next note he plays, or Esc, brings it back. Shift+wheel (or "Wheel moves my place")
-      // steps the place a note a notch, as before.
-      if (!wheelSteps && !ev.shiftKey) {
-        slideStripBar(way);
-        setLooking(true);
-        return;
-      }
-      setLooking(false);
-      const from = cursorIndexRef.current;
-      // With looking on the plain wheel, Shift is the stepping, so it keeps the loop's edges (#5560 pause).
-      const range = (!wheelSteps || !ev.shiftKey) && loopBars
-        ? (byNote(chunkRef.current) ? f.range : stepRangeOf(f.steps, loopBars.first, loopBars.last)) : null;
-      let step = stepForWheel(f.steps, from, way, range || null);
-      const past = range && step === null ? stepForWheel(f.steps, from, way, null) : null;
-      if (past !== null) {
-        window.clearTimeout(edgeTipTimerRef.current);
-        // When he turned the wheel, not when a busy page got to it: a fast spin stays fast.
-        if (passLoopEdge(edgeRef.current, from, way, ev.timeStamp)) {
-          setEdgeTip(null);
-          step = past;
-        } else {
-          setEdgeTip({ x: ev.clientX, y: ev.clientY });
-          edgeTipTimerRef.current = window.setTimeout(() => setEdgeTip(null), 4000);
-        }
-      }
-      // A step inside the loop forgets the last stop, so coming back to the edge stops again.
-      if (past === null) edgeRef.current.from = -1;
-      if (step === null) return;
-      setEdgeTip(null);
-      // Notes skipped by scrolling mustn't earn a clean lap in Build backwards, or count for a spot.
-      if (chunk) lapWrongRef.current++;
-      lapSkippedRef.current = true;
-      manualMove(step - cursorIndexRef.current);
+    const notch = notchOf(ev);
+    if (notch === 0 || watching) return;
+    const way = reverseWheel ? (-notch as -1 | 1) : notch;
+    // #6369: in the strip the plain wheel only looks: the music slides a bar a notch and his place
+    // stays. The next note he plays, or Esc, brings it back. Shift+wheel steps his place.
+    if (!ev.shiftKey) {
+      slideStripBar(way);
+      setLooking(true);
       return;
     }
-    if (wheelPendingRef.current && !sameTarget(wheelPendingRef.current.target, target)) commitWheel();
-    const pending = wheelPendingRef.current;
-    const digit = nextFinger(pending ? pending.digit : noteOf(target)?.Fingering?.value?.trim(), up);
-    wheelPendingRef.current = { pieceId: piece.id, target, digit };
-    setWheelLive({ x: ev.clientX, y: ev.clientY, target, digit });
-    window.clearTimeout(wheelTimerRef.current);
-    wheelTimerRef.current = window.setTimeout(() => commitWheelRef.current(), 400);
+    wheelStep(ev, way);
   };
   const onWheelRef = useRef(onWheel);
   onWheelRef.current = onWheel;
   useEffect(() => {
     const listen = (ev: WheelEvent) => onWheelRef.current(ev);
-    const areas = [panelRef.current, keyStripRef.current];
-    // Not passive: over a note the score must not move as well.
-    for (const a of areas) a?.addEventListener('wheel', listen, { passive: false });
-    return () => {
-      for (const a of areas) a?.removeEventListener('wheel', listen);
-    };
-  }, [showKeyboard]);
+    // Not passive: over a note or a key the page must not move as well.
+    window.addEventListener('wheel', listen, { passive: false });
+    return () => window.removeEventListener('wheel', listen);
+  }, []);
   useEffect(() => () => commitWheelRef.current(), []);
 
   // Red on the strip while a wrong key is down. The latest wrong note counts even when
@@ -5145,13 +5177,16 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
     'rounded-md px-3 py-1 text-sm font-medium disabled:opacity-40 bg-gray-800 text-gray-200 hover:bg-gray-700';
   const showPhoto = view === 'photo' && !!piece.photo;
   // #9068/#9146: the key to the finger colours, in every layout, once some of them are his.
+  // Laid over the score's top-right corner, so its first appearance (his first edit) never moves the music.
   const fingerKey = (hasOwnFingers || hasGhostFingers) && !showPhoto && (
-    <p data-testid="finger-key" className={`text-right text-xs font-bold ${strip ? 'mb-1 ml-auto w-fit rounded bg-white px-2 py-0.5' : 'mb-1'}`}>
+    <div className="relative h-0">
+    <p data-testid="finger-key" className="pointer-events-none absolute right-1 top-1 z-10 whitespace-nowrap rounded bg-white/85 px-2 py-0.5 text-right text-xs font-bold">
       <span style={{ color: FINGER_COLOURS.score }}>Fingers: from the score</span>
       <span className="ml-3" style={{ color: FINGER_COLOURS.added }}>you added</span>
       <span className="ml-3" style={{ color: FINGER_COLOURS.replaced }}>you changed (hover: the score's)</span>
       {hasGhostFingers && <span className="ml-3 italic" style={{ color: '#94a3b8' }}>grey: the score's, you cleared it</span>}
     </p>
+    </div>
   );
 
   const openPiece = async () => {
@@ -5191,7 +5226,7 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
     simple: simplePieces.includes(piece.label), bare: !!bareNow, handZones: zonesOn, chordMoves: chordsOn,
     trainingWheels: showKeyboard && trainingWheels, miniStaff: showKeyboard && miniStaff, readAhead,
     scoreWheelFingers, keyWheelFingers: showKeyboard && keyWheelFingers, everyBarNumbers: !strip && everyBarNumbers, bigNotes: strip && stripFitInk,
-    reverseWheel: strip && reverseWheel,
+    reverseWheel,
   } as Partial<Record<string, boolean>>)[id] ?? false;
   const corral = useCorral(ORDER, staticFront, controlOn);
 
@@ -5670,21 +5705,13 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
         )}
       </>
     ),
+    // #9103: "Wheel moves my place" is gone: the mini staff and the space around the score now step
+    // a note a notch, and the score itself only looks (Strip), scrolls (Scroll) or turns (Pages).
     reverseWheel: (
-      <>
-        {strip && (
-          <label className="ml-2 flex items-center gap-1.5 text-sm text-gray-300" title="Turn the wheel the other way to move along the score">
-            <input type="checkbox" data-testid="reverse-wheel" checked={reverseWheel} onChange={(e) => setReverseWheel(e.target.checked)} />
-            Reverse wheel
-          </label>
-        )}
-        {strip && (
-          <label className="ml-2 flex items-center gap-1.5 text-sm text-gray-300" title="Off: the wheel slides the music to look around and your place stays (Shift+wheel moves it). On: the wheel moves your place a note per notch.">
-            <input type="checkbox" data-testid="wheel-steps" checked={wheelSteps} onChange={(e) => setWheelSteps(e.target.checked)} />
-            Wheel moves my place
-          </label>
-        )}
-      </>
+      <label className="ml-2 flex items-center gap-1.5 text-sm text-gray-300" title="Turn the wheel the other way to move along the score">
+        <input type="checkbox" data-testid="reverse-wheel" checked={reverseWheel} onChange={(e) => setReverseWheel(e.target.checked)} />
+        Reverse wheel
+      </label>
     ),
     handZones: (
       <>

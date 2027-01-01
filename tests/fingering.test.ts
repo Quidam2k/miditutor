@@ -11,7 +11,7 @@ import {
   type XmlImpl,
 } from '../src/shared/fingering';
 import {
-  fingersLowToHigh, nextFinger, passLoopEdge, prevPlayable, stepBar, stepForWheel, stepOfBar, wheelNotch, type WheelRun,
+  fingersLowToHigh, nextFinger, passLoopEdge, prevPlayable, stepBar, stepForWheel, stepOfBar, wheelNotch, wheelZone, type WheelHit, type WheelRun,
 } from '../src/renderer/components/score/noteEdit';
 
 describe('wheelNotch (#10259)', () => {
@@ -605,5 +605,36 @@ describe('spreadFingering (#5947)', () => {
     expect(spreadFingering(xml, target, counted)).toMatchObject({ ok: true, applied: 2 });
     expect(parses).toBe(1);
     expect(serializations).toBe(1);
+  });
+});
+
+describe('wheel by where the pointer is (#9103)', () => {
+  const el = (tag: string, more: Partial<WheelHit> = {}): WheelHit => ({ tag, ...more });
+  const panel = el('div', { testid: 'score-panel' });
+  const strip = el('div', { testid: 'keyboard-strip' });
+
+  it('a key sets fingers, the mini staff steps, the score keeps its rules', () => {
+    expect(wheelZone([el('rect', { midi: true }), el('svg'), strip])).toBe('keys');
+    expect(wheelZone([el('path'), el('svg'), el('div', { testid: 'mini-staff-band' }), strip])).toBe('mini');
+    expect(wheelZone([el('path'), el('svg'), el('div'), panel, el('main')])).toBe('score');
+  });
+
+  it('anywhere else is previous/next', () => {
+    expect(wheelZone([el('span'), el('div'), el('main')])).toBe('else');
+    expect(wheelZone([strip])).toBe('else'); // between the keys
+    expect(wheelZone([])).toBe('else');
+  });
+
+  it('a box, menu or list with a wheel of its own is left alone', () => {
+    expect(wheelZone([el('input'), el('label')])).toBe('none');
+    expect(wheelZone([el('select')])).toBe('none');
+    expect(wheelZone([el('button'), el('div', { fixed: true })])).toBe('none'); // the More menu, the finger box
+    expect(wheelZone([el('li'), el('ul', { scrolls: true })])).toBe('none');
+    expect(wheelZone([el('div', { role: 'dialog' })])).toBe('none');
+  });
+
+  it('the innermost answer wins', () => {
+    expect(wheelZone([el('rect', { midi: true }), el('div', { fixed: true })])).toBe('keys');
+    expect(wheelZone([el('input'), panel])).toBe('none');
   });
 });

@@ -1,6 +1,6 @@
 """#10258 #10259 end-to-end check on a hidden Electron app, on a COPY of the score: a finger edit
 (wheel or click) leaves the score where it is, and the wheel off a note moves one note per notch
-(with "Wheel moves my place" on; off, the default, it only looks: #6369, checked by look_checks).
+(over the mini staff since #9103, which retired "Wheel moves my place"; over the Strip score it only looks: #6369, checked by look_checks).
 
     MIDITUTOR_HIDDEN=1 MIDITUTOR_WINDOW_SIZE=1600x900 MIDITUTOR_PORT=47812 MIDITUTOR_VITE_PORT=5183 \
       MIDITUTOR_PIECES_DIR=<copy> npx electron-forge start -- --remote-debugging-port=9346 --user-data-dir=<scratch>
@@ -186,6 +186,15 @@ def yellow_heads(page) -> int:
     )
 
 
+def step_spot(page) -> dict:
+    """#9103: the wheel steps a note a notch over the mini staff (the score only looks, in Strip)."""
+    r = page.get_by_test_id("mini-staff-band").bounding_box()
+    spot = {"x": r["x"] + r["width"] * 0.7, "y": r["y"] + r["height"] / 2}
+    page.mouse.move(spot["x"], spot["y"])
+    page.wait_for_timeout(120)
+    return spot
+
+
 def off_note(page) -> dict:
     """A spot in the score with nothing on it: above the top staff."""
     spot = page.evaluate(
@@ -256,7 +265,7 @@ def edit_checks(page, score: Path, original: list) -> None:
           "click adds a mark: saved")
     page.mouse.click(head["x"], head["y"])
     page.get_by_test_id("finger-picker").wait_for(timeout=3000)
-    page.get_by_test_id("finger-picker").get_by_role("button", name="×", exact=True).click()
+    page.get_by_test_id("finger-picker").get_by_test_id("finger-clear").click()
     page.wait_for_timeout(700)
     check(marks_of(score) == original, "click takes the mark off: the file is as it was")
     check(layout(page) == before, "click takes the mark off: nothing on screen moved", _first_diff(before, layout(page)))
@@ -308,7 +317,7 @@ def wheel_checks(page) -> None:
         seq.append(where())
     type_bar(page, "bar-now", 20)
     page.wait_for_timeout(300)
-    off_note(page)
+    step_spot(page)
     check(yellow_heads(page) == 0, "off a note: nothing is yellow")
 
     i = 0
@@ -327,7 +336,7 @@ def wheel_checks(page) -> None:
     # A fast spin and a trackpad-like stream, in the page so the gaps are what they say.
     page.evaluate(
         """async () => {
-          const el = document.elementFromPoint(innerWidth / 2 + 200, 300) ?? document.body;
+          const el = document.querySelector('[data-testid=mini-staff-band]');
           const send = (deltaY) => el.dispatchEvent(new WheelEvent('wheel', { deltaY, bubbles: true, cancelable: true }));
           for (let k = 0; k < 41; k++) { send(5); await new Promise((r) => setTimeout(r, 16)); }
         }"""
@@ -344,7 +353,7 @@ def loop_checks(page) -> None:
     type_bar(page, "loop-last", 23)
     start = screen()
     check(start["loop"]["firstBar"] == 22 and start["measure"] == 22, "loop 22-23 set", start["loop"])
-    off_note(page)
+    step_spot(page)
 
     page.mouse.wheel(0, -100)
     page.wait_for_timeout(200)
@@ -352,7 +361,7 @@ def loop_checks(page) -> None:
           "the wheel stops at the loop's first note")
     # A fast spin: 30 notches 20 ms apart, sent in the page, because each page.mouse.wheel waits
     # ~2 s for a hidden window to paint, which would make every notch "after a pause".
-    spot = off_note(page)
+    spot = step_spot(page)
     page.evaluate(
         """async ({ x, y }) => {
           const el = document.elementFromPoint(x, y);
@@ -414,7 +423,7 @@ def loop_checks(page) -> None:
     page.wait_for_timeout(500)
     b = screen()["backwards"]
     check(b is not None and b["clean"] == 0, "Build backwards on", b)
-    off_note(page)
+    step_spot(page)
     page.mouse.wheel(0, 100)
     page.wait_for_timeout(200)
     check(screen()["backwards"] == b, "scrolling leaves its progress alone", screen()["backwards"])
@@ -437,10 +446,67 @@ def loop_checks(page) -> None:
     page.wait_for_timeout(300)
 
 
+def zone_checks(page) -> None:
+    """#9103: the wheel by where the pointer is: off the score it is previous/next, a menu or a key with
+    no note at the cursor takes it and nothing moves, and the mini staff steps in every layout."""
+    def spin(delta: int) -> None:
+        page.mouse.wheel(0, delta)
+        page.wait_for_timeout(250)
+
+    def scrolls() -> list:
+        return page.evaluate("() => [document.querySelector('main')?.scrollTop, document.querySelector('[data-testid=score-panel]').scrollLeft]")
+
+    type_bar(page, "bar-now", 20)
+    page.wait_for_timeout(300)
+    r = page.get_by_text("Wrong notes:").bounding_box()
+    page.mouse.move(r["x"] + r["width"] / 2, r["y"] + r["height"] / 2)
+    page.wait_for_timeout(120)
+    was = where()
+    spin(100)
+    ahead = where()
+    check(ahead != was, "off the score (status line): a notch is next", (was, ahead))
+    spin(-100)
+    check(where() == was, "and back is previous", (was, where()))
+
+    tid(page, "reverse-wheel")  # opens More
+    panel = page.get_by_test_id("menu-more-panel")
+    if panel.count():
+        b = panel.bounding_box()
+        page.mouse.move(b["x"] + b["width"] / 2, b["y"] + min(40, b["height"] / 2))
+        page.wait_for_timeout(120)
+        spin(100)
+        check(where() == was, "over the open More menu: his place stays", where())
+        page.keyboard.press("Escape")
+        page.wait_for_timeout(200)
+    else:
+        check(False, "More menu opened for the menu check")
+
+    key = page.locator("[data-testid=keyboard-strip] [data-midi='21']").first
+    kb = key.bounding_box()
+    page.mouse.move(kb["x"] + kb["width"] / 2, kb["y"] + kb["height"] * 0.8)
+    page.wait_for_timeout(200)
+    before = scrolls()
+    spin(100)
+    check(where() == was and scrolls() == before, "a key with no note at the cursor: nothing moves or scrolls", (where(), scrolls(), before))
+    check(page.get_by_test_id("finger-live").count() == 0, "and no finger is offered")
+
+    for name in ("Scroll", "Two pages", "Strip"):
+        page.get_by_role("button", name=name, exact=True).click()
+        page.wait_for_function("() => document.querySelectorAll('.vf-notehead').length > 50", timeout=60000)
+        page.wait_for_timeout(2500)
+        type_bar(page, "bar-now", 20)
+        page.wait_for_timeout(300)
+        step_spot(page)
+        at = where()
+        spin(100)
+        moved = where()
+        spin(-100)
+        check(moved != at and where() == at, f"{name}: the mini staff steps a note a notch", (at, moved, where()))
+
+
 def look_checks(page) -> None:
     """#6369: in Strip the plain wheel only looks; his place stays until he plays or presses Esc."""
     left = "() => document.querySelector('[data-testid=score-panel]').scrollLeft"
-    tid(page, "wheel-steps").uncheck()
     type_bar(page, "bar-now", 20)
     page.wait_for_timeout(300)
     off_note(page)
@@ -454,17 +520,17 @@ def look_checks(page) -> None:
     look(3)
     check(where() == at, "looking: three notches leave his place", (where(), at))
     check(page.evaluate(left) > x0 + 50, "looking: the music slid forward", (x0, page.evaluate(left)))
-    check(tid(page, "looking").is_visible(), "looking: a tag says how to go back")
+    check(page.get_by_test_id("looking").is_visible(), "looking: a tag says how to go back")
     page.keyboard.press("Escape")
     page.wait_for_timeout(400)
-    check(tid(page, "looking").count() == 0, "Esc: the tag goes")
+    check(page.get_by_test_id("looking").count() == 0, "Esc: the tag goes")
     check(abs(page.evaluate(left) - x0) < 30, "Esc: the strip is back at his place", (x0, page.evaluate(left)))
     look(3)
     strike([21])  # A0: a wrong note, so his place doesn't move on its own
     page.wait_for_timeout(500)
     check(where() == at, "a played note: his place is where he left it", (where(), at))
     check(abs(page.evaluate(left) - x0) < 30, "a played note: the strip comes back", (x0, page.evaluate(left)))
-    check(tid(page, "looking").count() == 0, "a played note: the tag goes")
+    check(page.get_by_test_id("looking").count() == 0, "a played note: the tag goes")
     # In the page: a hidden window's Shift+mouse.wheel doesn't reliably arrive with Shift held.
     page.evaluate(
         """async () => {
@@ -515,7 +581,6 @@ def box_hold_checks(page) -> None:
 
 def box_checks(page) -> None:
     """#10254: the wheel with a bar box in play."""
-    tid(page, "wheel-steps").check()  # its score-wheel checks are the note-a-notch wheel
     scroll_tops = "() => { const s = [...document.querySelectorAll('*')].filter((e) => e.scrollTop > 0); return s.map((e) => e.scrollTop); }"
     box = page.get_by_test_id("bar-now")
 
@@ -581,16 +646,16 @@ def box_checks(page) -> None:
 
     # Focused with nothing typed, the wheel on the score just moves.
     box.click()
-    off_note(page)
+    step_spot(page)
     was = where()
     page.mouse.wheel(0, 100)
     page.wait_for_timeout(250)
-    check(where() != was and screen()["measure"] == 20, "focused box, wheel on the score moves a note", where())
+    check(where() != was and screen()["measure"] == 20, "focused box, wheel on the mini staff moves a note", where())
 
     # Typed 30, then the wheel on the score: he goes to 30 and leaving the box doesn't jump him back.
     box.click()
     box.fill("30")
-    off_note(page)
+    step_spot(page)
     page.mouse.wheel(0, 100)
     page.wait_for_timeout(300)
     check(screen()["measure"] == 30, "typed then wheel: he goes to the typed bar", screen()["measure"])
@@ -635,9 +700,8 @@ def box_checks(page) -> None:
 
     # Reverse: only the off-note move in Strip.
     type_bar(page, "bar-now", 20)
-    tid(page, "wheel-steps").check()  # the note-a-notch wheel, which Reverse turns round
     tid(page, "reverse-wheel").check()
-    off_note(page)
+    step_spot(page)
     was = where()
     page.mouse.wheel(0, 100)
     page.wait_for_timeout(250)
@@ -655,7 +719,6 @@ def box_checks(page) -> None:
     tid(page, "reverse-wheel").wait_for(timeout=30000)
     check(tid(page, "reverse-wheel").is_checked(), "the setting survives a reload")
     tid(page, "reverse-wheel").uncheck()
-    tid(page, "wheel-steps").uncheck()
     page.wait_for_function("() => document.querySelectorAll('.vf-notehead').length > 50", timeout=60000)
     page.wait_for_timeout(2500)
 
@@ -688,11 +751,12 @@ def main() -> int:
         page.wait_for_function("() => document.querySelectorAll('.vf-notehead').length > 50", timeout=60000)
         page.wait_for_timeout(2500)
         if "box" not in sys.argv[2:]:
-            tid(page, "wheel-steps").check()  # these walk the old note-a-notch wheel (#10259)
-            edit_checks(page, score, original)
-            reload_keeps_edit(page, score, original)
+            if "noedit" not in sys.argv[2:]:  # edit_checks fail since at least e04c411 (cursor top drifts 24 px): #9103 report
+                edit_checks(page, score, original)
+                reload_keeps_edit(page, score, original)
             wheel_checks(page)
             loop_checks(page)
+            zone_checks(page)
         look_checks(page)
         box_hold_checks(page)
         # Last: it reloads the page, which drops the scrollTo patch above.

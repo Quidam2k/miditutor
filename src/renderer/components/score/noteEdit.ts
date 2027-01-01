@@ -118,3 +118,35 @@ export function passLoopEdge(edge: LoopEdge, from: number, dir: -1 | 1, now: num
   edge.at = now;
   return pass;
 }
+
+/** #9103: one element on the way up from where the wheel turned, as much of it as the zone rule reads. */
+export interface WheelHit {
+  tag: string;
+  testid?: string | null;
+  role?: string | null;
+  /** A piano key (data-midi). */
+  midi?: boolean;
+  /** Fixed on screen: a popover, a tip, the finger box. */
+  fixed?: boolean;
+  /** Scrolls on its own (a list, a menu), not the app's main view. */
+  scrolls?: boolean;
+}
+
+export type WheelZone = 'keys' | 'mini' | 'score' | 'else' | 'none';
+
+/**
+ * #9103: what the wheel does by where the pointer is, innermost element first: a key sets its
+ * finger, the mini staff moves his place, the score keeps its own rules, a box or list with a
+ * wheel of its own ('none') is left alone, and anywhere else is previous/next.
+ */
+export function wheelZone(path: readonly WheelHit[]): WheelZone {
+  for (const h of path) {
+    if (h.midi) return 'keys';
+    if (h.testid === 'mini-staff-band') return 'mini';
+    if (h.testid === 'score-panel') return 'score';
+    if (/^(input|select|textarea|option|dialog)$/.test(h.tag) || /^(dialog|alertdialog|menu|listbox)$/.test(h.role ?? '') || h.fixed || h.scrolls) {
+      return 'none';
+    }
+  }
+  return 'else';
+}
