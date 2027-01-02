@@ -70,6 +70,9 @@ contextBridge.exposeInMainWorld('tutorBridge', {
   // #6294: the recorded pianos beside the app (null when a file isn't there).
   readPiano: (id: string, file: string) => ipcRenderer.invoke('pianos:read', id, file),
   setKeepAwake: (on: boolean) => ipcRenderer.send('keepAwake:set', on),
+  // #9100: the Update button (a newer build staged beside the app).
+  updateStatus: () => ipcRenderer.invoke('update:status'),
+  updateNow: () => ipcRenderer.invoke('update:now'),
   onCommand: (cb: Listener) => {
     const handler = (_e: IpcRendererEvent, cmd: unknown) => cb(cmd);
     ipcRenderer.on('tutor:command', handler);

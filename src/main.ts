@@ -26,9 +26,19 @@ import { parseNotebook } from './shared/lessonNotebook';
 import { sendToPaper } from './main/binderPaper';
 import { UnsavedQueue, backupOnce, checkPieceStem, resolveScoreFile, serial, writeFileAtomic } from './main/scoreFiles';
 import { applyTrust, mixPlanOf, parseMixes } from './shared/versions';
+import {
+  UpdateResult, athenaLayout, exeAfterFailure, layoutFor, probeStaged, readBuildInfo, relaunchArgs, removeStaged, stagedExe, swapByCopy, swapByRename, updateStatus, updateStep,
+} from './main/update';
 
 if (started) {
   app.quit();
+}
+
+// #9100: the Update button's probe of a staged build: say which build this is and leave, before any
+// data folder, window or tutor API (src/main/update.ts probeStaged).
+if (updateStep(process.argv) === 'probe') {
+  console.log(JSON.stringify(readBuildInfo(path.join(process.resourcesPath, 'build-info.json'))));
+  app.exit(0);
 }
 
 // #6294: a copy in its own folder keeps its data there, too (before anything reads userData).
@@ -39,6 +49,57 @@ if (copy.data) {
 }
 if (copy.audioBuffer) app.commandLine.appendSwitch('audio-buffer-size', String(copy.audioBuffer));
 ipcMain.on('copy:info', (e) => { e.returnValue = copy.info; });
+
+// #9100 the Update button (src/main/update.ts). build-info.json is written at package time (forge.config.ts).
+const running = readBuildInfo(path.join(process.resourcesPath, 'build-info.json'));
+const step = updateStep(process.argv);
+const finishing = step === 'finish';
+const updateResultFile = () => path.join(app.getPath('userData'), 'update-result.json');
+const writeUpdateResult = (r: UpdateResult) =>
+  fs.writeFile(updateResultFile(), JSON.stringify(r, null, 1)).catch((err) => console.error('[update] result not written:', err));
+
+// Windows: this is the staged copy, started by the old one's relaunch. No window, no tutor API:
+// swap app for app.ready (putting app back on any failure), then start app\MidiTutor.exe.
+async function finishUpdate() {
+  const exe = app.getPath('exe');
+  if (path.basename(path.dirname(exe)).toLowerCase() !== 'app.ready') {
+    console.error('[update] --miditutor-update=finish is only for the staged copy in app.ready');
+    app.exit(1);
+    return;
+  }
+  const layout = athenaLayout(path.dirname(path.dirname(exe)), path.basename(exe));
+  const from = readBuildInfo(path.join(layout.live, 'resources', 'build-info.json'));
+  const at = new Date().toISOString();
+  let result: UpdateResult;
+  try {
+    await swapByCopy(layout);
+    result = { ok: true, at, from: from?.sha, to: running?.sha };
+  } catch (err) {
+    result = { ok: false, at, from: from?.sha, to: running?.sha, error: String((err as Error)?.message ?? err) };
+  }
+  console.log('[update] finish:', JSON.stringify(result));
+  await writeUpdateResult(result);
+  // Never leave him with nothing: after a failure start whichever copy is whole (src/main/update.ts).
+  app.relaunch({ execPath: result.ok ? layout.exe : exeAfterFailure(layout), args: relaunchArgs(process.argv, result.ok ? 'done' : 'failed') });
+  app.exit(0);
+}
+if (finishing) void finishUpdate();
+
+const updateLayout = finishing ? null : layoutFor(app.getPath('exe'), process.platform, app.getPath('home'));
+let lastUpdate: UpdateResult | null = null;
+if (step === 'done' || step === 'failed') {
+  fs.readFile(updateResultFile(), 'utf8')
+    .then((raw) => {
+      lastUpdate = JSON.parse(raw);
+      console.log('[update] this launch follows an update:', raw.replace(/\s+/g, ' '));
+    })
+    .catch(() => { lastUpdate = { ok: step === 'done', at: new Date().toISOString() }; });
+  // Athena: the staged folder was copied into app; it is not needed now.
+  if (step === 'done' && updateLayout?.kind === 'athena') {
+    setTimeout(() => removeStaged(updateLayout).catch((err) => console.error('[update] app.ready not removed:', err)), 30_000);
+  }
+}
+let updating = false;
 
 // Web MIDI is gated behind a Chromium permission. Without a handler that
 // grants 'midi'/'midiSysex', navigator.requestMIDIAccess() (used by WebMidi.js)
@@ -594,6 +655,48 @@ const hidden = process.env.MIDITUTOR_HIDDEN === '1';
 const useSession = !hidden || process.env.MIDITUTOR_TEST_SESSION === '1';
 const files = () => sessionFiles(app.getPath('userData'));
 
+handle('update:status', () => ({ ...updateStatus(updateLayout, running), last: lastUpdate }));
+// #9100: his press. Karen's guard: one swap at a time, however often it is pressed.
+handle('update:now', async () => {
+  const st = updateStatus(updateLayout, running);
+  if (updating) return { ok: false, error: 'already updating' };
+  if (!updateLayout || !st.available || !st.staged) return { ok: false, error: 'no newer build is waiting' };
+  // A take needs its ffmpeg to finish (and on Windows it holds the app folder): not mid-recording.
+  if (recorder?.status().state === 'recording') return { ok: false, error: 'stop the recording first' };
+  updating = true;
+  const marker = path.join(app.getPath('userData'), 'restore-next'); // #10236: come back to the same place
+  try {
+    await probeStaged(stagedExe(updateLayout), st.staged.sha);
+    await fs.writeFile(marker, '');
+    if (updateLayout.kind === 'mac') {
+      await swapByRename(updateLayout);
+      await writeUpdateResult({ ok: true, at: new Date().toISOString(), from: running?.sha, to: st.staged.sha });
+      app.relaunch({ execPath: updateLayout.exe, args: relaunchArgs(process.argv, 'done') });
+    } else {
+      app.relaunch({ execPath: stagedExe(updateLayout), args: relaunchArgs(process.argv, 'finish') });
+    }
+    console.log(`[update] ${running?.sha} -> ${st.staged.sha}: restarting ${new Date().toISOString()}`);
+    // app.quit() left the old copy ~30 s in Electron's shutdown on Windows with no window up
+    // (e2e_update_button.py); this way the new one is up ~10 s after the press. Close the windows
+    // (their unload handlers save his place), give the writes a moment, do what will-quit would, exit.
+    // The relaunch still happens on exit.
+    for (const w of BrowserWindow.getAllWindows()) w.close();
+    setTimeout(() => {
+      if (invite.state().active) endInvite('quit');
+      tutorApi?.stop();
+      keepAwake.dispose();
+      app.exit(0);
+    }, 700);
+    return new Promise<never>(() => undefined); // the app is going; the button stays on "Updating..."
+  } catch (err) {
+    updating = false;
+    await fs.rm(marker, { force: true });
+    const error = String((err as Error)?.message ?? err);
+    console.error('[update] not updated:', error);
+    return { ok: false, error };
+  }
+});
+
 handle('session:load', () => (useSession ? files().loadSession() : null));
 ipcMain.on('session:save', (_e, snapshot: unknown) => {
   if (useSession) files().saveSession(snapshot).catch((err) => console.error('[session] save failed:', err));
@@ -681,6 +784,7 @@ const createWindow = async () => {
 };
 
 app.on('ready', async () => {
+  if (finishing) return; // #9100: the staged copy only swaps and relaunches
   grantMidiPermissions();
   if (!(await startTutorApi())) return; // #9926 a second copy: exit before any window exists
   await createWindow();
@@ -695,7 +799,7 @@ app.on('will-quit', () => {
 });
 
 app.on('window-all-closed', () => {
-  if (process.platform !== 'darwin') {
+  if (process.platform !== 'darwin' && !updating) {
     app.quit();
   }
 });

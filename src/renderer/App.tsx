@@ -15,6 +15,7 @@ import { ScoreErrorBoundary } from './components/ScoreErrorBoundary';
 import { TopClock } from './components/TopClock';
 import { readStartupSnapshot } from './components/score/sessionSnapshot';
 import { PauseButton, PauseBanner } from './components/PauseButton';
+import { UpdateButton } from './components/UpdateButton';
 import { WristReminder } from './components/WristReminder';
 import { useSettingsStore } from './store/useSettingsStore';
 import { useMidiStore } from './store/useMidiStore';
@@ -152,6 +153,7 @@ export function App() {
         <div className="flex items-center gap-4">
           <PianoPicker inHeader />
           <PauseButton />
+          <UpdateButton />
           <TutorButton />
           <RecordButton />
           <MidiStatus />

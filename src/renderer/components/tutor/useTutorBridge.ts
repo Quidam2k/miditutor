@@ -7,6 +7,7 @@ import type { RendererCommand } from '../../../main/tutorApi';
 import type { RecordingStatus } from '../../../main/recorder';
 import type { InviteState } from '../../../main/invite';
 import type { UnsavedEdit } from '../../../main/scoreFiles';
+import type { UpdateStatus } from '../../../main/update';
 import type { PieceTrust } from '../../../shared/trust';
 import type { PieceGroupRef } from '../../../shared/versions';
 import type { MixChoice } from '../../../shared/mix';
@@ -48,6 +49,10 @@ interface TutorBridge {
   inviteStatus?: () => Promise<{ state: InviteState; error?: string }>;
   inviteToggle?: () => Promise<{ state: InviteState; error?: string }>;
   setKeepAwake?: (on: boolean) => void;
+  /** #9100: a newer build staged beside the app (only the installed Mac app and the Athena copy). */
+  updateStatus?: () => Promise<UpdateStatus>;
+  /** #9100: swap it in and restart; resolves only when it could not (the app is quitting otherwise). */
+  updateNow?: () => Promise<{ ok: false; error: string }>;
   /** #6294: a file of a recorded piano beside the app; null when it isn't on this machine. */
   readPiano?: (id: string, file: string) => Promise<Uint8Array<ArrayBuffer> | null>;
   takePcm?: (id: string, data: Uint8Array) => void;

@@ -4,6 +4,7 @@ its shared drive (athena_tutor in scripts/local_config.json).
     npx electron-forge package
     .venv/Scripts/python.exe scripts/deploy_athena.py stage <folder>     build it here: app, pianos, scores, copy.json
     .venv/Scripts/python.exe scripts/deploy_athena.py push <folder>      copy it to Athena's drive (nothing opens there)
+    .venv/Scripts/python.exe scripts/deploy_athena.py ready <folder>     leave the app beside his for the Update button (#9100)
     .venv/Scripts/python.exe scripts/deploy_athena.py back               the version before, again
     .venv/Scripts/python.exe scripts/deploy_athena.py sync               keep Athena's scores current, carry his flags home
 
@@ -19,6 +20,12 @@ made on Athena. Their new lines go to Pinocchio's outbox (review_outbox_home.py)
 them in as it does the tablet's; Athena's tutor drops a line once its event comes back in a sync.
 Push and back carry that outbox into the folder they swap in, so a swap never loses a flag.
 Nothing to do when Athena's drive or the Mac can't be reached; it says so and stops.
+
+#9100: ready copies only the app to app.ready, safe while the tutor is open. The stamp app-ready.json is
+taken away first and written last, so the Update button beside Pause shows only for a whole copy. His
+press swaps it in (app.old keeps the one before); the pieces are never part of it. After a button update,
+back also brings pieces.old back (older scores); the next sync brings them up to date.
+ready refuses a build whose commit is older than the one Athena runs (never roll him back).
 """
 import json
 import os
@@ -26,6 +33,7 @@ import shutil
 import subprocess
 import sys
 import time
+from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -101,6 +109,33 @@ def swap(incoming, outgoing):
         sys.exit(f"the tutor is open on Athena, or a file there is in use; put back as it was ({err})")
 
 
+READY_STAMP = "app-ready.json"  # src/main/update.ts athenaLayout
+
+
+def ready(folder):
+    if not ATHENA.anchor or not Path(ATHENA.anchor).exists() or not ATHENA.is_dir():
+        sys.exit("Athena's drive can't be reached (or has no tutor yet)")
+    info = folder / "app" / "resources" / "build-info.json"
+    if not info.is_file():
+        sys.exit(f"{info} is missing: package with this checkout first (npx electron-forge package)")
+    staged = json.loads(info.read_text(encoding="utf-8"))
+    running_file = ATHENA / "app" / "resources" / "build-info.json"
+    if running_file.is_file():
+        running = json.loads(running_file.read_text(encoding="utf-8"))
+        when = datetime.fromisoformat
+        if staged.get("commitAt") and running.get("commitAt") and when(staged["commitAt"]) < when(running["commitAt"]):
+            sys.exit(f"not staged: this build's commit ({staged['commitAt']}) is older than Athena's ({running['commitAt']})")
+    stamp_file = ATHENA / READY_STAMP
+    stamp_file.unlink(missing_ok=True)  # no button while app.ready changes
+    robocopy(folder / "app", ATHENA / "app.ready")
+    if files_of(folder / "app") != files_of(ATHENA / "app.ready"):
+        sys.exit("app did not arrive whole; no update is offered on Athena")
+    tmp = stamp_file.with_name(READY_STAMP + ".tmp")
+    shutil.copy2(info, tmp)
+    os.replace(tmp, stamp_file)
+    print(f"ready on Athena: {info.read_text(encoding='utf-8')} - he installs it with Update beside Pause")
+
+
 def push(folder):
     if not ATHENA.anchor or not Path(ATHENA.anchor).exists():
         sys.exit("Athena's drive can't be reached")
@@ -110,6 +145,7 @@ def push(folder):
         if files_of(folder / part) != files_of(ATHENA / f"{part}.new"):
             sys.exit(f"{part} did not arrive whole; nothing was changed on Athena")
     swap("new", "old")
+    (ATHENA / READY_STAMP).unlink(missing_ok=True)  # #9100: an update staged before this push is stale now
     print(f"in place: {ATHENA / 'app' / 'MidiTutor.exe'}")
 
 
@@ -201,6 +237,8 @@ if __name__ == "__main__":
     what = sys.argv[1] if len(sys.argv) > 1 else ""
     if what == "stage" and len(sys.argv) == 3:
         stage(Path(sys.argv[2]))
+    elif what == "ready" and len(sys.argv) == 3:
+        ready(Path(sys.argv[2]))
     elif what == "push" and len(sys.argv) == 3:
         push(Path(sys.argv[2]))
     elif what == "sync":

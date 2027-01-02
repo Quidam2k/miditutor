@@ -6,14 +6,18 @@
 # bring it forward: it may reopen behind whatever is in front.
 # The app it replaces stays in ~/miditutor-previous/MidiTutor.app. To go back: stop the app, then
 # move that over ~/Applications/MidiTutor.app.
+# --stage (#9100, the usual way once his app has the Update button): leave the build in
+# ~/miditutor-ready and write its stamp last; nothing stops, nothing is swapped, safe while he plays.
+# He installs it with the Update button beside Pause.
 set -euo pipefail
 
 usage() {
   cat <<'USAGE'
-Usage: scripts/deploy_pinocchio.sh [--no-verify | --check-superseded | --help]
+Usage: scripts/deploy_pinocchio.sh [--stage | --no-verify | --check-superseded | --help]
 Install the latest successful master macOS build and verify a hidden launch.
 A run older than the last deployed build or the newest master build is skipped, never installed.
 --check-superseded only says whether RUN_ID would be skipped; nothing is downloaded or installed.
+--stage puts the build beside his app for the Update button (#9100); the running app is never touched.
 Environment:
   PINOCCHIO_HOST  SSH destination (required; may come from scripts/local.env)
   RUN_ID         GitHub Actions run ID (default: latest successful macos.yml)
@@ -25,7 +29,9 @@ USAGE
 }
 verify=true
 check_only=false
+stage=false
 case "${1:-}" in
+  --stage) stage=true ;;
   --help|-h) usage; exit 0 ;;
   --no-verify) verify=false ;;
   --check-superseded) check_only=true ;;
@@ -77,6 +83,30 @@ else
 fi
 if [[ -n "${PANTHEON_URL:-}" ]]; then
   printf '%s\n' "$PANTHEON_URL" | ssh "$PINOCCHIO_HOST" "cat > \"\$HOME/$support/pantheon-url\""
+fi
+
+if [[ "$stage" == true ]]; then
+  ssh "$PINOCCHIO_HOST" 'bash -s' <<'REMOTE'
+set -euo pipefail
+# #9100: the stamp goes first (no button while the build changes) and comes back last (Karen's guard).
+ready="$HOME/miditutor-ready"
+rm -f "$ready/stamp.json" "$ready/stamp.json.tmp"
+rm -rf "$HOME/miditutor-ready.tmp"
+mkdir -p "$ready" "$HOME/miditutor-ready.tmp"
+ditto -x -k "$HOME/miditutor-deploy.zip" "$HOME/miditutor-ready.tmp/"
+test -x "$HOME/miditutor-ready.tmp/MidiTutor.app/Contents/MacOS/MidiTutor"
+test -s "$HOME/miditutor-ready.tmp/MidiTutor.app/Contents/Resources/build-info.json"
+xattr -dr com.apple.quarantine "$HOME/miditutor-ready.tmp/MidiTutor.app" 2>/dev/null || true
+rm -rf "$ready/MidiTutor.app"
+mv "$HOME/miditutor-ready.tmp/MidiTutor.app" "$ready/MidiTutor.app"
+rm -rf "$HOME/miditutor-ready.tmp" "$HOME/miditutor-deploy.zip"
+cp "$ready/MidiTutor.app/Contents/Resources/build-info.json" "$ready/stamp.json.tmp"
+mv -f "$ready/stamp.json.tmp" "$ready/stamp.json"
+printf 'stamp: %s\n' "$(cat "$ready/stamp.json")"
+REMOTE
+  printf '%s %s\n' "$RUN_ID" "$run_sha" > "$ledger"
+  printf 'STAGED: run %s waits on %s; the Update button beside Pause installs it.\n' "$RUN_ID" "$PINOCCHIO_HOST"
+  exit 0
 fi
 
 ssh "$PINOCCHIO_HOST" 'bash -s' <<'REMOTE'
