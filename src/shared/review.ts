@@ -77,7 +77,7 @@ export type ReviewEvent = EventBase & (
   /** "Try again" pressed on Pinocchio. */
   | { kind: 'recheck'; mark: string }
   /** #9988: he tapped a note and picked a finger (null = remove), on either box; #6661: or 'hold'/'unhold' (tie to previous). */
-  | { kind: 'fingering'; measure: number; staff: number; onset: number; midi: number; digit: string | null }
+  | { kind: 'fingering'; measure: number; staff: number; onset: number; midi: number; digit: string | null; grace?: true }
   /** Solace wrote that fingering into the library score: it went from `before` to `after`. */
   | { kind: 'fingered'; request: string; before: string; after: string }
   /** Solace couldn't apply an accept_request; `error` says why. */

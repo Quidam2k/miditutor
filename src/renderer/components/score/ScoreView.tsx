@@ -89,7 +89,7 @@ import { applyQueued, droppedLine, isFinalSaveError, waitingLine } from './unsav
 import type { UnsavedEdit } from '../../../main/scoreFiles';
 import { PRACTICE_ONLY } from '../../../shared/copyInfo';
 import { thisCopy } from '../../thisCopy';
-import { FINGER_COLOURS, ghostFingersOf, holdsOf, marksOf, nextSamePitch, type NoteMarks, ownFingersOf, planSpread, scoreFingerOf, setFingering, setHold, spreadFingering, type Digit, type FingerTarget } from '../../../shared/fingering';
+import { FINGER_COLOURS, ghostFingersOf, holdsOf, marksOf, nextSamePitch, type NoteMarks, ownFingersOf, planSpread, sameNote, scoreFingerOf, setFingering, setHold, spreadFingering, type Digit, type FingerTarget } from '../../../shared/fingering';
 import { ChordSymbol, chordSymbol, playsChord } from './chordSymbols';
 import {
   WrittenNote,
@@ -278,10 +278,11 @@ const isStruck = (n: OsmdNote) =>
 // Where a note sits, as the fingering / hold editors find it in the MusicXML.
 const targetOf = (n: OsmdNote, measure: number): FingerTarget | null => {
   const onset = (n.ParentVoiceEntry?.Timestamp?.RealValue ?? NaN) * 4;
-  return Number.isFinite(onset) ? { measure, staff: staffOf(n) + 1, onset, midi: toMidi(n) } : null;
+  if (!Number.isFinite(onset)) return null;
+  // #9102: a grace note sits at the onset of the note it leads to; the flag keeps the two apart.
+  return { measure, staff: staffOf(n) + 1, onset, midi: toMidi(n), ...(n.IsGraceNote ? { grace: true as const } : {}) };
 };
-const sameTarget = (a: FingerTarget, b: FingerTarget) =>
-  a.measure === b.measure && a.staff === b.staff && Math.abs(a.onset - b.onset) < 1e-6 && a.midi === b.midi;
+const sameTarget = sameNote;
 const gNoteOf = (osmd: OpenSheetMusicDisplay, n: OsmdNote) =>
   osmd.EngravingRules.GNote(n as never) as unknown as OsmdGraphicalNote | undefined;
 /** #10258: a mark that only changes number stays where it is: swap the text, draw nothing. */
@@ -473,7 +474,8 @@ function chordFingers(xml: string, target: FingerTarget): Set<string> {
   }
   const used = new Set<string>();
   for (const { at, finger } of marksMemo.marks.values()) {
-    if (at.measure === target.measure && at.staff === target.staff && at.midi !== target.midi && Math.abs(at.onset - target.onset) < 1e-4) {
+    // #9102: a grace note and the chord it leads to are not one chord.
+    if (at.measure === target.measure && at.staff === target.staff && at.midi !== target.midi && Math.abs(at.onset - target.onset) < 1e-4 && !at.grace === !target.grace) {
       for (const d of finger.split(' ')) if (d) used.add(d);
     }
   }
@@ -518,7 +520,7 @@ const markAttrs = (el: SVGElement, attrs: Record<string, string | number>) => {
   for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, String(v));
   return el;
 };
-const targetAttr = (at: FingerTarget) => `${at.measure}:${at.staff}:${at.onset}:${at.midi}`;
+const targetAttr = (at: FingerTarget) => `${at.measure}:${at.staff}:${at.onset}:${at.midi}${at.grace ? ':g' : ''}`;
 
 // #6661: his tie marks ("hold", tie to previous) are never in the engraving, so draw a small
 // sky-blue arc arriving at each marked notehead from the left, redrawn with every render.
@@ -4390,7 +4392,8 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
     const gNote = (n: OsmdNote) => gNoteOf(osmd, n);
     for (let i = 0; i < f.steps.length; i++) {
       // A held note is no longer struck, so look among the held-over notes too.
-      const chord = [...(stepNotesRef.current[i] ?? []), ...(tieNotesRef.current[i] ?? [])].filter((n) =>
+      // #9102: and the step's grace notes, each its own little drawn note.
+      const chord = [...(graceNotesRef.current[i] ?? []), ...(stepNotesRef.current[i] ?? []), ...(tieNotesRef.current[i] ?? [])].filter((n) =>
         gNote(n)?.getSVGGElement?.()?.contains(el),
       );
       if (!chord.length) continue;
@@ -4412,7 +4415,7 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
     if (!f) return null;
     for (let i = 0; i < f.steps.length; i++) {
       if (f.steps[i].measure !== target.measure) continue;
-      for (const n of [...(stepNotesRef.current[i] ?? []), ...(tieNotesRef.current[i] ?? [])]) {
+      for (const n of [...(graceNotesRef.current[i] ?? []), ...(stepNotesRef.current[i] ?? []), ...(tieNotesRef.current[i] ?? [])]) {
         const at = targetOf(n, f.steps[i].measure);
         if (at && sameTarget(at, target)) return n;
       }
@@ -4421,10 +4424,16 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
   };
 
   // The notes of that key at the cursor (a pitch can sit in both hands at once).
+  // #9102: while a grace run is waited for, the keys lit are its little notes', so those are the ones.
   const keyTargets = (midi: number): FingerTarget[] => {
-    const measure = followerRef.current?.steps[cursorStep]?.measure;
+    const step = followerRef.current?.steps[cursorStep];
+    const measure = step?.measure;
     if (measure === undefined) return [];
-    return [...(stepNotesRef.current[cursorStep] ?? []), ...(tieNotesRef.current[cursorStep] ?? [])]
+    const group = graceAt === null ? undefined : step?.grace?.[graceAt];
+    const notes = group
+      ? (graceNotesRef.current[cursorStep] ?? []).filter((n) => group.includes(toMidi(n)))
+      : [...(stepNotesRef.current[cursorStep] ?? []), ...(tieNotesRef.current[cursorStep] ?? [])];
+    return notes
       .filter((n) => toMidi(n) === midi)
       .flatMap((n) => targetOf(n, measure) ?? []);
   };
@@ -4473,7 +4482,7 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
     // #5630: with "Wheel fingers on keyboard" off, the wheel over a key only scrolls.
     const hits = keyWheelFingers && !watching ? keyTargets(hoverKey) : [];
     setHoverTarget(hits.length === 1 ? hits[0] : null);
-  }, [hoverKey, cursorStep, watching, drawn, keyWheelFingers]);
+  }, [hoverKey, cursorStep, graceAt, watching, drawn, keyWheelFingers]);
 
   // A save or a re-fit redraws the score under a pointer that hasn't moved: find what it's on
   // again, or the next notch of the same spin would scroll instead of edit.
@@ -4619,7 +4628,9 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
     const osmd = osmdRef.current;
     const note = noteOf(target);
     const marks = note?.ParentVoiceEntry?.TechnicalInstructions;
-    if (!osmd || !note || !marks) return false;
+    // #9102: OSMD keeps a grace note's drawn number through an in-place re-render (it is a VexFlow
+    // modifier made once), so a grace edit takes the full reload, which draws it afresh.
+    if (!osmd || !note || !marks || note.IsGraceNote) return false;
     const mark = note.Fingering as TechnicalInstruction | null | undefined;
     if (mark && digit) {
       const was = mark.value;
@@ -4677,7 +4688,8 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
     const same = digit !== null && scoreFingerOf(piece.xml, pick.target)?.score === digit;
     const what = digit ? `Finger ${digit} on ${pick.name}${same ? " (same as the score's: shown black)" : ''}` : `Finger removed from ${pick.name}`;
     reportEvent('fingering', { ...pick.target, digit, name: pick.name });
-    setSpreadFrom(digit ? { target: pick.target, name: pick.name } : null);
+    // #9102: spreading matches chords of ordinary notes only, so a grace finger offers none.
+    setSpreadFrom(digit && !pick.target.grace ? { target: pick.target, name: pick.name } : null);
     const bridge = window.tutorBridge;
     if (!scanSlug || !bridge?.writeScore) {
       setFingerMsg(`${what} (this session only: the piece has no file to save to).`);

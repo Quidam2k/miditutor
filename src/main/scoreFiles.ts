@@ -111,6 +111,8 @@ export interface UnsavedEdit {
   staff: number;
   onset: number;
   midi: number;
+  /** #9102: the note is a grace note (it shares its onset with the note it leads to). */
+  grace?: true;
   /** The digit, or null to remove the mark; #6661 'hold' / 'unhold' = the tie-to-previous mark. */
   digit: string | null;
   /** Note name for messages ("F2"). */

@@ -16,7 +16,7 @@ export function applyQueued(xml: string, edits: readonly UnsavedEdit[], impl?: X
   const applied: UnsavedEdit[] = [];
   const dropped: Requeued['dropped'] = [];
   for (const e of edits) {
-    const r = setMark(out, { measure: e.measure, staff: e.staff, onset: e.onset, midi: e.midi }, e.digit as NoteMark, impl);
+    const r = setMark(out, { measure: e.measure, staff: e.staff, onset: e.onset, midi: e.midi, ...(e.grace ? { grace: true as const } : {}) }, e.digit as NoteMark, impl);
     if (r.ok) {
       out = r.xml;
       applied.push(e);

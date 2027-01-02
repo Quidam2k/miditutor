@@ -8,7 +8,21 @@ export interface FingerTarget {
   staff: number;
   onset: number;
   midi: number;
+  /**
+   * #9102: a grace note. It has no time of its own, so it shares the onset of the note it leads
+   * to; this flag is what tells the two apart. Absent = an ordinary note, never a grace one.
+   */
+  grace?: true;
 }
+
+/** The same written note: a grace note and an ordinary one never match (#9102). */
+export const sameNote = (a: FingerTarget, b: FingerTarget, tolerance = 1e-6) =>
+  a.measure === b.measure && a.staff === b.staff && a.midi === b.midi &&
+  Math.abs(a.onset - b.onset) < tolerance && !a.grace === !b.grace;
+
+/** One key per written note, for maps; a grace note's ends in /g (#9102). */
+export const noteKey = (t: FingerTarget) =>
+  `${t.measure}/${t.staff}/${Math.round(t.onset * 1e4)}/${t.midi}${t.grace ? '/g' : ''}`;
 
 export type Digit = '1' | '2' | '3' | '4' | '5';
 export type FingerResult = { ok: true; xml: string } | { ok: false; reason: string };
@@ -273,7 +287,9 @@ function walkNotes(part: Element, lastMeasure: number, visit: (note: Element, at
         const midi = noteMidi(element);
         const staff = value(element, 'staff', 1);
         if (midi !== null && Number.isInteger(staff)) {
-          visit(element, { measure: index + 1, staff, onset: start / divisions, midi });
+          const at: FingerTarget = { measure: index + 1, staff, onset: start / divisions, midi };
+          if (child(element, 'grace')) at.grace = true;
+          visit(element, at);
         }
       }
     }
@@ -298,12 +314,7 @@ function editAt(
     }
     const candidates: Element[] = [];
     walkNotes(parsed.part, target.measure, (note, at) => {
-      if (
-        at.measure === target.measure &&
-        at.staff === target.staff &&
-        Math.abs(at.onset - target.onset) < 1e-6 &&
-        at.midi === target.midi
-      ) {
+      if (sameNote(at, target)) {
         candidates.push(note);
       }
     });
@@ -384,7 +395,7 @@ export function hasNote(xml: string, target: FingerTarget, impl?: XmlImpl): bool
   if (typeof parsed === 'string') throw new Error(parsed);
   let found = false;
   walkNotes(parsed.part, target.measure, (_note, at) => {
-    found ||= at.measure === target.measure && at.staff === target.staff && at.midi === target.midi && Math.abs(at.onset - target.onset) < 1e-4;
+    found ||= sameNote(at, target, 1e-4);
   });
   return found;
 }
@@ -401,7 +412,7 @@ export function marksOf(xml: string, impl?: XmlImpl): NoteMarks {
     const finger = fingerText(note);
     const tie = holdMarks(note).length ? 'hold' : '';
     if (!finger && !tie) return;
-    const key = `${at.measure}/${at.staff}/${Math.round(at.onset * 1e4)}/${at.midi}`;
+    const key = noteKey(at);
     const had = out.get(key); // two voices can share a note: keep both notes' marks
     out.set(key, { at, finger: [had?.finger, finger].filter(Boolean).join(' '), tie: had?.tie || tie });
   });
@@ -473,7 +484,7 @@ export function scoreFingerOf(xml: string, target: FingerTarget, impl?: XmlImpl)
     if (typeof parsed === 'string') return null;
     let found: { score: Digit | null; now: string } | null = null;
     walkNotes(parsed.part, target.measure, (note, at) => {
-      if (found || at.measure !== target.measure || at.staff !== target.staff || at.midi !== target.midi || Math.abs(at.onset - target.onset) > 1e-6) return;
+      if (found || !sameNote(at, target)) return;
       const mark = wasMarks(note)[0];
       const now = fingerText(note);
       const score = mark ? (mark.textContent || '').trim().slice(4) : now;

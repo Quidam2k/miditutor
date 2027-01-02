@@ -3,6 +3,8 @@
 Same note-matching rule as src/shared/fingering.ts; an ambiguous match is refused.
 #6661: DIGIT may also be "hold" / "unhold", his tie-to-previous mark, stored as in fingering.ts:
 <play><other-play type="miditutor">hold</other-play></play>, never drawn.
+#9102: --grace picks the grace note at that place (it shares the onset of the note it leads to);
+without it a grace note is never touched.
 """
 
 import sys
@@ -155,7 +157,7 @@ def _edit_hold(note, on):
         _add_play_mark(note, "hold")
 
 
-def set_fingering(score_path, measure, staff, onset, midi, digit) -> None:
+def set_fingering(score_path, measure, staff, onset, midi, digit, grace=False) -> None:
     if digit is not None and digit not in _MARKS:
         raise ValueError("digit must be 1-5, hold, unhold or none")
 
@@ -210,6 +212,7 @@ def set_fingering(score_path, measure, staff, onset, midi, digit) -> None:
                     and note_staff == staff
                     and start / divisions == wanted_onset
                     and _midi(element) == wanted_midi
+                    and (_child(element, "grace") is not None) == bool(grace)
                 ):
                     candidates.append(element)
 
@@ -227,10 +230,12 @@ def set_fingering(score_path, measure, staff, onset, midi, digit) -> None:
 
 def main(argv=None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
+    grace = "--grace" in args
+    args = [a for a in args if a != "--grace"]
     try:
         if len(args) != 6:
             raise ValueError(
-                "usage: set_fingering.py SCORE MEASURE STAFF ONSET MIDI DIGIT|hold|unhold|none"
+                "usage: set_fingering.py SCORE MEASURE STAFF ONSET MIDI DIGIT|hold|unhold|none [--grace]"
             )
         path, measure, staff, onset, midi, digit = args
         if digit != "none" and digit not in _MARKS:
@@ -242,6 +247,7 @@ def main(argv=None) -> int:
             onset,
             midi,
             None if digit == "none" else digit,
+            grace,
         )
     except ValueError as exc:
         print(str(exc), file=sys.stderr)

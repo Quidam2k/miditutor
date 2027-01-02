@@ -652,7 +652,7 @@ export class Review {
       const { sha: before, events } = await this.piece(slug);
       const what = todo(e, events);
       if (what === 'wait' || events.some((x) => x.kind === 'fingered' && x.request === e.id)) return this.piece(slug);
-      const args = [this.scorePath(slug), e.measure, e.staff, e.onset, e.midi, e.digit ?? 'none'].map(String);
+      const args = [this.scorePath(slug), e.measure, e.staff, e.onset, e.midi, e.digit ?? 'none', ...(e.grace ? ['--grace'] : [])].map(String);
       try {
         if (what === 'apply') await this.python('set_fingering.py', args);
         const after = createHash('sha256').update(await fs.readFile(this.scorePath(slug))).digest('hex');
@@ -1038,7 +1038,7 @@ export class Review {
 function isFingering(e: Record<string, unknown>) {
   const int = (v: unknown) => Number.isInteger(v) && (v as number) >= 0;
   return int(e.measure) && int(e.staff) && int(e.midi) && typeof e.onset === 'number' && Number.isFinite(e.onset) &&
-    e.onset >= 0 && isNoteMark(e.digit);
+    e.onset >= 0 && isNoteMark(e.digit) && (e.grace === undefined || e.grace === true);
 }
 
 const JUST_CHANGED = 'You changed it on the Mac a moment ago. Review takes that in first, then tries again.';

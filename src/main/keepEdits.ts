@@ -4,7 +4,7 @@
 // The Mac's copy should be what it was when the two last agreed (`base`) plus the edits it told us
 // about since. Anything else on it is his, and only there.
 import { DOMParser } from '@xmldom/xmldom';
-import { FingerTarget, NoteMarks, XmlImpl, hasNote, marksOf } from '../shared/fingering';
+import { FingerTarget, NoteMarks, XmlImpl, hasNote, marksOf, noteKey } from '../shared/fingering';
 import { ReviewEvent } from '../shared/review';
 import { contentSha256 } from './contentSha';
 
@@ -23,12 +23,11 @@ const fromMac = (e: ReviewEvent) => e.origin === 'pinocchio';
 const arrived = (e: ReviewEvent) => e.received ?? e.ts;
 const isTie = (e: FingeringEvent) => e.digit === 'hold' || e.digit === 'unhold';
 const valueOf = (e: FingeringEvent) => (e.digit === 'unhold' ? '' : e.digit ?? '');
-const noteKey = (t: FingerTarget) => `${t.measure}/${t.staff}/${Math.round(t.onset * 1e4)}/${t.midi}`;
 /** A note's finger and its tie mark are separate: one edit never answers for the other. */
 const editKey = (e: FingeringEvent) => `${noteKey(e)}/${isTie(e) ? 'tie' : 'finger'}`;
 
 const NAMES = ['C', 'C#', 'D', 'Eb', 'E', 'F', 'F#', 'G', 'Ab', 'A', 'Bb', 'B'];
-const where = (t: FingerTarget) => `the ${NAMES[((t.midi % 12) + 12) % 12]}${Math.floor(t.midi / 12) - 1} in bar ${t.measure}`;
+const where = (t: FingerTarget) => `the ${t.grace ? 'grace note ' : ''}${NAMES[((t.midi % 12) + 12) % 12]}${Math.floor(t.midi / 12) - 1} in bar ${t.measure}`;
 
 interface Mark {
   edits: FingeringEvent[];

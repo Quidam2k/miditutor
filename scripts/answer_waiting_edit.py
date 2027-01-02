@@ -37,6 +37,7 @@ def main(argv=None) -> int:
     ap.add_argument("mark", choices=[*_MARKS, "none"])
     ap.add_argument("--why", required=True, help="where he said so; kept in the log")
     ap.add_argument("--library", type=Path, default=None)
+    ap.add_argument("--grace", action="store_true", help="#9102: the grace note at that place, not its main note")
     ap.add_argument("--go", action="store_true")
     args = ap.parse_args(argv)
 
@@ -48,8 +49,11 @@ def main(argv=None) -> int:
     events = [json.loads(line) for line in raw.decode("utf-8").splitlines() if line.strip()]
     onset = int(args.onset) if args.onset.is_integer() else args.onset
     at = {"measure": args.measure, "staff": args.staff, "onset": onset, "midi": args.midi}
+    if args.grace:
+        at["grace"] = True
     digit = None if args.mark == "none" else args.mark
     same = [e for e in events if e.get("kind") == "fingering" and all(e.get(k) == v for k, v in at.items())
+            and bool(e.get("grace")) == args.grace
             and (e.get("digit") in TIES) == (digit in TIES)]
     print(f"{args.slug}, {at}: {len(same)} edit(s) of this mark in the log")
     for e in same:
