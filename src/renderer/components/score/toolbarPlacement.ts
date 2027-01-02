@@ -12,8 +12,7 @@ export const PLACEMENT = {
   follow: 'main',
   keyboard: 'main',
   loopBars: 'main',
-  prev: 'main',
-  next: 'main',
+  // #9069: Prev / Next are not here: they sit in the score's top corners, always shown.
   watch: 'main',
   keepGoing: 'main',
   missSound: 'main',

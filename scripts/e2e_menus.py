@@ -73,7 +73,9 @@ def main() -> int:
         for test_id, what in (("loop-bars", "Loop bars"), ("watch", "Play it for me (last used 7 sessions ago)"),
                               ("keep-going", "Keep going"), ("simple-mark", "Simple"), ("read-ahead", "Read ahead")):
             check(not vis(page.get_by_test_id(test_id)), f"unused {what} is not on the main row")
-        check(not vis(page.get_by_role("button", name="◀ Prev")), "unused Prev is not on the main row")
+        # #9069: Prev / Next left the toolbar for the score's top corners, where they always show.
+        check(page.get_by_test_id("toolbar-row").get_by_role("button", name="◀ Prev").count() == 0, "Prev is not in the top bar")
+        check(vis(page.get_by_test_id("corner-prev")) and vis(page.get_by_test_id("corner-next")), "Prev / Next show in the score's corners")
         check(vis(page.get_by_test_id("miss-sound")) and vis(page.get_by_test_id("miss-sound-test")), "miss sound + Test never hide")
         check(vis(page.get_by_test_id("pause-button")), "Pause never hides")
 

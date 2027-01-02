@@ -26,7 +26,8 @@ import {
 import { buildPlan, LESSON_MIN_LAPS, lessonLabel, lessonLapDone, nextLabel, skipStep, type LessonState } from '../../engine/LessonPlan';
 import { hotSpots, loopReshape, pauseBefore, spotBack, velocityOutlier, worseThanBest, type Run, type VelSample } from '../../engine/AdviceRules';
 import { PianoKeyboard88, keyCenterPct } from '../homework/PianoKeyboard88';
-import { MiniStaff, MiniStaffPart, miniStaffPlacements, miniDuration, MINI_STAFF_BAND_PX } from './MiniStaff';
+import { DRAG_START_PX, nearestSpot, withinReach, type StepSpot } from './barDrag';
+import { MiniStaff, MiniStaffPart, MiniStaffSlot, miniStaffPlacements, miniDuration, nearestWith, MINI_STAFF_BAND_PX } from './MiniStaff';
 import { PracticeReport } from './PracticeReport';
 import { PracticeSettings } from './PracticeSettings';
 import { WaveOverlay, WAVE_FLARE_MS, waveDelays, type WaveDot } from './WaveOverlay';
@@ -873,6 +874,8 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
   // The white score panel; in the strip layout it is the sideways scroller.
   const panelRef = useRef<HTMLDivElement>(null);
   const [cursorStep, setCursorStep] = useState(0);
+  // #9069: the green bar is being dragged (Pages holds its turn until he lets go).
+  const [barDragging, setBarDragging] = useState(false);
   const markIdRef = useRef(0);
   const [marks, setMarks] = useState<PlayedMark[]>([]);
 
@@ -3547,7 +3550,8 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
   }, [showKeyboard, miniStaffOn, scoreLayout, status]);
   // Playing on past the spread turns it: he is never left on an old one.
   useEffect(() => {
-    if (scoreLayout !== 'pages' || status !== 'ready') return;
+    // #9069: not mid-drag: the pages would turn under his pointer; letting go turns them.
+    if (scoreLayout !== 'pages' || status !== 'ready' || barDragging) return;
     if (holdSpreadAtStepRef.current === cursorStep) return; // opened on his loop (#6585)
     holdSpreadAtStepRef.current = null;
     const page = cursorSpread();
@@ -3558,7 +3562,7 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
     if (page === at || (page === at + 1 && useSettingsStore.getState().pageTurn === 'spread')) return;
     const want = spreadStart(page, pageDivs().length);
     if (want !== at) showSpread(want, true);
-  }, [cursorStep, scoreLayout, status, showSpread, cursorSpread, spreadStart, pageDivs]);
+  }, [cursorStep, scoreLayout, status, showSpread, cursorSpread, spreadStart, pageDivs, barDragging]);
 
   // Keep the latest hand for loading without reloading OSMD on a hand switch.
   useEffect(() => {
@@ -4449,6 +4453,11 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
 
   // #9988: tap a notehead to give it a finger number, or (#10146) mark it "hold".
   const onScoreTap = (ev: React.MouseEvent) => {
+    // #9069: the click that ends a drag of the green bar is not a tap on the note it let go over.
+    if (draggedRef.current) {
+      draggedRef.current = false;
+      return;
+    }
     if (watching || !(ev.target instanceof Element)) return;
     const hit = noteAt(ev.target, ev.clientY);
     if (hit) openPick(ev.clientX, ev.clientY, hit);
@@ -4851,6 +4860,84 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
     syncUi();
   };
 
+  // #9069 (Todd): drag the green bar to a note. A press within reach of the bar that then moves drags it;
+  // a press that doesn't move is still a tap, so the finger picker on the note under the bar still opens.
+  // The bar shows where it is going as it goes, and settles there on release the way Prev / Next land.
+  // Off while the app plays it for him or Keep going runs (the timer owns the cursor), like Prev.
+  const dragRef = useRef<{ id: number; x: number; y: number; live: boolean; spots: (StepSpot | null)[] } | null>(null);
+  const draggedRef = useRef(false);
+  const canDrag = status === 'ready' && !watching && !keeping;
+  const nearBar = (x: number, y: number) => withinReach(osmdRef.current?.cursor.cursorElement?.getBoundingClientRect(), x, y);
+  const stepSpots = (): (StepSpot | null)[] => {
+    const osmd = osmdRef.current;
+    const container = containerRef.current;
+    const f = followerRef.current;
+    if (!osmd || !container || !f) return [];
+    const boxes = barBoxes(osmd);
+    const space = 10 * osmd.Zoom;
+    const pageTop = new Map<number, number | null>();
+    return f.steps.map((st, i) => {
+      const xs = (stepNotesRef.current[i] ?? []).flatMap((n) => {
+        const r = headOf(gNoteOf(osmd, n))?.getBoundingClientRect();
+        return r && r.width > 0 ? [r.left + r.width / 2] : [];
+      });
+      const box = boxes.get(st.measure);
+      if (!xs.length || !box) return null;
+      if (!pageTop.has(st.measure)) pageTop.set(st.measure, pageSvgOf(osmd, container, st.measure - 1)?.getBoundingClientRect().top ?? null);
+      const top = pageTop.get(st.measure);
+      if (top === null || top === undefined) return null;
+      return { x: Math.min(...xs), top: top + box.y - 2 * space, bottom: top + box.y + box.h + 2 * space };
+    });
+  };
+  const onBarDown = (ev: React.PointerEvent<HTMLDivElement>) => {
+    draggedRef.current = false;
+    dragRef.current = null; // a press let go outside the score left nothing to carry over
+    // Mouse and pen only: a finger near the bar is scrolling the Strip (the tablet), not dragging it.
+    if (!canDrag || ev.button !== 0 || ev.pointerType === 'touch' || !nearBar(ev.clientX, ev.clientY)) return;
+    dragRef.current = { id: ev.pointerId, x: ev.clientX, y: ev.clientY, live: false, spots: [] };
+  };
+  const onBarMove = (ev: React.PointerEvent<HTMLDivElement>) => {
+    let d = dragRef.current;
+    // No button down any more (let go outside the score before it was a drag): nothing is held.
+    if (d && !d.live && ev.buttons === 0) d = dragRef.current = null;
+    if (!d || d.id !== ev.pointerId) {
+      ev.currentTarget.style.cursor = canDrag && nearBar(ev.clientX, ev.clientY) ? 'grab' : '';
+      return;
+    }
+    if (!d.live) {
+      if (Math.hypot(ev.clientX - d.x, ev.clientY - d.y) < DRAG_START_PX) return;
+      d.live = true;
+      d.spots = stepSpots();
+      ev.currentTarget.setPointerCapture(ev.pointerId);
+      ev.currentTarget.style.cursor = 'grabbing';
+      setBarDragging(true);
+    }
+    const i = nearestSpot(d.spots, ev.clientX, ev.clientY);
+    if (i !== null && i !== cursorIndexRef.current) moveCursorTo(i, false);
+  };
+  // Release settles the bar where it is shown; a cancelled pointer puts it back where the follower is.
+  // Either way it never sticks half-dragged.
+  const endBarDrag = (ev: React.PointerEvent<HTMLDivElement>) => {
+    const d = dragRef.current;
+    if (!d || d.id !== ev.pointerId) return;
+    dragRef.current = null;
+    ev.currentTarget.style.cursor = '';
+    if (ev.currentTarget.hasPointerCapture(ev.pointerId)) ev.currentTarget.releasePointerCapture(ev.pointerId);
+    if (!d.live) return;
+    setBarDragging(false);
+    draggedRef.current = true;
+    const f = followerRef.current;
+    if (!f) return;
+    const home = Math.min(f.index, f.steps.length - 1);
+    if (ev.type === 'pointercancel') {
+      moveCursorTo(home);
+      return;
+    }
+    if (cursorIndexRef.current === home) return; // back where it started: nothing to reset
+    manualMove(0);
+    reportEvent('bar-drag', { bar: followerRef.current?.steps[cursorIndexRef.current]?.measure ?? null });
+  };
+
   // Once the picked piece is drawn with its hand's steps: its bars. keepChunk because this isn't a
   // range he chose, so it stays out of pieceLoops, which homework lines open on.
   useEffect(() => {
@@ -5111,7 +5198,36 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
     const rests = group ? [] : stepRestsRef.current[cursorStep] ?? [];
     if (!miniStaff || status !== 'ready' || !osmd || notes.length === 0 || (hintsOff && !hints)) return null;
     const lengthOf = (n: OsmdNote) => miniDuration(n.TypeLength?.RealValue, n.DotsXml, n.Length?.RealValue);
-    const bar = followerRef.current?.steps[cursorStep]?.measure ?? 1;
+    const steps = followerRef.current?.steps ?? [];
+    const bar = steps[cursorStep]?.measure ?? 1;
+    const written = (mine: OsmdNote[]) => mine.flatMap((n) => {
+      const w = writtenOf(n);
+      if (!w) return [];
+      const accidental = w.alter > 0 ? 'sharp' as const : w.alter < 0 ? 'flat' as const : undefined;
+      return [{
+        note: w.letter, accidental, octave: w.octave, midiNumber: toMidi(n), ...lengthOf(n),
+        tie: !!n.NoteTie && n.NoteTie.StartNote === n,
+      }];
+    });
+    const restOf = (rs: OsmdNote[], staff: number) => {
+      const r = rs.find((n) => staffOf(n) === staff);
+      return r ? lengthOf(r) : undefined;
+    };
+    // #9069: that hand's nearest written step before and after, drawn grey either side (not during a grace run).
+    const slotAt = (i: number, staff: number): MiniStaffSlot => ({
+      notes: written((stepNotesRef.current[i] ?? []).filter((n) => !n.IsGraceNote && staffOf(n) === staff)),
+      rest: restOf(stepRestsRef.current[i] ?? [], staff),
+      bar: steps[i]?.measure,
+    });
+    const has = (staff: number) => (i: number) => {
+      const sl = slotAt(i, staff);
+      return sl.notes.length > 0 || !!sl.rest;
+    };
+    const near = (staff: number, dir: -1 | 1) => {
+      if (group) return undefined;
+      const i = nearestWith(cursorStep, dir, steps.length, has(staff));
+      return i === null ? undefined : slotAt(i, staff);
+    };
     const part = (staff: number): MiniStaffPart & { pct: number } => {
       const mine = notes.filter((n) => staffOf(n) === staff);
       const gm = osmd.GraphicSheet.MeasureList[bar - 1]?.[staff] as unknown as OsmdMeasure | undefined;
@@ -5122,19 +5238,11 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
         pct: mine.length
           ? mine.reduce((sum, n) => sum + keyCenterPct(toMidi(n)), 0) / mine.length
           : keyCenterPct(staff === 0 ? 72 : 48),
-        notes: mine.flatMap((n) => {
-          const w = writtenOf(n);
-          if (!w) return [];
-          const accidental = w.alter > 0 ? 'sharp' as const : w.alter < 0 ? 'flat' as const : undefined;
-          return [{
-            note: w.letter, accidental, octave: w.octave, midiNumber: toMidi(n), ...lengthOf(n),
-            tie: !!n.NoteTie && n.NoteTie.StartNote === n,
-          }];
-        }),
-        rest: (() => {
-          const r = rests.find((n) => staffOf(n) === staff);
-          return r ? lengthOf(r) : undefined;
-        })(),
+        notes: written(mine),
+        rest: restOf(rests, staff),
+        bar,
+        prev: near(staff, -1),
+        next: near(staff, 1),
       };
     };
     return miniStaffPlacements(part(0), part(1));
@@ -5205,11 +5313,13 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
   const btn =
     'rounded-md px-3 py-1 text-sm font-medium disabled:opacity-40 bg-gray-800 text-gray-200 hover:bg-gray-700';
   const showPhoto = view === 'photo' && !!piece.photo;
+  // #9069: the corner Prev / Next: plain to read at rest, and not the indigo of Restart (#9103).
+  const cornerBtn = 'absolute top-1 z-30 rounded-md bg-slate-700/90 px-3 py-1 text-sm font-semibold text-white shadow hover:bg-slate-600 disabled:opacity-30';
   // #9068/#9146: the key to the finger colours, in every layout, once some of them are his.
   // Laid over the score's top-right corner, so its first appearance (his first edit) never moves the music.
   const fingerKey = (hasOwnFingers || hasGhostFingers) && !showPhoto && (
     <div className="relative h-0">
-    <p data-testid="finger-key" className="pointer-events-none absolute right-1 top-1 z-10 whitespace-nowrap rounded bg-white/85 px-2 py-0.5 text-right text-xs font-bold">
+    <p data-testid="finger-key" className="pointer-events-none absolute right-1 top-9 z-10 whitespace-nowrap rounded bg-white/85 px-2 py-0.5 text-right text-xs font-bold">
       <span style={{ color: FINGER_COLOURS.score }}>Fingers: from the score</span>
       <span className="ml-3" style={{ color: FINGER_COLOURS.added }}>you added</span>
       <span className="ml-3" style={{ color: FINGER_COLOURS.replaced }}>you changed (hover: the score's)</span>
@@ -5370,20 +5480,6 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
             data-testid="loop-bars"
           >
             {loopOn ? 'Loop: on' : 'Loop bars'}
-          </button>
-      </>
-    ),
-    prev: (
-      <>
-          <button title="Move back one note or chord in the score." onClick={prevStep} disabled={status !== 'ready' || watching || keeping} className={btn}>
-            ◀ Prev
-          </button>
-      </>
-    ),
-    next: (
-      <>
-          <button title="Move forward one note or chord in the score." onClick={() => manualMove(1)} disabled={status !== 'ready' || finished || watching} className={btn}>
-            Next ▶
           </button>
       </>
     ),
@@ -6177,9 +6273,6 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
           }} disabled={watching || keeping || status !== 'ready'} swings={swingShare !== null} />
           <PracticeSettings btn={btn} piece={piece.label} swingMark={swingMark !== null} />
           {slot('loopBars')}
-          {/* While it plays for him, the timer owns the cursor. */}
-          {slot('prev')}
-          {slot('next')}
           {slot('watch')}
           {slot('keepGoing')}
           <button title="Go back to the start (of your loop, if one is on) and begin again."
@@ -6690,6 +6783,20 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
           yellow = the loop range. */}
       {/* Strip: the panel is the sideways scroller; a spacer after the music lets the last beat sit at the
           anchor too (none before it: the piece starts at the left edge). */}
+      {/* #9069 (Todd): Prev / Next in the score's top corners, not in the top bar; outside the scroller so they stay put. */}
+      <div className={strip ? 'relative isolate flex min-h-0 flex-1 flex-col' : 'relative isolate'}>
+      {status === 'ready' && !showPhoto && (
+        <>
+          <button data-testid="corner-prev" title="Move back one note or chord in the score." onClick={prevStep} disabled={watching || keeping}
+            className={`${cornerBtn} left-1`}>
+            ◀ Prev
+          </button>
+          <button data-testid="corner-next" title="Move forward one note or chord in the score." onClick={() => manualMove(1)} disabled={finished || watching}
+            className={`${cornerBtn} right-1`}>
+            Next ▶
+          </button>
+        </>
+      )}
       <div
         ref={panelRef}
         data-testid="score-panel"
@@ -6708,6 +6815,11 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
           <div
             ref={containerRef}
             onClick={onScoreTap}
+            onPointerDown={onBarDown}
+            onPointerMove={onBarMove}
+            onPointerUp={endBarDrag}
+            onPointerCancel={endBarDrag}
+            onDragStart={(e) => e.preventDefault()}
             onMouseOver={onScoreHover}
             onMouseLeave={() => setHoverTarget(null)}
             className={scoreLayout === 'pages' ? 'score-pages' : undefined}
@@ -6767,6 +6879,7 @@ export function ScoreView({ active = true }: { active?: boolean } = {}) {
           {wave && <WaveOverlay key={wave.key} dots={wave.dots} peak={wave.peak} />}
         </div>
         {strip && !showPhoto && <div className="shrink-0" style={{ flexBasis: `${(1 - STRIP_ANCHOR) * 100}%` }} />}
+      </div>
       </div>
       {fingerPick && (
         <div

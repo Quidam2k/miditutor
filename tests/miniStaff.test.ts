@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { keyNameOfFifths, miniDuration, miniStaffPlacements } from '../src/renderer/components/score/MiniStaff';
+import { keyNameOfFifths, miniDuration, miniStaffPlacements, nearestWith } from '../src/renderer/components/score/MiniStaff';
 import { keyCenterPct } from '../src/renderer/components/homework/PianoKeyboard88';
 
 describe('mini staff above the keyboard (#5624)', () => {
@@ -48,5 +48,21 @@ describe('miniStaffPlacements (#11091)', () => {
     const rest = { duration: 'q', dots: 0 };
     expect(miniStaffPlacements({ clef: 'treble', notes: [note], pct: 60 }, { clef: 'bass', notes: [], pct: 0 })).toHaveLength(1);
     expect(miniStaffPlacements({ clef: 'treble', notes: [note], pct: 60 }, { clef: 'bass', notes: [], rest, pct: 30 })).toHaveLength(2);
+  });
+});
+
+describe('neighbours on the mini staff (#9069)', () => {
+  const has = (written: number[]) => (i: number) => written.includes(i);
+  it('finds that hand\'s nearest written step either side', () => {
+    expect(nearestWith(5, -1, 10, has([1, 3, 7]))).toBe(3);
+    expect(nearestWith(5, 1, 10, has([1, 3, 7]))).toBe(7);
+  });
+  it('has none at the ends of the piece', () => {
+    expect(nearestWith(0, -1, 10, has([0, 1]))).toBeNull();
+    expect(nearestWith(9, 1, 10, has([8, 9]))).toBeNull();
+  });
+  it('gives up past the limit (a hand silent for a long stretch)', () => {
+    expect(nearestWith(0, 1, 50, has([20]))).toBeNull();
+    expect(nearestWith(0, 1, 50, has([20]), 30)).toBe(20);
   });
 });
